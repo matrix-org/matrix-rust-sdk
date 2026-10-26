@@ -39,24 +39,30 @@ use super::{
     thread::ThreadEventCacheState,
 };
 
+/// Result of the `aggregate_*` functions in this module.
+pub struct Aggregation {
+    pub timeline: Timeline,
+    pub read_receipts: MaybeReceiptEventContent,
+}
+
+/// Aggregate the events and the read receipts per “thread” timeline, i.e. the
+/// threads.
 pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
     timeline: &'sync Timeline,
     own_read_receipts: BTreeMap<OwnedEventId, MaybeReceiptEventContent>,
     existing_threads: StateLockReadGuard<'state, HashMap<OwnedEventId, ThreadEventCacheState>>,
     maybe_room: Option<StateLockReadGuard<'state, RoomEventCacheState>>,
     redaction_rules: &'sync RedactionRules,
-) -> Result<HashMap<OwnedEventId, (Timeline, MaybeReceiptEventContent)>> {
+) -> Result<HashMap<OwnedEventId, Aggregation>> {
     let mut new_events_by_thread = HashMap::new();
 
-    let default_entry = || {
-        (
-            Timeline {
-                limited: timeline.limited,
-                prev_batch: timeline.prev_batch.clone(),
-                events: Vec::new(),
-            },
-            MaybeReceiptEventContent::none(),
-        )
+    let default_entry = || Aggregation {
+        timeline: Timeline {
+            limited: timeline.limited,
+            prev_batch: timeline.prev_batch.clone(),
+            events: Vec::new(),
+        },
+        read_receipts: MaybeReceiptEventContent::none(),
     };
 
     // Look for in-thread events, i.e. events that are part of threads.
@@ -69,7 +75,7 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                     new_events_by_thread
                         .entry(related_event_id)
                         .or_insert_with(default_entry)
-                        .0
+                        .timeline
                         .events
                         .push(event.clone());
                 }
@@ -88,7 +94,7 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                         new_events_by_thread
                             .entry(related_event_id)
                             .or_insert_with(default_entry)
-                            .0
+                            .timeline
                             .events
                             .push(event.clone());
                     }
@@ -118,7 +124,7 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                         new_events_by_thread
                             .entry(thread_root)
                             .or_insert_with(default_entry)
-                            .0
+                            .timeline
                             .events
                             .push(event.clone());
                     }
@@ -137,7 +143,7 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                     new_events_by_thread
                         .entry(event_id.to_owned())
                         .or_insert_with(default_entry)
-                        .0
+                        .timeline
                         .events
                         .push(event.clone());
                 }
@@ -173,10 +179,18 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                         new_events_by_thread
                             .entry(thread_root)
                             .or_insert_with(default_entry)
-                            .0
+                            .timeline
                             .events
                             .push(event.clone());
                     }
+
+                    // We haven't found the thread. We see a redaction for an
+                    // event we know about, but it doesn't seem to be part of a
+                    // thread.
+                    //
+                    // TODO/FIXME: actually, it can still be in a thread
+                    // that **IS NOT** loaded in-memory (it might not be in
+                    // `existing_threads`, but it can exist in the store).
                 }
             }
         }
@@ -186,7 +200,8 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
         // Create an empty `Timeline` if it doesn't exist so that it triggers
         // the update for this thread in `Caches`. This is done by
         // `default_entry`.
-        new_events_by_thread.entry(thread_root).or_insert_with(default_entry).1 = read_receipts;
+        new_events_by_thread.entry(thread_root).or_insert_with(default_entry).read_receipts =
+            read_receipts;
     }
 
     Ok(new_events_by_thread)

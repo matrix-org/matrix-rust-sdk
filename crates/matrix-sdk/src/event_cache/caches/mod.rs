@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
 };
 
-use aggregator::EphemeralEvents;
+use aggregator::{Aggregation, EphemeralEvents};
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
@@ -380,9 +380,9 @@ impl Caches {
                 .await?
             };
 
-            for (thread_id, (timeline, read_receipts)) in timeline_and_read_receipts_for_threads {
-                // Update the thread summary if and only if there are new
-                // events.
+            for (thread_id, Aggregation { timeline, read_receipts }) in
+                timeline_and_read_receipts_for_threads
+            {
                 let has_new_timeline_events = timeline.events.is_empty().not();
 
                 if has_new_timeline_events.not() && read_receipts.is_none() {
@@ -394,6 +394,8 @@ impl Caches {
                 let thread = self.thread(thread_id).await?;
                 thread.handle_joined_room_update(timeline, read_receipts).await?;
 
+                // Update the thread summary if and only if there are new
+                // events.
                 if has_new_timeline_events {
                     let new_thread_summary = thread.update_thread_summary().await?;
 
@@ -452,7 +454,8 @@ impl Caches {
             // Account data are not used by any cache.
             account_data: _,
 
-            // Extract the original timeline as it's going to be used by all caches.
+            // Extract the original timeline as it's going to be used by all
+            // caches.
             timeline: original_timeline,
 
             // Extract other data, only useful for the room cache.
@@ -487,7 +490,9 @@ impl Caches {
                 .await?
             };
 
-            for (thread_id, (timeline, _read_receipts)) in timeline_and_read_receipts_for_threads {
+            for (thread_id, Aggregation { timeline, read_receipts: _ }) in
+                timeline_and_read_receipts_for_threads
+            {
                 let thread = self.thread(thread_id).await?;
                 thread.handle_left_room_update(timeline).await?;
             }
