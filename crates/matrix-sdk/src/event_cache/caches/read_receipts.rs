@@ -117,9 +117,7 @@ use ruma::{
     EventId, OwnedEventId, OwnedUserId, RoomId, UserId,
     events::{
         AnySyncTimelineEvent, MessageLikeEventType,
-        receipt::{
-            Receipt, ReceiptEventContent, ReceiptThread, ReceiptType, Receipts, UserReceipts,
-        },
+        receipt::{Receipt, ReceiptEventContent, ReceiptThread, ReceiptType},
         relation::RelationType,
     },
     serde::Raw,
@@ -732,8 +730,10 @@ fn is_redacted(event: &Raw<AnySyncTimelineEvent>) -> bool {
 }
 
 /// An inline read receipt, as a tuple.
-pub(super) type ReadReceiptTuple<'a> =
-    (&'a OwnedEventId, (&'a ReceiptType, (&'a UserId, &'a Receipt)));
+pub(super) type ReadReceiptTuple<'a> = (&'a EventId, (&'a ReceiptType, (&'a UserId, &'a Receipt)));
+
+/// An inline read receipt, as a tuple, where all values are owned.
+pub(super) type OwnedReadReceiptTuple = (OwnedEventId, (ReceiptType, (OwnedUserId, Receipt)));
 
 /// A type representing `Option<ReceiptEventContent>`.
 ///
@@ -747,9 +747,32 @@ impl MaybeReceiptEventContent {
         Self(None)
     }
 
-    #[cfg(test)]
-    pub fn into_inner(self) -> Option<ReceiptEventContent> {
+    pub(in super::super) fn into_inner(self) -> Option<ReceiptEventContent> {
         self.0
+    }
+
+    pub(in super::super) fn iter(&self) -> impl Iterator<Item = ReadReceiptTuple<'_>> {
+        self.0
+            .iter()
+            .flat_map(|receipt_event_content| receipt_event_content.iter())
+            .flat_map(|(event_id, receipts)| {
+                let event_id = event_id.as_ref();
+
+                receipts.iter().map(move |(receipt_type, user_receipts)| {
+                    (event_id, (receipt_type, user_receipts))
+                })
+            })
+            .flat_map(|(event_id, (receipt_type, user_receipts))| {
+                user_receipts.iter().map(move |(user_id, receipt)| {
+                    (event_id, (receipt_type, (user_id.as_ref(), receipt)))
+                })
+            })
+    }
+}
+
+impl Default for MaybeReceiptEventContent {
+    fn default() -> Self {
+        Self::none()
     }
 }
 
@@ -789,15 +812,27 @@ impl<'a> Extend<ReadReceiptTuple<'a>> for MaybeReceiptEventContent {
     where
         I: IntoIterator<Item = ReadReceiptTuple<'a>>,
     {
+        self.extend(iterator.into_iter().map(|(event_id, (receipt_type, (user_id, receipt)))| {
+            (event_id.to_owned(), (receipt_type.clone(), (user_id.to_owned(), receipt.clone())))
+        }))
+    }
+}
+
+impl<'a> Extend<OwnedReadReceiptTuple> for MaybeReceiptEventContent {
+    fn extend<I>(&mut self, iterator: I)
+    where
+        I: IntoIterator<Item = OwnedReadReceiptTuple>,
+    {
         let receipt_event_content =
             self.get_or_insert_with(|| ReceiptEventContent(BTreeMap::new()));
 
         for (event_id, (receipt_type, (user_id, receipt))) in iterator {
-            let receipts: &mut Receipts =
-                receipt_event_content.entry(event_id.clone()).or_default();
-            let user_receipts: &mut UserReceipts =
-                receipts.entry(receipt_type.clone()).or_default();
-            user_receipts.insert(user_id.to_owned(), receipt.clone());
+            receipt_event_content
+                .entry(event_id)
+                .or_default()
+                .entry(receipt_type)
+                .or_default()
+                .insert(user_id, receipt);
         }
     }
 }
@@ -1576,7 +1611,7 @@ mod tests {
     #[test]
     fn test_maybe_receipt_event_content_from_iterator() {
         let maybe: MaybeReceiptEventContent = vec![(
-            &event_id!("$ev").to_owned(),
+            event_id!("$ev"),
             (
                 &ReceiptType::Read,
                 (user_id!("@ali:ce"), &Receipt::new(MilliSecondsSinceUnixEpoch::now())),

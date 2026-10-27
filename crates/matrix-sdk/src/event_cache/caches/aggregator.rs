@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    iter::once,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use matrix_sdk_base::{
     serde_helpers::{extract_redaction_target, extract_relation, extract_thread_root},
@@ -23,11 +20,7 @@ use matrix_sdk_base::{
 };
 use ruma::{
     EventId, OwnedEventId, UserId,
-    events::{
-        AnySyncEphemeralRoomEvent,
-        receipt::{ReceiptEventContent, ReceiptThread},
-        relation::RelationType,
-    },
+    events::{AnySyncEphemeralRoomEvent, receipt::ReceiptThread, relation::RelationType},
     room_version_rules::RedactionRules,
     serde::Raw,
 };
@@ -42,7 +35,7 @@ use super::{
 /// Result of the `aggregate_*` functions in this module.
 pub struct Aggregation {
     pub timeline: Timeline,
-    pub read_receipts: MaybeReceiptEventContent,
+    pub own_read_receipts: MaybeReceiptEventContent,
 }
 
 /// Aggregate the events and the read receipts per “thread” timeline, i.e. the
@@ -62,7 +55,7 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
             prev_batch: timeline.prev_batch.clone(),
             events: Vec::new(),
         },
-        read_receipts: MaybeReceiptEventContent::none(),
+        own_read_receipts: MaybeReceiptEventContent::none(),
     };
 
     async fn find_thread_id_for<'sync, 'state>(
@@ -213,12 +206,12 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
         }
     }
 
-    for (thread_root, read_receipts) in own_read_receipts {
+    for (thread_root, own_read_receipts) in own_read_receipts {
         // Create an empty `Timeline` if it doesn't exist so that it triggers
         // the update for this thread in `Caches`. This is done by
         // `default_entry`.
-        new_events_by_thread.entry(thread_root).or_insert_with(default_entry).read_receipts =
-            read_receipts;
+        new_events_by_thread.entry(thread_root).or_insert_with(default_entry).own_read_receipts =
+            own_read_receipts;
     }
 
     Ok(new_events_by_thread)
@@ -288,19 +281,25 @@ pub fn aggregate_timeline_for_pinned_events(
 /// - with the receipts of the own user only, to compute the unread counts.
 ///
 /// See [`Self::from_sync`].
+#[derive(Default)]
 pub struct EphemeralEvents {
-    /// Read receipts of all users for the room, i.e. unthreaded or on the main
-    /// timeline.
-    pub room_read_receipts: Option<ReceiptEventContent>,
+    /// Read receipts of all users for the room, i.e. the main timeline only.
+    pub read_receipts_for_room: MaybeReceiptEventContent,
 
     /// Read receipts of the own user for the room.
-    pub own_room_read_receipts: MaybeReceiptEventContent,
+    pub own_read_receipts_for_room: MaybeReceiptEventContent,
 
     /// Read receipts of all users for each thread, grouped by thread root.
-    pub thread_read_receipts: BTreeMap<OwnedEventId, ReceiptEventContent>,
+    pub read_receipts_for_threads: BTreeMap<OwnedEventId, MaybeReceiptEventContent>,
 
     /// Read receipts of the own user for each thread, grouped by thread root.
-    pub own_thread_read_receipts: BTreeMap<OwnedEventId, MaybeReceiptEventContent>,
+    pub own_read_receipts_for_threads: BTreeMap<OwnedEventId, MaybeReceiptEventContent>,
+
+    /// Read receipts of all users for the room and for all threads.
+    pub read_receipts_for_all: MaybeReceiptEventContent,
+
+    /// Read receipts of the own user for the room and for all threads.
+    pub own_read_receipts_for_all: MaybeReceiptEventContent,
 }
 
 /// The room or thread a read receipt belongs to. This is a helper to be able to
@@ -309,13 +308,15 @@ pub struct EphemeralEvents {
 enum ReadReceiptGroup<'a> {
     Room,
     Thread(&'a EventId),
+    All,
 }
 
 impl<'a> ReadReceiptGroup<'a> {
-    fn new(receipt_thread: &'a ReceiptThread) -> Option<Self> {
+    fn from(receipt_thread: &'a ReceiptThread) -> Option<Self> {
         match receipt_thread {
-            ReceiptThread::Main | ReceiptThread::Unthreaded => Some(Self::Room),
+            ReceiptThread::Main => Some(Self::Room),
             ReceiptThread::Thread(thread_root) => Some(Self::Thread(thread_root)),
+            ReceiptThread::Unthreaded => Some(Self::All),
             _ => None,
         }
     }
@@ -328,12 +329,7 @@ impl EphemeralEvents {
     /// Read receipts are moved out of the ephemeral events, not cloned. Only
     /// the receipts of the own user are cloned, since they live in two groups.
     pub fn from_sync(own_user_id: &UserId, ephemeral: Vec<Raw<AnySyncEphemeralRoomEvent>>) -> Self {
-        let mut this = Self {
-            room_read_receipts: None,
-            own_room_read_receipts: MaybeReceiptEventContent::none(),
-            thread_read_receipts: BTreeMap::new(),
-            own_thread_read_receipts: BTreeMap::new(),
-        };
+        let mut this = Self::default();
 
         for event in ephemeral {
             // Read receipts are the only ephemeral events the caches care
@@ -345,26 +341,23 @@ impl EphemeralEvents {
             for (event_id, receipts) in receipt_event.content.0 {
                 for (receipt_type, user_receipts) in receipts {
                     for (user_id, receipt) in user_receipts {
-                        let Some(group) = ReadReceiptGroup::new(&receipt.thread) else {
+                        let Some(group) = ReadReceiptGroup::from(&receipt.thread) else {
                             continue;
                         };
 
-                        // The own user's receipts are needed twice: to compute
-                        // the unread counts, and to be broadcast.
+                        // Keep own user' receipts apart, we need them twice: to
+                        // compute the unread counts, and to be broadcast.
                         if user_id == own_user_id {
-                            this.own_receipts_mut(group).extend(once((
-                                &event_id,
+                            this.own_receipts_mut(group).extend(Some((
+                                event_id.as_ref(),
                                 (&receipt_type, (own_user_id, &receipt)),
                             )));
                         }
 
-                        this.all_receipts_mut(group)
-                            .0
-                            .entry(event_id.clone())
-                            .or_default()
-                            .entry(receipt_type.clone())
-                            .or_default()
-                            .insert(user_id, receipt);
+                        this.all_receipts_mut(group).extend(Some((
+                            event_id.clone(),
+                            (receipt_type.clone(), (user_id, receipt)),
+                        )));
                     }
                 }
             }
@@ -374,33 +367,36 @@ impl EphemeralEvents {
     }
 
     /// Get the receipts of all users for a group, creating it if needed.
-    fn all_receipts_mut(&mut self, group: ReadReceiptGroup<'_>) -> &mut ReceiptEventContent {
+    fn all_receipts_mut(&mut self, group: ReadReceiptGroup<'_>) -> &mut MaybeReceiptEventContent {
         match group {
-            ReadReceiptGroup::Room => {
-                self.room_read_receipts.get_or_insert_with(|| ReceiptEventContent(BTreeMap::new()))
+            ReadReceiptGroup::Room => &mut self.read_receipts_for_room,
+            ReadReceiptGroup::Thread(thread_root) => {
+                self.read_receipts_for_threads.entry(thread_root.to_owned()).or_default()
             }
-            ReadReceiptGroup::Thread(thread_root) => self
-                .thread_read_receipts
-                .entry(thread_root.to_owned())
-                .or_insert_with(|| ReceiptEventContent(BTreeMap::new())),
+            ReadReceiptGroup::All => &mut self.read_receipts_for_all,
         }
     }
 
     /// Get the receipts of the own user for a group, creating it if needed.
     fn own_receipts_mut(&mut self, group: ReadReceiptGroup<'_>) -> &mut MaybeReceiptEventContent {
         match group {
-            ReadReceiptGroup::Room => &mut self.own_room_read_receipts,
-            ReadReceiptGroup::Thread(thread_root) => self
-                .own_thread_read_receipts
-                .entry(thread_root.to_owned())
-                .or_insert_with(MaybeReceiptEventContent::none),
+            ReadReceiptGroup::Room => &mut self.own_read_receipts_for_room,
+            ReadReceiptGroup::Thread(thread_root) => {
+                self.own_read_receipts_for_threads.entry(thread_root.to_owned()).or_default()
+            }
+            ReadReceiptGroup::All => &mut self.own_read_receipts_for_all,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ruma::{event_id, events::receipt::ReceiptType, serde::Raw, user_id};
+    use ruma::{
+        EventId, UserId, event_id,
+        events::receipt::{ReceiptEventContent, ReceiptType},
+        serde::Raw,
+        user_id,
+    };
     use serde_json::json;
 
     use super::EphemeralEvents;
@@ -411,10 +407,15 @@ mod tests {
 
     #[test]
     fn test_ephemeral_events_group_read_receipts() {
+        use ReceiptType::*;
+
         let own = user_id!("@me:server.org");
         let alice = user_id!("@alice:server.org");
         let bob = user_id!("@bob:server.org");
         let thread_root = event_id!("$thread_root");
+
+        let ev0 = event_id!("$ev0");
+        let ev1 = event_id!("$ev1");
 
         let ephemeral = vec![
             // Not a read receipt: ignored.
@@ -423,70 +424,98 @@ mod tests {
                 .cast_unchecked(),
             receipt_event(json!({
                 // Receipts in different groups (split path).
-                "$ev": {
+                ev0: {
                     "m.read": {
-                        "@alice:server.org": { "ts": 1, "thread_id": "$thread_root" },
-                        "@me:server.org": { "ts": 2 },
+                        alice: { "ts": 1, "thread_id": thread_root },
+                        own: { "ts": 2 },
+                        bob: { "ts": 5 },
                     },
                     "m.read.private": {
-                        "@me:server.org": { "ts": 3, "thread_id": "$thread_root" },
+                        own: { "ts": 3, "thread_id": thread_root },
+                        alice: { "ts": 6, "thread_id": "main" },
                     },
                 },
                 // Receipts all in the same group (fast path).
-                "$other": {
-                    "m.read": { "@bob:server.org": { "ts": 4, "thread_id": "$thread_root" } },
+                ev1: {
+                    "m.read": {
+                        bob: { "ts": 4, "thread_id": thread_root },
+                        alice: { "ts": 7 },
+                    },
                 },
             })),
             // Another receipt for `$other`, to be merged.
             receipt_event(json!({
-                "$other": {
-                    "m.read": { "@alice:server.org": { "ts": 5, "thread_id": "$thread_root" } },
+                ev1: {
+                    "m.read": { own: { "ts": 8, "thread_id": "main" } },
                 },
             })),
         ];
 
         let EphemeralEvents {
-            room_read_receipts,
-            own_room_read_receipts,
-            thread_read_receipts,
-            own_thread_read_receipts,
+            read_receipts_for_room,
+            own_read_receipts_for_room,
+            mut read_receipts_for_threads,
+            mut own_read_receipts_for_threads,
+            read_receipts_for_all,
+            own_read_receipts_for_all,
         } = EphemeralEvents::from_sync(own, ephemeral);
 
-        // Room, all users: only the own unthreaded receipt.
-        let room = room_read_receipts.unwrap();
-        assert_eq!(room.len(), 1);
-        let receipts = &room[event_id!("$ev")];
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[&ReceiptType::Read].keys().collect::<Vec<_>>(), [own]);
+        fn assert(
+            receipt: &ReceiptEventContent,
+            ev: &EventId,
+            ty: ReceiptType,
+            expect: &[&UserId],
+        ) {
+            assert_eq!(receipt[ev][&ty].keys().collect::<Vec<_>>(), expect);
+        }
 
-        // Room, own user: the same.
-        let own_room = own_room_read_receipts.into_inner().unwrap();
-        assert_eq!(own_room.len(), 1);
-        let receipts = &own_room[event_id!("$ev")];
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[&ReceiptType::Read].keys().collect::<Vec<_>>(), [own]);
+        {
+            let for_room = read_receipts_for_room.into_inner().unwrap();
+            assert_eq!(for_room.len(), 2);
 
-        // Thread, all users.
-        assert_eq!(thread_read_receipts.len(), 1);
-        let thread = &thread_read_receipts[thread_root];
-        assert_eq!(thread.len(), 2);
+            assert(&for_room, ev0, ReadPrivate, &[alice]);
+            assert(&for_room, ev1, Read, &[own]);
+        }
 
-        let receipts = &thread[event_id!("$ev")];
-        assert_eq!(receipts[&ReceiptType::Read].keys().collect::<Vec<_>>(), [alice]);
-        assert_eq!(receipts[&ReceiptType::ReadPrivate].keys().collect::<Vec<_>>(), [own]);
+        {
+            let own_for_room = own_read_receipts_for_room.into_inner().unwrap();
+            assert_eq!(own_for_room.len(), 1);
 
-        let receipts = &thread[event_id!("$other")];
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[&ReceiptType::Read].keys().collect::<Vec<_>>(), [alice, bob]);
+            assert(&own_for_room, ev1, Read, &[own]);
+        }
 
-        // Thread, own user: only the private receipt.
-        assert_eq!(own_thread_read_receipts.len(), 1);
-        let own_thread =
-            own_thread_read_receipts.into_iter().next().unwrap().1.into_inner().unwrap();
-        assert_eq!(own_thread.len(), 1);
-        let receipts = &own_thread[event_id!("$ev")];
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[&ReceiptType::ReadPrivate].keys().collect::<Vec<_>>(), [own]);
+        {
+            assert_eq!(read_receipts_for_threads.len(), 1);
+            let for_threads =
+                read_receipts_for_threads.remove(thread_root).unwrap().into_inner().unwrap();
+
+            assert(&for_threads, ev0, Read, &[alice]);
+            assert(&for_threads, ev0, ReadPrivate, &[own]);
+            assert(&for_threads, ev1, Read, &[bob]);
+        }
+
+        {
+            assert_eq!(own_read_receipts_for_threads.len(), 1);
+            let own_for_thread =
+                own_read_receipts_for_threads.remove(thread_root).unwrap().into_inner().unwrap();
+
+            assert(&own_for_thread, ev0, ReadPrivate, &[own]);
+        }
+
+        {
+            let for_all = read_receipts_for_all.into_inner().unwrap();
+            assert_eq!(for_all.len(), 2);
+
+            assert(&for_all, ev0, Read, &[bob, own]);
+            assert(&for_all, ev1, Read, &[alice]);
+        }
+
+        {
+            let own_for_all = own_read_receipts_for_all.into_inner().unwrap();
+            assert_eq!(own_for_all.len(), 1);
+
+            assert(&own_for_all, ev0, Read, &[own]);
+        }
     }
 
     #[test]
@@ -498,9 +527,11 @@ mod tests {
 
         let events = EphemeralEvents::from_sync(own, ephemeral);
 
-        assert!(events.room_read_receipts.is_some());
-        assert!(events.own_room_read_receipts.is_none());
-        assert!(events.thread_read_receipts.is_empty());
-        assert!(events.own_thread_read_receipts.is_empty());
+        assert!(events.read_receipts_for_room.is_none());
+        assert!(events.own_read_receipts_for_room.is_none());
+        assert!(events.read_receipts_for_threads.is_empty());
+        assert!(events.own_read_receipts_for_threads.is_empty());
+        assert!(events.read_receipts_for_all.is_some());
+        assert!(events.own_read_receipts_for_all.is_none());
     }
 }
