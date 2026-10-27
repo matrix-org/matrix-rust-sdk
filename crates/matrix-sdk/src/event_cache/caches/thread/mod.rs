@@ -254,7 +254,7 @@ impl ThreadEventCache {
     pub(super) async fn handle_joined_room_update(
         &self,
         timeline: Timeline,
-        read_receipts: MaybeReceiptEventContent,
+        read_receipts: &MaybeReceiptEventContent,
     ) -> Result<()> {
         self.handle_timeline(timeline, read_receipts).await
     }
@@ -262,7 +262,7 @@ impl ThreadEventCache {
     /// Handle an update from a left room.
     #[instrument(skip_all, fields(room_id = %self.inner.room_id, thread_root = %self.inner.thread_id))]
     pub(super) async fn handle_left_room_update(&self, timeline: Timeline) -> Result<()> {
-        self.handle_timeline(timeline, MaybeReceiptEventContent::none()).await
+        self.handle_timeline(timeline, &MaybeReceiptEventContent::none()).await
     }
 
     /// Handle a [`Timeline`], i.e. new events received by a sync for this
@@ -270,7 +270,7 @@ impl ThreadEventCache {
     async fn handle_timeline(
         &self,
         timeline: Timeline,
-        read_receipts: MaybeReceiptEventContent,
+        read_receipts: &MaybeReceiptEventContent,
     ) -> Result<()> {
         if timeline.events.is_empty() && timeline.prev_batch.is_none() && read_receipts.is_none() {
             return Ok(());
@@ -281,7 +281,7 @@ impl ThreadEventCache {
         let mut state = self.inner.state.write().await?;
 
         let (stored_prev_batch_token, timeline_event_diffs) =
-            state.handle_sync(timeline, &read_receipts).await?;
+            state.handle_sync(timeline, read_receipts).await?;
 
         // Now that all events have been added, we can trigger the
         // `pagination_token_notifier`.
@@ -493,7 +493,7 @@ mod timed_tests {
         };
 
         thread_event_cache
-            .handle_joined_room_update(timeline, MaybeReceiptEventContent::none())
+            .handle_joined_room_update(timeline, &MaybeReceiptEventContent::none())
             .await
             .unwrap();
 
@@ -583,7 +583,7 @@ mod timed_tests {
         };
 
         thread_event_cache
-            .handle_joined_room_update(timeline, MaybeReceiptEventContent::none())
+            .handle_joined_room_update(timeline, &MaybeReceiptEventContent::none())
             .await
             .unwrap();
 
@@ -664,7 +664,8 @@ mod timed_tests {
                     // A gap chunk.
                     Update::NewGapChunk {
                         previous: Some(ChunkIdentifier::new(0)),
-                        // Chunk IDs aren't supposed to be ordered, so use a random value here.
+                        // Chunk IDs aren't supposed to be ordered, so use a
+                        // random value here.
                         new: ChunkIdentifier::new(42),
                         next: None,
                         gap: Gap { token: "comté".to_owned() },
@@ -835,7 +836,8 @@ mod timed_tests {
             // A gap chunk.
             Update::NewGapChunk {
                 previous: Some(ChunkIdentifier::new(0)),
-                // Chunk IDs aren't supposed to be ordered, so use a random value here.
+                // Chunk IDs aren't supposed to be ordered, so use a random
+                // value here.
                 new: ChunkIdentifier::new(42),
                 next: None,
                 gap: Gap { token: "gruyère".to_owned() },
@@ -943,7 +945,7 @@ mod timed_tests {
         let timeline = Timeline { limited: false, prev_batch: None, events: vec![thread_event_1] };
 
         thread_event_cache
-            .handle_joined_room_update(timeline, MaybeReceiptEventContent::none())
+            .handle_joined_room_update(timeline, &MaybeReceiptEventContent::none())
             .await
             .unwrap();
 
