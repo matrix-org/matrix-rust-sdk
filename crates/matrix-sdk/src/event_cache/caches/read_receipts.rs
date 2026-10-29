@@ -195,7 +195,7 @@ trait ReadReceiptsExt {
     /// event.
     fn find_and_process_events<'a>(
         &mut self,
-        receipt_event_id: &EventId,
+        acknowledged_event_id: Option<&EventId>,
         user_id: &UserId,
         events: impl Iterator<Item = &'a TimelineEvent>,
     ) -> bool;
@@ -252,7 +252,7 @@ impl ReadReceiptsExt for ReadReceipts {
     #[instrument(skip_all)]
     fn find_and_process_events<'a>(
         &mut self,
-        receipt_event_id: &EventId,
+        acknowledged_event_id: Option<&EventId>,
         user_id: &UserId,
         events: impl Iterator<Item = &'a TimelineEvent>,
     ) -> bool {
@@ -261,6 +261,8 @@ impl ReadReceiptsExt for ReadReceipts {
             (self.num_unread, self.num_notifications, self.num_mentions);
 
         self.reset();
+        // If `acknowledged_event_id` is `None`, we want to count all processed
+        // events, otherwise, we want to find the start.
 
         for event in events {
             // Sliding sync sometimes sends the same event multiple times, so it
@@ -268,7 +270,18 @@ impl ReadReceiptsExt for ReadReceipts {
             // case, only the events after the most recent occurrence of the
             // event matching the receipt must be counted: since we're iterating
             // backwards, it's the first one we see.
-            if event.event_id() == Some(receipt_event_id) {
+
+            let event_id = event.event_id();
+
+            // The event is invalid: should be unreachable, but let's skip it.
+            //
+            // This test is needed to not collude with `acknowledged_event_id`
+            // being `None`.
+            if event_id.is_none() {
+                continue;
+            };
+
+            if event_id == acknowledged_event_id {
                 trace!("Found the event the receipt was referring to! Stopping the count.");
                 return true;
             }
@@ -621,22 +634,24 @@ pub(crate) async fn compute_unread_counts<T>(
         read_receipts.latest_active.as_ref().map(|latest_active| latest_active.event_id.as_ref()),
     );
 
-    if let Some(event_id) = better_receipt {
-        // We've found the id of an event to which the receipt attaches. The
+    if let Some(acknowledged_event_id) = better_receipt {
+        // We've found the ID of an event to which the receipt attaches. The
         // associated event may either come from the new batch of events
         // associated to this sync, or it may live in the past timeline events
         // we know about.
 
-        // First, save the event id as the latest one that has a read receipt.
-        trace!(%event_id, "Saving a new active read receipt");
-        read_receipts.latest_active = Some(LatestReadReceipt { event_id: event_id.clone() });
+        // First, save the acknowledged event id as the latest one that has a
+        // read receipt.
+        trace!(%acknowledged_event_id, "Saving a new active read receipt");
+        read_receipts.latest_active =
+            Some(LatestReadReceipt { event_id: acknowledged_event_id.clone() });
 
         // The event for the receipt is in the linked chunk, so we'll find it
         // and can count safely from here. Iterate backwards, so that only the
         // events after the receipt are visited, instead of the whole linked
         // chunk.
         read_receipts.find_and_process_events(
-            &event_id,
+            Some(&acknowledged_event_id),
             user_id,
             linked_chunk
                 .revents()
@@ -669,12 +684,13 @@ pub(crate) async fn compute_unread_counts<T>(
     // events. Reset the number of unreads, and recount them all.
     read_receipts.reset();
 
-    for event in linked_chunk
-        .events()
-        .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event))
-    {
-        read_receipts.process_event(event, user_id);
-    }
+    read_receipts.find_and_process_events(
+        None,
+        user_id,
+        linked_chunk
+            .events()
+            .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event)),
+    );
 
     debug!(?read_receipts, "no better receipt");
 }
@@ -1083,7 +1099,7 @@ mod tests {
         // When provided with no events, we report not finding the event to
         // which the receipt relates.
         let mut receipts = ReadReceipts::default();
-        assert!(receipts.find_and_process_events(ev0, user_id, [].iter().rev()).not());
+        assert!(receipts.find_and_process_events(Some(ev0), user_id, [].iter().rev()).not());
         assert_eq!(receipts.num_unread, 0);
         assert_eq!(receipts.num_notifications, 0);
         assert_eq!(receipts.num_mentions, 0);
@@ -1106,7 +1122,11 @@ mod tests {
         };
         assert!(
             receipts
-                .find_and_process_events(ev0, user_id, [make_event(event_id!("$1"))].iter().rev())
+                .find_and_process_events(
+                    Some(ev0),
+                    user_id,
+                    [make_event(event_id!("$1"))].iter().rev()
+                )
                 .not()
         );
         assert_eq!(receipts.num_unread, 42);
@@ -1122,7 +1142,11 @@ mod tests {
             num_mentions: 37,
             ..Default::default()
         };
-        assert!(receipts.find_and_process_events(ev0, user_id, [make_event(ev0)].iter().rev()));
+        assert!(receipts.find_and_process_events(
+            Some(ev0),
+            user_id,
+            [make_event(ev0)].iter().rev()
+        ));
         assert_eq!(receipts.num_unread, 0);
         assert_eq!(receipts.num_notifications, 0);
         assert_eq!(receipts.num_mentions, 0);
@@ -1138,7 +1162,7 @@ mod tests {
         assert!(
             receipts
                 .find_and_process_events(
-                    ev0,
+                    Some(ev0),
                     user_id,
                     [
                         make_event(event_id!("$1")),
@@ -1164,7 +1188,7 @@ mod tests {
         };
         assert!(
             receipts.find_and_process_events(
-                ev0,
+                Some(ev0),
                 user_id,
                 [
                     make_event(event_id!("$1")),
@@ -1190,7 +1214,7 @@ mod tests {
         };
         assert!(
             receipts.find_and_process_events(
-                ev0,
+                Some(ev0),
                 user_id,
                 [
                     make_event(ev0),
