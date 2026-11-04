@@ -75,6 +75,13 @@ enum SwiftCommand {
         /// default values provided by the Rust and Xcode toolchains.
         #[clap(long)]
         watchos_deployment_target: Option<String>,
+
+        /// The tvOS deployment target to use when building the framework.
+        ///
+        /// Defaults to not being set, which implies that the build will use the
+        /// default values provided by the Rust and Xcode toolchains.
+        #[clap(long)]
+        tvos_deployment_target: Option<String>,
     },
 }
 
@@ -95,6 +102,7 @@ impl SwiftArgs {
                 macos_deployment_target,
                 ios_deployment_target,
                 watchos_deployment_target,
+                tvos_deployment_target,
             } => {
                 // The dev profile seems to cause crashes on some platforms so
                 // we default to reldbg
@@ -110,6 +118,7 @@ impl SwiftArgs {
                     macos_deployment_target.as_deref(),
                     ios_deployment_target.as_deref(),
                     watchos_deployment_target.as_deref(),
+                    tvos_deployment_target.as_deref(),
                 )
             }
         }
@@ -140,6 +149,8 @@ enum Platform {
     IosSimulator,
     Watchos,
     WatchosSimulator,
+    Tvos,
+    TvosSimulator,
 }
 
 impl Platform {
@@ -151,6 +162,8 @@ impl Platform {
             Platform::IosSimulator => "iOS Simulator",
             Platform::Watchos => "watchOS",
             Platform::WatchosSimulator => "watchOS Simulator",
+            Platform::Tvos => "tvOS",
+            Platform::TvosSimulator => "tvOS Simulator",
         }
     }
 
@@ -163,6 +176,8 @@ impl Platform {
             Platform::IosSimulator => "ios-simulator",
             Platform::Watchos => "watchos",
             Platform::WatchosSimulator => "watchos-simulator",
+            Platform::Tvos => "tvos",
+            Platform::TvosSimulator => "tvos-simulator",
         }
     }
 }
@@ -259,6 +274,18 @@ const TARGETS: &[Target] = &[
         status: TargetStatus::Tier3,
         description: "watchOS Simulator (Intel)",
     },
+    Target {
+        triple: "aarch64-apple-tvos",
+        platform: Platform::Tvos,
+        status: TargetStatus::Tier3,
+        description: "tvOS",
+    },
+    Target {
+        triple: "aarch64-apple-tvos-sim",
+        platform: Platform::TvosSimulator,
+        status: TargetStatus::Tier3,
+        description: "tvOS Simulator",
+    },
 ];
 
 fn build_library() -> Result<()> {
@@ -315,6 +342,7 @@ fn build_xcframework(
     macos_deployment_target: Option<&str>,
     ios_deployment_target: Option<&str>,
     watchos_deployment_target: Option<&str>,
+    tvos_deployment_target: Option<&str>,
 ) -> Result<()> {
     let root_dir = workspace::root_path()?;
     let apple_dir = root_dir.join("bindings/apple");
@@ -353,6 +381,7 @@ fn build_xcframework(
             macos_deployment_target,
             ios_deployment_target,
             watchos_deployment_target,
+            tvos_deployment_target,
         )?
     };
     let libs = lipo_platform_libraries(&platform_build_paths, &generated_dir)?;
@@ -425,6 +454,7 @@ fn build_targets(
     macos_deployment_target: Option<&str>,
     ios_deployment_target: Option<&str>,
     watchos_deployment_target: Option<&str>,
+    tvos_deployment_target: Option<&str>,
 ) -> Result<HashMap<Platform, Vec<Utf8PathBuf>>> {
     let sh = sh();
 
@@ -442,6 +472,8 @@ fn build_targets(
         ios_deployment_target.map(|target| sh.push_env("IPHONEOS_DEPLOYMENT_TARGET", target));
     let _env_guard5 =
         watchos_deployment_target.map(|target| sh.push_env("WATCHOS_DEPLOYMENT_TARGET", target));
+    let _env_guard6 =
+        tvos_deployment_target.map(|target| sh.push_env("TVOS_DEPLOYMENT_TARGET", target));
 
     // `cargo build` would also produce the `lib` crate type, which silently
     // disables the profile's LTO. `cargo rustc` restricts the output to the
