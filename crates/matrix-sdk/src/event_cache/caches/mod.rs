@@ -33,7 +33,8 @@ use tokio::sync::{
 };
 
 use self::{
-    room::RoomEventCacheUpdate, subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
+    read_receipts::MaybeReceiptEventContent, room::RoomEventCacheUpdate,
+    subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
 };
 use super::{
     EventCacheError, EventsOrigin, Result, back_pagination_queue::BackPaginationQueue, states,
@@ -383,6 +384,7 @@ impl Caches {
                 aggregator::aggregate_timeline_and_read_receipts_for_threads(
                     &original_timeline,
                     own_read_receipts_for_threads,
+                    &own_read_receipts_for_all,
                     all_states.threads(),
                     all_states.room(),
                     &internals.room_version_rules.redaction,
@@ -390,11 +392,9 @@ impl Caches {
                 .await?
             };
 
-            for (thread_id, Aggregation { timeline, mut own_read_receipts }) in
+            for (thread_id, Aggregation { timeline, own_read_receipts }) in
                 timeline_and_read_receipts_for_threads
             {
-                own_read_receipts.extend(own_read_receipts_for_all.iter());
-
                 let has_new_timeline_events = timeline.events.is_empty().not();
 
                 if has_new_timeline_events.not() && own_read_receipts.is_none() {
@@ -503,6 +503,7 @@ impl Caches {
                 aggregator::aggregate_timeline_and_read_receipts_for_threads(
                     &original_timeline,
                     BTreeMap::new(),
+                    &MaybeReceiptEventContent::none(),
                     all_caches_states.threads(),
                     all_caches_states.room(),
                     &internals.room_version_rules.redaction,
