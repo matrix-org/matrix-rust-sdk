@@ -43,6 +43,7 @@ pub struct Aggregation {
 pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
     timeline: &'sync Timeline,
     own_read_receipts: BTreeMap<OwnedEventId, MaybeReceiptEventContent>,
+    own_read_receipts_for_all: &MaybeReceiptEventContent,
     existing_threads: StateLockReadGuard<'state, HashMap<OwnedEventId, ThreadEventCacheState>>,
     maybe_room: Option<StateLockReadGuard<'state, RoomEventCacheState>>,
     redaction_rules: &'sync RedactionRules,
@@ -212,6 +213,32 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
         // `default_entry`.
         new_events_by_thread.entry(thread_root).or_insert_with(default_entry).own_read_receipts =
             own_read_receipts;
+    }
+
+    for (acknowledged_event_id, rest) in own_read_receipts_for_all.iter() {
+        // We don't know the thread root. In that case, to know if the read
+        // receipt targets a particular thread, we need to scan each thread
+        // looking for the `acknowledged_event_id`.
+        //
+        // TODO: The `acknowledged_event_id` can be missing: in that case, the
+        // thread will never receive the receipts (automatic back-pagination
+        // could be required, but not here, it's not the correct place).
+        let Some(thread_root) =
+            find_thread_id_for(acknowledged_event_id, &existing_threads, maybe_room.as_ref())
+                .await?
+        else {
+            continue;
+        };
+
+        // 1. Create an empty `Timeline` if it doesn't exist so that it triggers
+        //    the update for this thread in `Caches`. This is done by
+        //    `default_entry`.
+        // 2. Accumulate the read receipt events.
+        new_events_by_thread
+            .entry(thread_root)
+            .or_insert_with(default_entry)
+            .own_read_receipts
+            .extend(Some((acknowledged_event_id, rest)));
     }
 
     Ok(new_events_by_thread)
