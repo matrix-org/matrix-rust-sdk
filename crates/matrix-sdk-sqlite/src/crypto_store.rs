@@ -16,12 +16,11 @@ use std::{
     collections::HashMap,
     fmt,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, RwLock},
 };
 
 use async_trait::async_trait;
-use deadpool::managed::PoolConfig;
 use matrix_sdk_base::cross_process_lock::CrossProcessLockGeneration;
 use matrix_sdk_crypto::{
     Account, DeviceData, GossipRequest, GossippedSecret, SecretInfo, TrackedUser, UserIdentityData,
@@ -54,14 +53,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     OpenStoreError, RuntimeConfig, Secret, SqliteStoreConfig,
-    connection::{
-        self, Connection as SqliteAsyncConn, Pool as SqlitePool, SqliteConnections,
-        SqliteConnectionsInner,
-    },
+    connection::{self, Connection, Connections, MaybeConnections, Pool, PoolConfig},
     error::{Error, Result},
     utils::{
-        EncryptableStore, Key, SqliteAsyncConnExt, SqliteKeyValueStoreAsyncConnExt,
-        SqliteKeyValueStoreConnExt, map_interact_err,
+        ConnectionExt, EncryptableStore, Key, KeyValueStoreConnectionExt,
+        KeyValueStoreSqliteConnectionExt,
     },
 };
 
@@ -75,10 +71,7 @@ pub struct SqliteCryptoStore {
 
     /// `Some` when active, `None` when closed. The outer `Mutex` serialises
     /// close/reopen with connection access.
-    connections: Arc<SqliteConnections>,
-
-    /// Retained so we can rebuild the pool on reopen.
-    db_path: PathBuf,
+    connections: Arc<MaybeConnections>,
 
     /// Retained so we can rebuild the pool on reopen.
     pool_config: PoolConfig,
@@ -116,9 +109,9 @@ impl SqliteCryptoStore {
     /// - `conn` - The connection to use for writing to the store.
     pub(crate) async fn create_raw(
         secret: Option<Secret>,
-        pool: SqlitePool,
-        conn: SqliteAsyncConn,
-        pool_config: PoolConfig,
+        pool: Pool,
+        conn: Connection,
+        pool_config: &PoolConfig,
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
         let store_cipher = match secret {
@@ -126,19 +119,16 @@ impl SqliteCryptoStore {
             None => None,
         };
 
-        let db_path = pool.manager().database_path.clone();
-
         Ok(Self {
             store_cipher,
             connections: Arc::new(
-                SqliteConnections::new(SqliteConnectionsInner {
+                MaybeConnections::new(Connections {
                     pool,
                     write_connection: Arc::new(Mutex::new(conn)),
                 })
                 .await,
             ),
-            db_path,
-            pool_config,
+            pool_config: pool_config.clone(),
             runtime_config,
             static_account: Arc::new(RwLock::new(None)),
             save_changes_lock: Default::default(),
@@ -167,12 +157,13 @@ impl SqliteCryptoStore {
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
         fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
 
-        let pool = config.build_pool_of_connections(DATABASE_NAME)?;
+        let pool = config.build_pool_of_connections(DATABASE_NAME);
         let pool_config = config.pool_config();
         let runtime_config = config.runtime_config();
 
         let this =
             Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
+
         this.write().await?.apply_runtime_config(runtime_config).await?;
 
         Ok(this)
@@ -181,9 +172,9 @@ impl SqliteCryptoStore {
     /// Create an SQLite-based crypto store using the given SQLite database
     /// pool. The given secret will be used to encrypt private data.
     async fn open_with_pool(
-        pool: SqlitePool,
+        pool: Pool,
         secret: Option<Secret>,
-        pool_config: PoolConfig,
+        pool_config: &PoolConfig,
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
         crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
@@ -234,23 +225,22 @@ impl SqliteCryptoStore {
 
     /// Acquire a connection for executing read operations.
     #[instrument(skip_all)]
-    async fn read(&self) -> Result<SqliteAsyncConn> {
-        let pool = {
-            let guard = self.connections.lock().await;
-            let conns = guard.as_ref().ok_or(Error::StoreClosed)?;
-            conns.pool.clone()
-        };
-        Ok(pool.get().await?)
+    async fn read(&self) -> Result<Connection> {
+        let get_new_read_connection =
+            { self.connections.lock().await.as_ref().ok_or(Error::StoreClosed)?.pool.get() };
+
+        Ok(get_new_read_connection.await?)
     }
 
     /// Acquire a connection for executing write operations.
     #[instrument(skip_all)]
-    pub(crate) async fn write(&self) -> Result<OwnedMutexGuard<SqliteAsyncConn>> {
+    pub(crate) async fn write(&self) -> Result<OwnedMutexGuard<Connection>> {
         let write_connection = {
             let guard = self.connections.lock().await;
             let conns = guard.as_ref().ok_or(Error::StoreClosed)?;
             conns.write_connection.clone()
         };
+
         let connection = write_connection.lock_owned().await;
 
         // Specify a busy timeout so that operations are automatically retried,
@@ -281,7 +271,7 @@ const DEHYDRATED_DEVICE_PICKLE_KEY: &str = "dehydrated_device_pickle_key";
 ///
 /// - `conn` - The connection to use.
 /// - `version` - the current version of the database.
-pub(crate) async fn initialize_store(conn: &SqliteAsyncConn, version: u8) -> Result<u8> {
+pub(crate) async fn initialize_store(conn: &Connection, version: u8) -> Result<u8> {
     if version == 0 {
         debug!("Creating database");
     } else if version < DATABASE_VERSION {
@@ -804,7 +794,7 @@ impl SqliteConnectionExt for rusqlite::Connection {
 }
 
 #[async_trait]
-trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
+trait SqliteObjectCryptoStoreExt: ConnectionExt {
     async fn get_sessions_for_sender_key(&self, sender_key: Key) -> Result<Vec<Vec<u8>>> {
         Ok(self
             .prepare("SELECT data FROM session WHERE sender_key = ?", |mut stmt| {
@@ -1141,7 +1131,7 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
 }
 
 #[async_trait]
-impl SqliteObjectCryptoStoreExt for SqliteAsyncConn {}
+impl SqliteObjectCryptoStoreExt for Connection {}
 
 #[async_trait]
 impl CryptoStore for SqliteCryptoStore {
@@ -1852,12 +1842,7 @@ impl CryptoStore for SqliteCryptoStore {
 
     async fn remove_custom_value(&self, key: &str) -> Result<()> {
         let key = key.to_owned();
-        self.write()
-            .await?
-            .interact(move |conn| conn.execute("DELETE FROM kv WHERE key = ?1", (&key,)))
-            .await
-            .map_err(map_interact_err)
-            .flatten()?;
+        self.write().await?.execute("DELETE FROM kv WHERE key = ?1", (key,)).await?;
         Ok(())
     }
 
@@ -1922,19 +1907,17 @@ impl CryptoStore for SqliteCryptoStore {
     }
 
     async fn close(&self) -> Result<()> {
-        connection::close_connections(&self.connections, "Crypto store").await;
+        connection::close_connections(&self.connections).await;
         Ok(())
     }
 
     async fn reopen(&self) -> Result<()> {
         connection::reopen_connections(
             &self.connections,
-            self.db_path.clone(),
-            self.pool_config,
+            self.pool_config.clone(),
             self.runtime_config,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
@@ -1998,13 +1981,13 @@ mod tests {
     #[async_test]
     async fn test_pool_size() {
         let store_open_config =
-            SqliteStoreConfig::new(TMP_DIR.path().join("test_pool_size")).pool_max_size(42);
+            SqliteStoreConfig::new(TMP_DIR.path().join("test_pool_size")).pool_desired_size(42);
 
         let store = SqliteCryptoStore::open_with_config(&store_open_config).await.unwrap();
 
         let guard = store.connections.lock().await;
         let conns = guard.as_ref().unwrap();
-        assert_eq!(conns.pool.status().max_size, 42);
+        assert_eq!(conns.pool.size(), 64);
     }
 
     /// Test that we didn't regress in our storage layer by loading data from a
@@ -2364,12 +2347,12 @@ mod tests {
         };
         use ruma::{TransactionId, events::secret::request::SecretName, owned_user_id};
 
-        use crate::utils::{EncryptableStore, SqliteAsyncConnExt};
+        use crate::utils::{ConnectionExt, EncryptableStore};
 
         // Create a database with version 16
         let tmpdir = tempdir().unwrap();
         let config = SqliteStoreConfig::new(tmpdir.path());
-        let pool = config.build_pool_of_connections(super::DATABASE_NAME).unwrap();
+        let pool = config.build_pool_of_connections(super::DATABASE_NAME);
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
         let old_data_store = SqliteCryptoStore::create_raw(
@@ -2437,12 +2420,12 @@ mod tests {
         use matrix_sdk_crypto::{GossipRequest, SecretInfo};
         use ruma::{TransactionId, events::secret::request::SecretName, owned_user_id};
 
-        use crate::utils::{EncryptableStore, SqliteAsyncConnExt};
+        use crate::utils::{ConnectionExt, EncryptableStore};
 
         // Create a database with version 16
         let tmpdir = tempdir().unwrap();
         let config = SqliteStoreConfig::new(tmpdir.path());
-        let pool = config.build_pool_of_connections(super::DATABASE_NAME).unwrap();
+        let pool = config.build_pool_of_connections(super::DATABASE_NAME);
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
         let old_data_store = SqliteCryptoStore::create_raw(

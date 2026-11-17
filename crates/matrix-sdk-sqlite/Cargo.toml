@@ -32,8 +32,7 @@ experimental-push-secrets = [
 as_variant.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
-deadpool-sync = { version = "0.2.0", default-features = false }
+flaque = { version = "0.3.1", default-features = false }
 fs4 = { version = "1.1.1", default-features = false }
 itertools.workspace = true
 matrix-sdk-base = { workspace = true, optional = true }

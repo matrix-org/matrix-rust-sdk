@@ -2,13 +2,12 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt, iter,
-    path::{Path, PathBuf},
+    path::Path,
     str::FromStr as _,
     sync::Arc,
 };
 
 use async_trait::async_trait;
-use deadpool::managed::PoolConfig;
 use matrix_sdk_base::{
     MinimalRoomMemberEvent, ROOM_VERSION_FALLBACK, ROOM_VERSION_RULES_FALLBACK, RoomInfo,
     RoomMemberships, RoomState, StateChanges, StateStore, StateStoreDataKey, StateStoreDataValue,
@@ -47,14 +46,11 @@ use tracing::{debug, instrument, warn};
 
 use crate::{
     OpenStoreError, RuntimeConfig, Secret, SqliteStoreConfig,
-    connection::{
-        self, Connection as SqliteAsyncConn, Pool as SqlitePool, SqliteConnections,
-        SqliteConnectionsInner,
-    },
+    connection::{self, Connection, Connections, MaybeConnections, Pool as SqlitePool, PoolConfig},
     error::{Error, Result},
     utils::{
-        EncryptableStore, Key, SqliteAsyncConnExt, SqliteKeyValueStoreAsyncConnExt,
-        SqliteKeyValueStoreConnExt, SqliteTransactionExt,
+        ConnectionExt, EncryptableStore, Key, KeyValueStoreConnectionExt,
+        KeyValueStoreSqliteConnectionExt, TransactionExt,
     },
 };
 
@@ -84,10 +80,7 @@ pub struct SqliteStateStore {
     store_cipher: Option<Arc<StoreCipher>>,
 
     /// `Some` when active, `None` when closed.
-    connections: Arc<SqliteConnections>,
-
-    /// Retained so we can rebuild the pool on reopen.
-    db_path: PathBuf,
+    connections: Arc<MaybeConnections>,
 
     /// Retained so we can rebuild the pool on reopen.
     pool_config: PoolConfig,
@@ -126,12 +119,17 @@ impl SqliteStateStore {
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
         fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
 
-        let pool = config.build_pool_of_connections(DATABASE_NAME)?;
-        let pool_config = config.pool_config;
+        let pool = config.build_pool_of_connections(DATABASE_NAME);
         let runtime_config = config.runtime_config;
 
-        let this =
-            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
+        let this = Self::open_with_pool(
+            pool,
+            config.secret.clone(),
+            config.pool_config.clone(),
+            runtime_config,
+        )
+        .await?;
+
         this.write().await?.apply_runtime_config(runtime_config).await?;
 
         Ok(this)
@@ -145,11 +143,9 @@ impl SqliteStateStore {
         pool_config: PoolConfig,
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
-        let db_path = pool.manager().database_path.clone();
         crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
 
         let conn = pool.get().await?;
-
         conn.enable_incremental_auto_vacuum().await?;
 
         let mut version = conn.db_version().await?;
@@ -166,13 +162,12 @@ impl SqliteStateStore {
         let this = Self {
             store_cipher,
             connections: Arc::new(
-                SqliteConnections::new(SqliteConnectionsInner {
+                MaybeConnections::new(Connections {
                     pool,
                     write_connection: Arc::new(Mutex::new(conn)),
                 })
                 .await,
             ),
-            db_path,
             pool_config,
             runtime_config,
         };
@@ -595,25 +590,21 @@ impl SqliteStateStore {
     /// Acquire a connection for executing read operations. Returns
     /// `StoreClosed` if closed.
     #[instrument(skip_all)]
-    async fn read(&self) -> Result<SqliteAsyncConn> {
-        let pool = {
-            let guard = self.connections.lock().await;
-            let conns = guard.as_ref().ok_or(Error::StoreClosed)?;
-            conns.pool.clone()
-        };
-        Ok(pool.get().await?)
+    async fn read(&self) -> Result<Connection> {
+        let get_new_read_connection =
+            { self.connections.lock().await.as_ref().ok_or(Error::StoreClosed)?.pool.get() };
+
+        Ok(get_new_read_connection.await?)
     }
 
     /// Acquire a connection for executing write operations. Returns
     /// `StoreClosed` if closed.
     #[instrument(skip_all)]
-    async fn write(&self) -> Result<OwnedMutexGuard<SqliteAsyncConn>> {
-        let write_conn = {
+    async fn write(&self) -> Result<OwnedMutexGuard<Connection>> {
+        let write_connection = {
             let guard = self.connections.lock().await;
-            let conns = guard.as_ref().ok_or(Error::StoreClosed)?;
-            conns.write_connection.clone()
+            guard.as_ref().ok_or(Error::StoreClosed)?.write_connection.clone().lock_owned().await
         };
-        let connection = write_conn.lock_owned().await;
 
         // Specify a busy timeout so that operations are automatically retried,
         // in case the database was marked as locked, which can happen
@@ -622,9 +613,9 @@ impl SqliteStateStore {
         // The timeout value is in milliseconds.
         //
         // See also https://www.sqlite.org/wal.html#sometimes_queries_return_sqlite_busy_in_wal_mode.
-        connection.execute_batch("PRAGMA busy_timeout = 2000;").await?;
+        write_connection.execute_batch("PRAGMA busy_timeout = 2000;").await?;
 
-        Ok(connection)
+        Ok(write_connection)
     }
 
     fn remove_maybe_stripped_room_data(
@@ -645,8 +636,7 @@ impl SqliteStateStore {
     }
 
     pub async fn get_db_size(&self) -> Result<Option<usize>> {
-        let read_conn = self.read().await?;
-        Ok(Some(read_conn.get_db_size().await?))
+        Ok(Some(self.read().await?.get_db_size().await?))
     }
 }
 
@@ -657,7 +647,7 @@ impl EncryptableStore for SqliteStateStore {
 }
 
 /// Initialize the database.
-async fn init(conn: &SqliteAsyncConn) -> Result<()> {
+async fn init(conn: &Connection) -> Result<()> {
     // First turn on WAL mode, this can't be done in the transaction, it fails
     // with the error message: "cannot change into wal mode from within a
     // transaction".
@@ -958,7 +948,7 @@ impl SqliteConnectionStateStoreExt for rusqlite::Connection {
 }
 
 #[async_trait]
-trait SqliteObjectStateStoreExt: SqliteAsyncConnExt {
+trait SqliteObjectStateStoreExt: ConnectionExt {
     async fn get_kv_blob(&self, key: Key) -> Result<Option<Vec<u8>>> {
         Ok(self
             .query_one("SELECT value FROM kv_blob WHERE key = ?", (key,), |row| row.get(0))
@@ -1215,7 +1205,7 @@ trait SqliteObjectStateStoreExt: SqliteAsyncConnExt {
 }
 
 #[async_trait]
-impl SqliteObjectStateStoreExt for SqliteAsyncConn {
+impl SqliteObjectStateStoreExt for Connection {
     async fn set_kv_blob(&self, key: Key, value: Vec<u8>) -> Result<()> {
         Ok(self.with_immediate_transaction(move |conn| conn.set_kv_blob(&key, &value)).await?)
     }
@@ -2676,19 +2666,17 @@ impl StateStore for SqliteStateStore {
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
-        connection::close_connections(&self.connections, "State store").await;
+        connection::close_connections(&self.connections).await;
         Ok(())
     }
 
     async fn reopen(&self) -> Result<(), Self::Error> {
         connection::reopen_connections(
             &self.connections,
-            self.db_path.clone(),
-            self.pool_config,
+            self.pool_config.clone(),
             self.runtime_config,
         )
-        .await?;
-        Ok(())
+        .await
     }
 }
 
@@ -2871,7 +2859,7 @@ mod encrypted_tests {
     use tempfile::{TempDir, tempdir};
 
     use super::SqliteStateStore;
-    use crate::{Base64Variant, SqliteStoreConfig, Synchronous, utils::SqliteAsyncConnExt};
+    use crate::{Base64Variant, SqliteStoreConfig, Synchronous, utils::ConnectionExt};
 
     static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
     static NUM: AtomicU32 = AtomicU32::new(0);
@@ -2946,12 +2934,12 @@ mod encrypted_tests {
     #[async_test]
     async fn test_pool_size() {
         let tmpdir_path = new_state_store_workspace();
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path).pool_max_size(42);
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path).pool_desired_size(42);
 
         let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
 
         let guard = store.connections.lock().await;
-        assert_eq!(guard.as_ref().unwrap().pool.status().max_size, 42);
+        assert_eq!(guard.as_ref().unwrap().pool.size(), 64);
     }
 
     #[async_test]
@@ -3410,7 +3398,7 @@ mod migration_tests {
     use crate::{
         OpenStoreError, Secret, SqliteStoreConfig, connection,
         error::{Error, Result},
-        utils::{EncryptableStore as _, SqliteAsyncConnExt, SqliteKeyValueStoreAsyncConnExt},
+        utils::{ConnectionExt, EncryptableStore as _, KeyValueStoreConnectionExt},
     };
 
     static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
@@ -3427,8 +3415,7 @@ mod migration_tests {
 
         fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir).unwrap();
 
-        let pool = config.build_pool_of_connections(DATABASE_NAME).unwrap();
-        let db_path = pool.manager().database_path.clone();
+        let pool = config.build_pool_of_connections(DATABASE_NAME);
         let conn = pool.get().await?;
 
         init(&conn).await?;
@@ -3441,14 +3428,13 @@ mod migration_tests {
         let this = SqliteStateStore {
             store_cipher,
             connections: Arc::new(
-                connection::SqliteConnections::new(connection::SqliteConnectionsInner {
+                connection::MaybeConnections::new(connection::Connections {
                     pool,
                     write_connection: Arc::new(Mutex::new(conn)),
                 })
                 .await,
             ),
-            db_path,
-            pool_config: deadpool::managed::PoolConfig::default(),
+            pool_config: config.pool_config.clone(),
             runtime_config: crate::RuntimeConfig::default(),
         };
         this.run_migrations(1, Some(version)).await?;

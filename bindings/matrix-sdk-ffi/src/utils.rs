@@ -42,7 +42,7 @@ pub(crate) fn u64_to_uint(u: u64) -> UInt {
 ///
 /// This is useful whenever such a data type may transitively call some
 /// runtime's `block_on` function in their `Drop` impl (since we lack async drop
-/// at the moment), like done in some `deadpool` drop impls.
+/// at the moment).
 pub(crate) struct AsyncRuntimeDropped<T>(ManuallyDrop<T>);
 
 impl<T> AsyncRuntimeDropped<T> {
