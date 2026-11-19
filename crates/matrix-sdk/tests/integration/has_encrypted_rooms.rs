@@ -5,7 +5,11 @@ use matrix_sdk::{
     Error, sliding_sync::Version as SlidingSyncVersion, test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
-use ruma::{RoomVersionId, UInt, api::client::sync::sync_events::msc4186, assign};
+use ruma::{
+    RoomVersionId, UInt,
+    api::{FeatureFlag, client::sync::sync_events::msc4186},
+    assign,
+};
 use serde_json::json;
 use wiremock::{
     Mock, ResponseTemplate,
@@ -25,6 +29,23 @@ async fn new_server_and_client() -> (MatrixMockServer, matrix_sdk::Client) {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     client.set_sliding_sync_version(SlidingSyncVersion::Unstable);
+
+    (server, client)
+}
+
+async fn new_server_and_client_with_the_stable_version() -> (MatrixMockServer, matrix_sdk::Client) {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().no_server_versions().build().await;
+
+    // The stable endpoint is only used if the server advertises it.
+    server
+        .mock_versions()
+        .with_feature(FeatureFlag::Msc4186Stable.as_str(), true)
+        .ok()
+        .mount()
+        .await;
+
+    client.set_sliding_sync_version(SlidingSyncVersion::Stable);
 
     (server, client)
 }
@@ -75,6 +96,61 @@ async fn test_has_encrypted_rooms_sends_a_minimal_filtered_request() {
             "lists": { "encrypted_rooms": { "count": 0 } },
             "rooms": {},
             "extensions": {},
+        })))
+        .expect(1)
+        .mount(server.server())
+        .await;
+
+    assert!(!client.has_encrypted_rooms(Duration::from_secs(10)).await.unwrap());
+}
+
+#[async_test]
+async fn test_has_encrypted_rooms_sends_a_minimal_filtered_request_on_the_stable_version() {
+    let (server, client) = new_server_and_client_with_the_stable_version().await;
+
+    // Only answer a request carrying exactly the expected list and filters, to
+    // ensure the client doesn't send a full sync request.
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v4/sync"))
+        .and(body_partial_json(json!({
+            "conn_id": "encrypted-rooms",
+            // The one-off request must not mark the user as online.
+            "set_presence": "offline",
+            "lists": {
+                "encrypted_rooms": {
+                    "range": [0, 0],
+                    "required_state": {
+                        "include": [{ "type": "m.room.encryption", "state_key": "" }],
+                    },
+                    "timeline_limit": 0,
+                    "filters": {
+                        "is_encrypted": true,
+                        "is_invited": false,
+                        "not_room_types": ["m.space"],
+                    },
+                },
+            },
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "pos": "pos",
+            "lists": { "encrypted_rooms": { "count": 1 } },
+        })))
+        .expect(1)
+        .mount(server.server())
+        .await;
+
+    assert!(client.has_encrypted_rooms(Duration::from_secs(10)).await.unwrap());
+}
+
+#[async_test]
+async fn test_has_encrypted_rooms_without_any_encrypted_room_on_the_stable_version() {
+    let (server, client) = new_server_and_client_with_the_stable_version().await;
+
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v4/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "pos": "pos",
+            "lists": { "encrypted_rooms": { "count": 0 } },
         })))
         .expect(1)
         .mount(server.server())
