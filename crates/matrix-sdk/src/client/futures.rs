@@ -114,6 +114,12 @@ where
                 return Ok(RetryRequest::No);
             }
 
+            // The access token we have right now was never rejected, retrying is enough.
+            if client.auth_ctx().has_valid_access_token() {
+                trace!("Token refresh: The current access token is not the rejected one.");
+                return Ok(RetryRequest::Yes);
+            }
+
             // Try to refresh the token and retry the request.
             if let Err(refresh_error) = client.refresh_access_token().await {
                 match &refresh_error {
