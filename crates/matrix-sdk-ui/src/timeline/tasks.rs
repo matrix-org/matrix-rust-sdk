@@ -62,8 +62,8 @@ pub(in crate::timeline) async fn pinned_events_task(
                 // The updates might have lagged, but the room event cache might
                 // have events, so retrieve them and add them back again to the
                 // timeline, after clearing it.
-                let (initial_events, _) = match pinned_events_cache.subscribe().await {
-                    Ok(initial_events) => initial_events,
+                let (initial_events, new_receiver) = match pinned_events_cache.subscribe().await {
+                    Ok(pair) => pair,
                     Err(err) => {
                         error!(
                             ?err,
@@ -72,6 +72,12 @@ pub(in crate::timeline) async fn pinned_events_task(
                         break;
                     }
                 };
+
+                // A lagged receiver is positioned at the oldest update still
+                // buffered in the channel, so those updates would be applied
+                // twice on top of the freshly reset timeline. Keep the new
+                // subscriber returned together with the initial events.
+                pinned_events_recv = new_receiver;
 
                 timeline_controller
                     .replace_with_initial_remote_events(initial_events, RemoteEventOrigin::Cache)
@@ -120,10 +126,15 @@ pub(in crate::timeline) async fn event_focused_task(
                 // The updates might have lagged, but the room event cache might
                 // have events, so retrieve them and add them back again to the
                 // timeline, after clearing it.
-                let Ok((initial_events, _)) = event_cache.subscribe().await else {
+                let Ok((initial_events, new_receiver)) = event_cache.subscribe().await else {
                     error!("Failed to subscribe to the event-focused cache");
                     break;
                 };
+
+                // The initial events and the subscriber are obtained together,
+                // so use the new subscriber instead of the lagged one to avoid
+                // replaying updates that are already in the reset timeline.
+                event_focused_events_recv = new_receiver;
 
                 timeline_controller
                     .replace_with_initial_remote_events(initial_events, RemoteEventOrigin::Cache)
@@ -161,10 +172,21 @@ pub(in crate::timeline) async fn thread_updates_task(
             Err(RecvError::Lagged(num_skipped)) => {
                 warn!(num_skipped, "Lagged behind event cache updates, resetting timeline");
 
-                // The updates might have lagged, but the room event cache might
-                // have events, so retrieve them and add them back again to the
-                // timeline, after clearing it.
-                _ = timeline_controller.init_with_thread_root(&event_cache).await;
+                // The updates might have lagged, but the thread event cache
+                // might have events, so retrieve them and add them back again
+                // to the timeline, after clearing it. `init_with_thread_root`
+                // also returns a fresh subscriber: keep it, otherwise the
+                // buffered updates would be applied a second time on top of
+                // the reset timeline.
+                match timeline_controller.init_with_thread_root(&event_cache).await {
+                    Ok((_, new_subscriber)) => {
+                        thread_event_cache_subscriber = new_subscriber;
+                    }
+                    Err(err) => {
+                        error!(?err, "Failed to reset the thread timeline after lagging");
+                        break;
+                    }
+                }
 
                 continue;
             }
@@ -232,8 +254,12 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                 // The updates might have lagged, but the room event cache might
                 // have events, so retrieve them and add them back again to the
                 // timeline, after clearing it.
-                let initial_events = match room_event_cache.events().await {
-                    Ok(initial_events) => initial_events,
+                // Subscribe again to get the initial events and a fresh
+                // subscriber in one step. The old subscriber would still
+                // deliver the buffered updates that caused the lag, which are
+                // already part of the reloaded events.
+                let (initial_events, new_subscriber) = match room_event_cache.subscribe().await {
+                    Ok(pair) => pair,
                     Err(err) => {
                         error!(
                             ?err,
@@ -242,6 +268,8 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                         break;
                     }
                 };
+
+                room_event_cache_subscriber = new_subscriber;
 
                 timeline_controller
                     .replace_with_initial_remote_events(initial_events, RemoteEventOrigin::Cache)

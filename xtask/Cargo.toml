@@ -20,13 +20,14 @@ clap = { workspace = true, features = ["derive"] }
 fs_extra = "1"
 indexmap.workspace = true
 regex = "1"
+cargo_metadata = "0.23.1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 uniffi_bindgen.workspace = true
 url.workspace = true
 # Please keep this at 0.2.2 as updates break stdin inheritance which the release
 # subcommand needs.
-xshell = "0.2.7"
+xshell = "0.2.2"
 
 [lints]
 workspace = true

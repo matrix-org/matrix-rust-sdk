@@ -12,7 +12,10 @@ use ruma::{
     OwnedRoomId,
     api::{
         FeatureFlag, SupportedVersions,
-        client::sync::sync_events::msc4186::{self as http, response},
+        client::sync::sync_events::{
+            msc4186::{self as http, response},
+            v4,
+        },
     },
     assign,
     directory::RoomTypeFilter,
@@ -231,44 +234,67 @@ impl Client {
             return Ok(true);
         }
 
-        if matches!(self.sliding_sync_version(), Version::None) {
+        let version = self.sliding_sync_version();
+
+        if matches!(version, Version::None) {
             return Err(super::Error::VersionIsMissing.into());
         }
 
         // Ask the server for an authoritative count using a one-off request on
         // a dedicated SS connection.
-        let list = assign!(http::request::List::default(), {
-            // Only fetch the first room. The default `room_details` requests
-            // no state and no timeline events.
-            ranges: vec![(uint!(0), uint!(0))],
-            room_details: assign!(http::request::RoomDetails::default(), {
-                required_state: vec![(StateEventType::RoomEncryption, "".to_owned())]
-            }),
-            filters: Some(assign!(http::request::ListFilters::default(), {
-                is_encrypted: Some(true),
-                is_invite: Some(false),
+        let required_state = assign!(v4::request::RequiredState::new(), {
+            include: vec![
+                v4::request::RequiredStateElement::new()
+                    .with_event_type(StateEventType::RoomEncryption)
+                    .with_state_key(String::new()),
+            ],
+        });
+        let list = assign!(v4::request::List::new(required_state, uint!(0)), {
+            // Only fetch the first room.
+            range: Some((uint!(0), uint!(0))),
+            filters: assign!(v4::request::ListFilters::new(), {
+                is_encrypted: v4::request::FilterMode::Only,
+                is_invited: v4::request::FilterMode::Exclude,
                 not_room_types: vec![RoomTypeFilter::Space],
-            })),
+            }),
         });
 
-        let request = assign!(http::Request::new(), {
+        let request = assign!(v4::Request::new(), {
             conn_id: Some(HAS_ENCRYPTED_ROOMS_CONNECTION_ID.to_owned()),
             lists: BTreeMap::from([(HAS_ENCRYPTED_ROOMS_LIST_NAME.to_owned(), list)]),
             // This request must not mark the user as online.
             set_presence: PresenceState::Offline,
         });
 
-        let response = timeout(async { self.send(request).await }, wait)
-            .await
-            .map_err(|_| crate::Error::Timeout)??;
+        let count = timeout(
+            async {
+                Ok::<_, crate::Error>(match version {
+                    Version::Stable => self
+                        .send(request)
+                        .await?
+                        .lists
+                        .get(HAS_ENCRYPTED_ROOMS_LIST_NAME)
+                        .map(|list| list.count),
+                    Version::None | Version::Unstable => self
+                        .send(http::Request::from(request))
+                        .await?
+                        .lists
+                        .get(HAS_ENCRYPTED_ROOMS_LIST_NAME)
+                        .map(|list| list.count),
+                })
+            },
+            wait,
+        )
+        .await
+        .map_err(|_| crate::Error::Timeout)??;
 
-        let Some(list) = response.lists.get(HAS_ENCRYPTED_ROOMS_LIST_NAME) else {
+        let Some(count) = count else {
             return Err(crate::Error::UnknownError(
                 "the sliding sync response is missing the encrypted rooms count".into(),
             ));
         };
 
-        Ok(u64::from(list.count) > 0)
+        Ok(u64::from(count) > 0)
     }
 
     /// Handle all the information provided in a sliding sync response, except
@@ -733,7 +759,7 @@ mod tests {
             )
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
             )
             .build()
             .await?;
@@ -907,7 +933,7 @@ mod tests {
             .sliding_sync("test")?
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
             )
             .build()
             .await?;

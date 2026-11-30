@@ -12,6 +12,8 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "experimental-prelude")]
+use std::ops::Deref;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Debug,
@@ -43,6 +45,7 @@ use matrix_sdk::{
         api::client::{
             account::request_openid_token,
             discovery::get_authorization_server_metadata::v1::Prompt as RumaOAuthPrompt,
+            presence::get_presence,
             push::{EmailPusherData, PusherIds, PusherInit, PusherKind as RumaPusherKind},
             retention::{RoomIdOrAllRooms, get_retention_configuration},
             room::{Visibility, create_room},
@@ -515,10 +518,16 @@ impl Client {
         let session_verification_controller: Arc<
             tokio::sync::RwLock<Option<SessionVerificationController>>,
         > = Default::default();
-        let controller = session_verification_controller.clone();
+        // The event handlers are owned by the SDK client, and the controller
+        // holds on to the SDK client too: they must only hold a weak
+        // reference to the controller, or the SDK client would never be
+        // dropped.
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(
             move |event: ToDeviceKeyVerificationRequestEvent| async move {
-                if let Some(session_verification_controller) = &*controller.clone().read().await {
+                let Some(controller) = controller.upgrade() else { return };
+
+                if let Some(session_verification_controller) = &*controller.read().await {
                     session_verification_controller
                         .process_incoming_verification_request(
                             &event.sender,
@@ -529,10 +538,12 @@ impl Client {
             },
         );
 
-        let controller = session_verification_controller.clone();
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(move |event: OriginalSyncRoomMessageEvent| async move {
+            let Some(controller) = controller.upgrade() else { return };
+
             if let MessageType::VerificationRequest(_) = &event.content.msgtype
-                && let Some(session_verification_controller) = &*controller.clone().read().await
+                && let Some(session_verification_controller) = &*controller.read().await
             {
                 session_verification_controller
                     .process_incoming_verification_request(&event.sender, event.event_id)
@@ -585,6 +596,12 @@ impl Client {
         }
 
         Ok(client)
+    }
+
+    #[cfg(feature = "experimental-prelude")]
+    /// get hold of the inner actual matrix client for reusing in other crates
+    pub fn cloned_inner(&self) -> MatrixClient {
+        self.inner.clone().deref().clone()
     }
 }
 
@@ -713,9 +730,9 @@ impl Client {
     }
 
     /// Login using JWT This is an implementation of the custom_login
-    /// https://docs.rs/matrix-sdk/latest/matrix_sdk/matrix_auth/struct.MatrixAuth.html#method.login_custom
+    /// <https://docs.rs/matrix-sdk/latest/matrix_sdk/matrix_auth/struct.MatrixAuth.html#method.login_custom>
     /// For more information on logging in with JWT:
-    /// https://element-hq.github.io/synapse/latest/jwt.html
+    /// <https://element-hq.github.io/synapse/latest/jwt.html>
     pub async fn custom_login_with_jwt(
         &self,
         jwt: String,
@@ -799,8 +816,7 @@ impl Client {
     ///   by the spec as external providers all have their own way to handle the
     ///   hint. However, it should be noted that when providing a user ID as a
     ///   hint for MAS (with no upstream provider), then the format to use is
-    ///   defined by [MSC4198]:
-    ///   https://github.com/matrix-org/matrix-spec-proposals/pull/4198
+    ///   defined by [MSC4198].
     ///
     /// - `device_id` - The unique ID that will be associated with the session.
     ///   If not set, a random one will be generated. It can be an existing
@@ -813,6 +829,8 @@ impl Client {
     ///   and the device ID according to the
     ///   [specification](https://spec.matrix.org/v1.15/client-server-api/#allocated-scope-tokens)
     ///   are always requested.
+    ///
+    ///   [MSC4198]: https://github.com/matrix-org/matrix-spec-proposals/pull/4198
     pub async fn url_for_oauth(
         &self,
         oauth_configuration: &OAuthConfiguration,
@@ -1218,9 +1236,10 @@ impl Client {
     ///
     /// Some deployments must not emit any request to the well-known URI of
     /// their domain. When disabled, [`Client::tile_server`] returns `None`,
-    /// [`Client::well_known_rtc_transports`] returns an empty list, and
-    /// [`Client::discover_rtc_transports`] doesn't fall back to the well-known
-    /// `m.rtc_foci`, relying only on the MSC4143 discovery endpoint.
+    /// [`matrix_sdk::Client::well_known_rtc_transports`] returns an empty list,
+    /// and [`matrix_sdk::Client::discover_rtc_transports`] doesn't fall
+    /// back to the well-known `m.rtc_foci`, relying only on the MSC4143
+    /// discovery endpoint.
     pub fn disable_well_known_lookup(&self, disable: bool) {
         self.inner.disable_well_known_lookup(disable);
     }
@@ -1328,6 +1347,12 @@ impl Client {
         immediate: bool,
     ) -> Result<(), ClientError> {
         Ok(self.inner.set_presence(presence.into(), None, immediate).await?)
+    }
+
+    /// Fetch the presence of a user from the homeserver.
+    pub async fn fetch_presence(&self, user_id: String) -> Result<PresenceInfo, ClientError> {
+        let user_id = <&UserId>::try_from(user_id.as_str())?;
+        Ok(self.inner.fetch_presence(user_id).await?.into())
     }
 
     /// Sets the [ClientDelegate] which will inform about authentication errors.
@@ -1620,6 +1645,50 @@ impl Client {
             .await?)
     }
 
+    /// Get a media file's content from the cache only, without fetching it from
+    /// the network.
+    ///
+    /// Returns `None` if it isn't cached.
+    pub async fn get_cached_media_content(
+        &self,
+        media_source: Arc<MediaSource>,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let source = (*media_source).clone().media_source;
+
+        Ok(self
+            .inner
+            .media()
+            .get_cached_media_content(&MediaRequestParameters { source, format: MediaFormat::File })
+            .await?)
+    }
+
+    /// Get a media thumbnail from the cache only, without fetching it from the
+    /// network.
+    ///
+    /// Returns `None` if it isn't cached.
+    #[uniffi::method(default(animated = false))]
+    pub async fn get_cached_media_thumbnail(
+        &self,
+        media_source: Arc<MediaSource>,
+        width: u64,
+        height: u64,
+        animated: bool,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let source = (*media_source).clone().media_source;
+
+        let mut settings = MediaThumbnailSettings::new(u64_to_uint(width), u64_to_uint(height));
+        settings.animated = animated;
+
+        Ok(self
+            .inner
+            .media()
+            .get_cached_media_content(&MediaRequestParameters {
+                source,
+                format: MediaFormat::Thumbnail(settings),
+            })
+            .await?)
+    }
+
     /// Get the homeserver-generated preview for a URL, as OpenGraph JSON.
     ///
     /// # Arguments
@@ -1752,7 +1821,7 @@ impl Client {
     /// all events in a room including those inside threads.
     ///
     /// This is useful to mitigate backend led wrong iOS app badges and work
-    /// around https://github.com/element-hq/element-x-ios/issues/3151
+    /// around <https://github.com/element-hq/element-x-ios/issues/3151>
     pub async fn mark_all_rooms_as_read(&self) -> Result<(), ClientError> {
         use matrix_sdk::room::Receipts;
         use matrix_sdk_base::RoomStateFilter;
@@ -2317,7 +2386,7 @@ impl Client {
     /// `GET /_matrix/client/v1/rtc/transports` endpoint (MSC4143). If the
     /// homeserver doesn't implement it, the well-known `m.rtc_foci` are used as
     /// a fallback, unless well-known discovery was disabled with
-    /// [`ClientBuilder::disable_well_known_lookup`] or
+    /// [`crate::ClientBuilder::disable_well_known_lookup`] or
     /// [`Client::disable_well_known_lookup`].
     ///
     /// Both the `m.livekit` and the legacy `livekit` transport types count as
@@ -2336,8 +2405,8 @@ impl Client {
     /// `GET /_matrix/client/v1/rtc/transports` endpoint (MSC4143). If the
     /// homeserver doesn't implement that endpoint, this falls back to the
     /// `m.rtc_foci` field of the well-known, unless well-known discovery was
-    /// disabled with [`ClientBuilder::disable_well_known_lookup`] or
-    /// [`Client::disable_well_known_lookup`].
+    /// disabled with [`crate::ClientBuilder::disable_well_known_lookup`] or
+    /// [`crate::Client::disable_well_known_lookup`].
     ///
     /// Returns `None` if neither source could provide transports, which is kept
     /// distinct from an empty list, i.e. a homeserver that advertises no
@@ -3193,6 +3262,31 @@ impl From<search_users::v3::Response> for SearchUsersResults {
     fn from(value: search_users::v3::Response) -> Self {
         let results: Vec<UserProfile> = value.results.iter().map(UserProfile::from).collect();
         SearchUsersResults { results, limited: value.limited }
+    }
+}
+
+/// A user's presence, as reported by the homeserver.
+#[derive(uniffi::Record)]
+pub struct PresenceInfo {
+    pub presence: PresenceState,
+    /// The user's status message, if they set one.
+    pub status_msg: Option<String>,
+    /// Whether the user is currently active.
+    pub currently_active: Option<bool>,
+    /// How long ago, in milliseconds, the user last performed an action.
+    pub last_active_ago_ms: Option<u64>,
+}
+
+impl From<get_presence::v3::Response> for PresenceInfo {
+    fn from(response: get_presence::v3::Response) -> Self {
+        Self {
+            presence: response.presence.into(),
+            status_msg: response.status_msg,
+            currently_active: response.currently_active,
+            last_active_ago_ms: response
+                .last_active_ago
+                .map(|ago| ago.as_millis().try_into().unwrap_or(u64::MAX)),
+        }
     }
 }
 
@@ -4301,6 +4395,38 @@ mod tests {
         std::thread::spawn(move || drop(ffi_client))
             .join()
             .expect("Client::drop panicked on a non-tokio thread");
+    }
+
+    /// The event handlers registered by `Client::new` must not keep the
+    /// session verification controller alive: the controller holds the SDK
+    /// client, which owns the event handlers, so that would be a reference
+    /// cycle, and the SDK client would never be dropped.
+    #[tokio::test]
+    async fn test_event_handlers_dont_keep_the_session_verification_controller_alive() {
+        use std::sync::Arc;
+
+        use matrix_sdk::{Client, config::RequestConfig};
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let sdk_client = Client::builder()
+            .homeserver_url("https://example.com")
+            .request_config(RequestConfig::new().disable_retry())
+            .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            .build()
+            .await
+            .unwrap();
+
+        let ffi_client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
+        let controller_cache = Arc::downgrade(&ffi_client.session_verification_controller);
+
+        drop(ffi_client);
+
+        // The SDK client is still alive, and so are its event handlers, but
+        // they don't keep the controller cache alive anymore.
+        assert!(
+            controller_cache.upgrade().is_none(),
+            "the event handlers should only hold a weak reference to the controller"
+        );
     }
 
     #[cfg(feature = "sqlite")]
