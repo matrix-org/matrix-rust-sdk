@@ -26,14 +26,14 @@ use tracing::warn;
 /// Convert a sliding sync response of the unstable version of MSC4186 to a
 /// response of the stable version.
 ///
-/// The conversion is lossy:
+/// The conversion drops:
 ///
-/// - the notification counts of the rooms are dropped, as the stable version
-///   doesn't have them,
-/// - the to-device and E2EE extensions are dropped, as their semantics differ
-///   between the two versions; they must be processed from the unstable
-///   response,
-/// - the receipts and typing events that can't be read are dropped.
+/// - the notification counts, which don't exist in the stable version,
+/// - everything but the invite state and the bump stamp of invited and knocked
+///   rooms, which only have stripped state in the stable version,
+/// - the to-device and E2EE extensions, which have different semantics in the
+///   stable version and must be processed from the unstable response,
+/// - the receipts and typing events that can't be read.
 pub fn response_to_stable(response: msc4186::Response) -> v4::Response {
     let msc4186::Response { pos, lists, rooms, extensions, .. } = response;
 
