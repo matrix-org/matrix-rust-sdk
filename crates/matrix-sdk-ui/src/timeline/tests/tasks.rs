@@ -16,14 +16,47 @@
 
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use matrix_sdk::test_utils::mocks::MatrixMockServer;
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{room_id, user_id};
+use tokio::time::timeout;
 
 use crate::timeline::{
     TimelineController, TimelineFocus, controller::TimelineSettings,
-    tasks::room_event_cache_updates_task,
+    subscriber::TimelineSubscriber, tasks::room_event_cache_updates_task,
 };
+
+async fn event_count(controller: &TimelineController) -> usize {
+    controller.items().await.iter().filter(|item| item.as_event().is_some()).count()
+}
+
+/// Waits until the timeline contains at least `expected` events, using
+/// `subscriber` to be notified of timeline updates, and returns the event
+/// count. Panics if this doesn't happen in a reasonable amount of time.
+async fn wait_for_event_count(
+    controller: &TimelineController,
+    subscriber: &mut TimelineSubscriber,
+    expected: usize,
+) -> usize {
+    let wait = async {
+        loop {
+            let count = event_count(controller).await;
+            if count >= expected {
+                return count;
+            }
+            subscriber.next().await.expect("the timeline subscriber must not be closed");
+        }
+    };
+
+    match timeout(Duration::from_secs(5), wait).await {
+        Ok(count) => count,
+        Err(_) => panic!(
+            "timed out waiting for {expected} events, the timeline has {}",
+            event_count(controller).await
+        ),
+    }
+}
 
 /// After a subscriber has lagged, the update task resets the timeline with the
 /// events currently in the cache. It must also start listening again from that
@@ -31,6 +64,8 @@ use crate::timeline::{
 /// appear twice in the timeline.
 #[async_test]
 async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
+    const MESSAGE_COUNT: usize = 40;
+
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let room_id = room_id!("!lagged:example.org");
@@ -45,7 +80,7 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
     let controller = TimelineController::new(
         room,
         &focus,
-        &event_cache,
+        event_cache,
         None,
         None,
         false,
@@ -59,7 +94,7 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
     // while pushing more updates than that, so its first `recv()` returns
     // `RecvError::Lagged`.
     let factory = EventFactory::new().room(room_id).sender(user_id!("@alice:example.org"));
-    for i in 0..40 {
+    for i in 0..MESSAGE_COUNT {
         server
             .sync_room(
                 &client,
@@ -69,6 +104,9 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
             .await;
     }
 
+    // Subscribe before spawning the task so no timeline update can be missed.
+    let (_, mut subscriber) = controller.subscribe().await;
+
     let task = tokio::spawn(room_event_cache_updates_task(
         room_event_cache,
         controller.clone(),
@@ -76,20 +114,12 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
         focus,
     ));
 
-    async fn event_count(controller: &TimelineController) -> usize {
-        controller.items().await.iter().filter(|item| item.as_event().is_some()).count()
-    }
-
     // The lagged task must reload all cached events, without duplicating any.
-    let mut count = 0;
-    for _ in 0..500 {
-        count = event_count(&controller).await;
-        if count == 40 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(count, 40, "the reset timeline must contain each cached event exactly once");
+    let count = wait_for_event_count(&controller, &mut subscriber, MESSAGE_COUNT).await;
+    assert_eq!(
+        count, MESSAGE_COUNT,
+        "the reset timeline must contain each cached event exactly once"
+    );
 
     // Updates sent after the resubscription must be applied exactly once too.
     server
@@ -100,15 +130,9 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
         )
         .await;
 
-    let mut count = 0;
-    for _ in 0..500 {
-        count = event_count(&controller).await;
-        if count == 41 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(count, 41, "an update after the reset must not be replayed");
+    let expected_count = MESSAGE_COUNT + 1;
+    let count = wait_for_event_count(&controller, &mut subscriber, expected_count).await;
+    assert_eq!(count, expected_count, "an update after the reset must not be replayed");
 
     task.abort();
 }
