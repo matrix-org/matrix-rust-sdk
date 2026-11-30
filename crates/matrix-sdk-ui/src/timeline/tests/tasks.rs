@@ -107,7 +107,7 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
     // Subscribe before spawning the task so no timeline update can be missed.
     let (_, mut subscriber) = controller.subscribe().await;
 
-    let task = tokio::spawn(room_event_cache_updates_task(
+    let task = matrix_sdk_common::executor::spawn(room_event_cache_updates_task(
         room_event_cache,
         controller.clone(),
         lagged_subscriber,
