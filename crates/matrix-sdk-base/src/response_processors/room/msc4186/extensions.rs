@@ -22,10 +22,14 @@ use matrix_sdk_common::deserialized_responses::{TimelineEvent, TimelineEventKind
 use ruma::events::AnySyncTimelineEvent;
 use ruma::{
     OwnedRoomId, RoomId,
-    api::client::sync::sync_events::msc4186 as http,
-    events::{AnySyncEphemeralRoomEvent, SyncEphemeralRoomEvent, receipt::ReceiptEventContent},
+    api::client::sync::sync_events::v4,
+    events::{
+        AnySyncEphemeralRoomEvent, SyncEphemeralRoomEvent,
+        receipt::{ReceiptEventContent, SyncReceiptEvent},
+    },
     serde::Raw,
 };
+use serde_json::{json, value::to_raw_value};
 #[cfg(feature = "unstable-msc4354")]
 use tracing::trace;
 
@@ -47,16 +51,28 @@ use crate::{
 /// Dispatch the ephemeral events in the `extensions.typing` part of the
 /// response.
 pub fn dispatch_typing_ephemeral_events(
-    typing: &http::response::Typing,
+    typing: &v4::response::Typing,
     joined_room_updates: &mut BTreeMap<OwnedRoomId, JoinedRoomUpdate>,
 ) {
-    for (room_id, raw) in &typing.rooms {
+    for (room_id, content) in &typing.rooms {
+        let event = to_raw_value(&json!({ "type": "m.typing", "content": content }))
+            .expect("serializing a JSON value never fails");
+
         joined_room_updates
             .entry(room_id.to_owned())
             .or_default()
             .ephemeral
-            .push(raw.clone().cast());
+            .push(Raw::from_json(event));
     }
+}
+
+/// Build the receipt ephemeral event from its content, as found in the
+/// `extensions.receipts` part of the response.
+pub fn receipt_event_from_content(content: &Raw<ReceiptEventContent>) -> Raw<SyncReceiptEvent> {
+    Raw::from_json(
+        to_raw_value(&json!({ "type": "m.receipt", "content": content }))
+            .expect("serializing a JSON value never fails"),
+    )
 }
 
 /// Dispatch the ephemeral event in the `extensions.receipts` part of the
@@ -73,7 +89,7 @@ pub fn dispatch_receipt_ephemeral_event_for_room(
 
 pub fn room_account_data(
     context: &mut Context,
-    account_data: &http::response::AccountData,
+    account_data: &v4::response::AccountData,
     room_updates: &mut RoomUpdates,
     state_store: &BaseStateStore,
 ) {
@@ -119,8 +135,8 @@ pub fn room_account_data(
 /// up to date.
 #[cfg(feature = "unstable-msc4354")]
 pub async fn sticky_events(
-    sticky_events: &http::response::StickyEvents,
-    rooms: &BTreeMap<OwnedRoomId, http::response::Room>,
+    sticky_events: &v4::response::StickyEvents,
+    rooms: &BTreeMap<OwnedRoomId, v4::response::Room>,
     joined_room_updates: &BTreeMap<OwnedRoomId, JoinedRoomUpdate>,
     state_store: &BaseStateStore,
     #[cfg(feature = "e2e-encryption")] e2ee: &e2ee::E2EE<'_>,
@@ -154,7 +170,9 @@ pub async fn sticky_events(
 
         // The sticky events of the timeline, paired with their processed (i.e.
         // decrypted) counterparts.
-        if let Some(room_response) = rooms.get(room_id) {
+        if let Some(v4::response::RoomData::Full(room_response)) =
+            rooms.get(room_id).map(|room| &room.data)
+        {
             // The processed timeline has one event per raw event, in order. Not
             // having it (or, defensively, having a different number of events)
             // means decrypting the encrypted ones here.
