@@ -14,6 +14,8 @@
 
 //! Extend `BaseClient` with capabilities to handle MSC4186.
 
+mod stable;
+
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
 use matrix_sdk_common::timer;
@@ -24,6 +26,7 @@ use ruma::{
 use tokio::sync::MutexGuard;
 use tracing::{instrument, trace};
 
+pub use self::stable::response_to_stable;
 use super::BaseClient;
 use crate::{
     RequestedRequiredStates,
