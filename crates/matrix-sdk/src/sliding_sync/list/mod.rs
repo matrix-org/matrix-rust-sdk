@@ -440,6 +440,12 @@ pub enum SlidingSyncMode {
     /// Only sync the specific defined window/range.
     Selective {
         /// The specific defined range.
+        ///
+        /// It is optional on purpose: [MSC4186] doesn't require a range in a
+        /// list request. Don't replace it with a default range.
+        ///
+        /// [MSC4186]: https://github.com/matrix-org/matrix-spec-proposals/blob/main/proposals/4186-simplified-sliding-sync.md#synclistconfig
+        #[serde(default, alias = "ranges", deserialize_with = "deserialize_range_or_ranges")]
         range: Option<Range>,
     },
 
@@ -489,6 +495,26 @@ impl SlidingSyncMode {
     pub fn new_growing(batch_size: u32) -> SlidingSyncWindowedModeBuilder {
         SlidingSyncWindowedModeBuilder::new(WindowedModeBuilderKind::Growing, batch_size)
     }
+}
+
+/// Deserialize the range of [`SlidingSyncMode::Selective`], supporting the
+/// previous format where it was a list of ranges. In that case, only the first
+/// range is kept.
+fn deserialize_range_or_ranges<'de, D>(deserializer: D) -> Result<Option<Range>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RangeOrRanges {
+        Range(Option<Range>),
+        Ranges(Vec<Range>),
+    }
+
+    Ok(match RangeOrRanges::deserialize(deserializer)? {
+        RangeOrRanges::Range(range) => range,
+        RangeOrRanges::Ranges(ranges) => ranges.into_iter().next(),
+    })
 }
 
 #[cfg(test)]
@@ -1147,6 +1173,28 @@ mod tests {
                     "range": null
                 }
             })
+        );
+    }
+
+    #[test]
+    fn test_sliding_sync_mode_deserialization_from_previous_format() {
+        let from_json = |json| serde_json::from_value::<SlidingSyncMode>(json).unwrap();
+
+        assert_eq!(
+            from_json(json!({ "Selective": { "ranges": [] } })),
+            SlidingSyncMode::Selective { range: None }
+        );
+        assert_eq!(
+            from_json(json!({ "Selective": { "ranges": [{ "start": 0, "end": 9 }] } })),
+            SlidingSyncMode::Selective { range: Some(0..=9) }
+        );
+        assert_eq!(
+            from_json(json!({
+                "Selective": {
+                    "ranges": [{ "start": 0, "end": 9 }, { "start": 20, "end": 29 }]
+                }
+            })),
+            SlidingSyncMode::Selective { range: Some(0..=9) }
         );
     }
 
