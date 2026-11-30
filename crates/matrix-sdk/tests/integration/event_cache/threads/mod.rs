@@ -1270,6 +1270,21 @@ async fn test_thread_summary_counts_replies_loaded_by_room_pagination() {
     let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
     assert_eq!(outcome.events.len(), 3);
 
+    // The room cache broadcasts the events, then the updated summary.
+    {
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
+                room_stream.recv()
+        );
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateThreadSummary { thread_root, thread_summary }) =
+                room_stream.recv()
+        );
+        assert_eq!(thread_root, thread_root_id);
+        assert_eq!(thread_summary.latest_reply.as_deref(), Some(thread_resp3_id));
+        assert_eq!(thread_summary.num_replies, 3);
+    }
+
     // The three replies are known now.
     let (_thread_root, replies) = room_event_cache
         .find_event_with_relations(thread_root_id, Some(vec![RelationType::Thread]))
@@ -1330,5 +1345,73 @@ async fn test_room_pagination_does_not_count_replies_of_an_unknown_thread() {
     let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
     assert_eq!(outcome.events.len(), 1);
 
+    // The summaries are updated in the background: wait a bit, to make sure
+    // nothing happens.
+    sleep(Duration::from_millis(200)).await;
+
     assert!(event_cache.thread_info(room_id, thread_root_id).await.unwrap().is_none());
+}
+
+#[async_test]
+async fn test_room_pagination_does_not_count_replies_of_a_thread_without_summary() {
+    // A thread cache exists, but it has never seen an event: the thread has no
+    // summary. A back-pagination of the room loads a reply of this thread. It
+    // must not start counting the replies either: the count would come with
+    // no latest reply.
+
+    let server = MatrixMockServer::new().await;
+    let client = client_with_threading_support(&server).await;
+
+    let room_id = room_id!("!galette:saucisse.bzh");
+    let thread_root_id = event_id!("$thread_root");
+    let thread_resp_id = event_id!("$thread_resp");
+
+    let event_cache = client.event_cache().unwrap();
+
+    // Receive an event which isn't part of the thread, after a gap.
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("Hello").event_id(event_id!("$hello")))
+                .set_timeline_prev_batch("prev_batch".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+    // Open the thread: it's known now, with an empty summary.
+    let (_thread_event_cache, _drop_handles) =
+        event_cache.thread(room_id, thread_root_id).await.unwrap();
+
+    let thread_info = event_cache.thread_info(room_id, thread_root_id).await.unwrap().unwrap();
+    assert!(thread_info.latest_event.is_none());
+    assert_eq!(thread_info.number_of_replies, 0);
+
+    // Paginate the room backwards: the gap is filled with a reply of the
+    // thread.
+    server
+        .mock_room_messages()
+        .match_from("prev_batch")
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("Thread reply")
+                .in_thread(thread_root_id, thread_root_id)
+                .event_id(thread_resp_id),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+
+    let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+    assert_eq!(outcome.events.len(), 1);
+
+    // The summaries are updated in the background: wait a bit, to make sure
+    // nothing happens.
+    sleep(Duration::from_millis(200)).await;
+
+    let thread_info = event_cache.thread_info(room_id, thread_root_id).await.unwrap().unwrap();
+    assert!(thread_info.latest_event.is_none());
+    assert_eq!(thread_info.number_of_replies, 0);
 }
