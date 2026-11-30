@@ -114,7 +114,8 @@ where
                 return Ok(RetryRequest::No);
             }
 
-            // The access token we have right now was never rejected, retrying is enough.
+            // The access token we have right now was never rejected, retrying
+            // is enough.
             if client.auth_ctx().has_valid_access_token() {
                 trace!("Token refresh: The current access token is not the rejected one.");
                 return Ok(RetryRequest::Yes);
