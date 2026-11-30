@@ -26,7 +26,6 @@ use eyeball::SharedObservable;
 use matrix_sdk_base::{
     deserialized_responses::{AmbiguityChange, ThreadSummary},
     event_cache::Event,
-    serde_helpers::extract_thread_root,
     sync::Timeline,
 };
 use ruma::{
@@ -90,6 +89,7 @@ impl fmt::Debug for RoomEventCache {
 
 impl RoomEventCache {
     /// Create a new [`RoomEventCache`] using the given room and store.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         room_id: OwnedRoomId,
         weak_room: WeakRoom,
@@ -97,6 +97,7 @@ impl RoomEventCache {
         state: CacheStateLock<RoomStateSelector>,
         shared_pagination_status: SharedObservable<SharedPaginationStatus>,
         auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+        stale_thread_summaries_sender: mpsc::UnboundedSender<StaleThreadSummaries>,
         update_sender: RoomEventCacheUpdateSender,
     ) -> Self {
         Self {
@@ -108,6 +109,7 @@ impl RoomEventCache {
                 update_sender,
                 pagination_batch_token_notifier: Notify::new(),
                 auto_shrink_sender,
+                stale_thread_summaries_sender,
                 shared_pagination_status,
             }),
         }
@@ -350,6 +352,21 @@ impl RoomEventCache {
     }
 }
 
+/// The threads of a room for which a back-pagination of the room has loaded
+/// in-thread events: their summaries are out of date.
+///
+/// A room cache doesn't know the thread caches, so it can't update the
+/// summaries itself. It sends this message instead, see
+/// `tasks::update_stale_thread_summaries_task`.
+#[derive(Debug)]
+pub(in super::super) struct StaleThreadSummaries {
+    /// The room the threads are part of.
+    pub room_id: OwnedRoomId,
+
+    /// The roots of the threads.
+    pub thread_ids: BTreeSet<OwnedEventId>,
+}
+
 /// The (non-cloneable) details of the `RoomEventCache`.
 pub(super) struct RoomEventCacheInner {
     /// The room id for this room.
@@ -373,6 +390,12 @@ pub(super) struct RoomEventCacheInner {
     /// See doc comment around [`EventCache::auto_shrink_linked_chunk_task`] for
     /// more details.
     auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+
+    /// Sender to tell which threads got in-thread events from a
+    /// back-pagination of this room.
+    ///
+    /// See doc comment of [`StaleThreadSummaries`].
+    stale_thread_summaries_sender: mpsc::UnboundedSender<StaleThreadSummaries>,
 
     /// Update sender for this room.
     update_sender: RoomEventCacheUpdateSender,
@@ -513,51 +536,6 @@ impl RoomEventCacheInner {
                 RoomEventCacheUpdate::UpdateMembers { ambiguity_changes, avatar_changes },
                 None,
             );
-        }
-
-        Ok(())
-    }
-
-    /// Update the summary of the threads that have new in-thread events after
-    /// a back-pagination of the room.
-    ///
-    /// The number of replies of a thread is the number of in-thread events the
-    /// Event Cache knows. A sync updates it when it brings in-thread events; a
-    /// back-pagination of the room can bring some too.
-    ///
-    /// Only the threads that have a `ThreadInfo` already are updated. For the
-    /// other ones, the summary bundled with the thread root is more accurate
-    /// than the count of the few replies that have just been loaded.
-    async fn update_thread_summaries(&self, events: &[Event]) -> Result<()> {
-        let thread_ids = events
-            .iter()
-            .filter_map(|event| extract_thread_root(event.raw()))
-            .collect::<BTreeSet<_>>();
-
-        if thread_ids.is_empty() {
-            return Ok(());
-        }
-
-        let Some(room) = self.weak_room.get() else {
-            // The client is shutting down.
-            return Ok(());
-        };
-        let client = room.client();
-        let Some(event_cache) = client.event_cache() else {
-            return Ok(());
-        };
-
-        let all_caches = event_cache.inner.all_caches_for_room(&self.room_id).await?;
-
-        for thread_id in thread_ids {
-            if event_cache.thread_info(&self.room_id, &thread_id).await?.is_none() {
-                continue;
-            }
-
-            let thread = all_caches.thread(thread_id).await?;
-            let new_thread_summary = thread.update_thread_summary().await?;
-
-            all_caches.room.update_thread_summary(thread.thread_id(), new_thread_summary)?;
         }
 
         Ok(())
