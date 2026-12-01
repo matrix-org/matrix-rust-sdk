@@ -2325,6 +2325,7 @@ mod encrypted_tests {
             .expect("Can't create a passphrase protected store")
     }
     cryptostore_integration_tests!();
+    cryptostore_integration_tests_time!();
 
     /// Test that we can migrate a store created with a passphrase, to being
     /// encrypted with a key instead.
