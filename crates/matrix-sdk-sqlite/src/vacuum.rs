@@ -32,10 +32,12 @@ use std::{
     time::Duration,
 };
 
+use deadpool::managed::PoolConfig;
 use tracing::{info, warn};
 
 use crate::{
-    connection::Pool,
+    RuntimeConfig,
+    connection::{self, Pool, SqliteConnections},
     error::{Error, Result},
 };
 
@@ -107,6 +109,71 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool) {
             warn!(%error, "Failed to convert the database to incremental auto-vacuum");
         }
     }
+}
+
+/// Compact the database of a store with [`vacuum_into_and_swap`].
+///
+/// The connections of the store are closed during the compaction, then
+/// replaced by new ones. The lock on the connections is held during the whole
+/// operation, so calls to the store wait until the compaction is done, rather
+/// than failing. Failing would lose data: for example, the event cache keeps
+/// in memory the changes it fails to save, and its state would diverge from the
+/// database.
+///
+/// In-flight operations get [`connection::POOL_DRAIN_TIMEOUT`] to release
+/// their connections. If they don't, e.g. because they wait for another
+/// connection of this store, the compaction is abandoned, so it never
+/// deadlocks.
+pub(crate) async fn compact_store(
+    connections: &SqliteConnections,
+    db_path: PathBuf,
+    pool_config: PoolConfig,
+    runtime_config: RuntimeConfig,
+    label: &str,
+) -> Result<()> {
+    let mut guard = connections.lock().await;
+
+    // Don't reopen a store that was closed on purpose.
+    let Some(inner) = guard.take() else {
+        return Err(Error::StoreClosed);
+    };
+
+    // Wait for any in-flight write to finish.
+    let Ok(write_guard) = tokio::time::timeout(
+        connection::POOL_DRAIN_TIMEOUT,
+        inner.write_connection.clone().lock_owned(),
+    )
+    .await
+    else {
+        // Nothing was closed yet, keep using the current connections.
+        *guard = Some(inner);
+        return Err(Error::Compaction("timed out waiting for an in-flight write".to_owned()));
+    };
+
+    info!("{label}: closing the connections to compact the database");
+
+    let connection::SqliteConnectionsInner { pool, write_connection } = inner;
+    pool.close();
+    connection::close_locked_connection(write_guard, write_connection).await;
+
+    let result = if connection::wait_for_pool_to_drain(&pool, connection::POOL_DRAIN_TIMEOUT).await
+    {
+        let path = db_path.clone();
+        match tokio::task::spawn_blocking(move || vacuum_into_and_swap(&path)).await {
+            Ok(result) => result,
+            Err(error) => Err(Error::Compaction(error.to_string())),
+        }
+    } else {
+        Err(Error::Compaction("timed out waiting for in-flight reads".to_owned()))
+    };
+
+    // Whatever happened, the pool is closed: replace it. If this fails, the
+    // store stays closed, like when reopening it fails.
+    *guard = Some(connection::build_connections(db_path, pool_config, runtime_config).await?);
+
+    info!("{label}: connections reopened after compacting the database");
+
+    result
 }
 
 /// Compact the database file at `db_path`, without holding a copy of the

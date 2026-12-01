@@ -2661,7 +2661,16 @@ impl StateStore for SqliteStateStore {
     }
 
     async fn optimize(&self) -> Result<(), Self::Error> {
-        Ok(self.vacuum().await?)
+        // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
+        // the database in memory, or doubling the size of the WAL file.
+        Ok(crate::vacuum::compact_store(
+            &self.connections,
+            self.db_path.clone(),
+            self.pool_config,
+            self.runtime_config,
+            "State store",
+        )
+        .await?)
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
@@ -3124,6 +3133,147 @@ mod encrypted_tests {
             size_after_open < size_with_free_pages,
             "{size_after_open} should be smaller than {size_with_free_pages}"
         );
+    }
+
+    #[async_test]
+    async fn test_optimize_compacts_database() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+
+        let pragma = async |store: &SqliteStateStore, name: &'static str| {
+            store
+                .write()
+                .await
+                .unwrap()
+                .query_row(format!("PRAGMA {name}"), (), |row| {
+                    row.get::<_, rusqlite::types::Value>(0)
+                })
+                .await
+                .unwrap()
+        };
+
+        // Keep some data, and create a lot of free pages.
+        store
+            .set_kv_data(
+                StateStoreDataKey::SyncToken,
+                StateStoreDataValue::SyncToken("foo".to_owned()),
+            )
+            .await
+            .unwrap();
+        for i in 0..10 {
+            store.set_custom_value(format!("key{i}").as_bytes(), vec![42; 100_000]).await.unwrap();
+        }
+        for i in 0..10 {
+            store.remove_custom_value(format!("key{i}").as_bytes()).await.unwrap();
+        }
+        assert_ne!(pragma(&store, "freelist_count").await, 0.into());
+
+        // Move the content of the WAL into the database file before measuring
+        // it.
+        store.write().await.unwrap().wal_checkpoint().await;
+        let metadata_before = std::fs::metadata(&db_path).unwrap();
+
+        store.optimize().await.unwrap();
+
+        // The database file was replaced by a compacted copy, and kept its
+        // modes.
+        let metadata_after = std::fs::metadata(&db_path).unwrap();
+        assert!(metadata_after.len() < metadata_before.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(metadata_after.ino(), metadata_before.ino());
+        }
+        assert_eq!(pragma(&store, "freelist_count").await, 0.into());
+        assert_eq!(pragma(&store, "auto_vacuum").await, 2.into());
+        assert_eq!(pragma(&store, "journal_mode").await, "wal".to_owned().into());
+
+        // The store was reopened, and still has the data.
+        assert_matches!(
+            store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap(),
+            Some(StateStoreDataValue::SyncToken(token)) => {
+                assert_eq!(token, "foo");
+            }
+        );
+        store.set_custom_value(b"after", b"optimize".to_vec()).await.unwrap();
+        assert_eq!(store.get_custom_value(b"after").await.unwrap().unwrap(), b"optimize");
+    }
+
+    #[async_test]
+    async fn test_optimize_does_not_reopen_closed_store() {
+        let tmpdir_path = new_state_store_workspace();
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        store.close().await.unwrap();
+
+        store.optimize().await.unwrap_err();
+
+        // The store is still closed.
+        store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap_err();
+    }
+
+    #[async_test]
+    async fn test_store_calls_wait_during_optimize() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        store.set_custom_value(b"before", b"optimize".to_vec()).await.unwrap();
+
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&db_path).unwrap().ino()
+        };
+
+        let optimize_task = tokio::spawn({
+            let store = store.clone();
+            async move { store.optimize().await }
+        });
+
+        // Wait for the compaction to hold the connections.
+        while store.connections.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        // Calls made during the compaction wait for it, instead of failing.
+        store.set_custom_value(b"during", b"optimize".to_vec()).await.unwrap();
+        assert_eq!(store.get_custom_value(b"before").await.unwrap().unwrap(), b"optimize");
+        assert!(optimize_task.is_finished());
+        optimize_task.await.unwrap().unwrap();
+
+        // The compaction did happen.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(std::fs::metadata(&db_path).unwrap().ino(), inode_before);
+        }
+
+        assert_eq!(store.get_custom_value(b"during").await.unwrap().unwrap(), b"optimize");
+    }
+
+    #[async_test]
+    async fn test_optimize_gives_up_if_a_write_does_not_finish() {
+        let tmpdir_path = new_state_store_workspace();
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        store.set_custom_value(b"before", b"optimize".to_vec()).await.unwrap();
+
+        // An in-flight write holds the write connection during the whole
+        // compaction.
+        let write_guard = store.write().await.unwrap();
+        store.optimize().await.unwrap_err();
+        drop(write_guard);
+
+        // The store kept working.
+        assert_eq!(store.get_custom_value(b"before").await.unwrap().unwrap(), b"optimize");
+        store.set_custom_value(b"after", b"optimize".to_vec()).await.unwrap();
     }
 
     statestore_integration_tests!();
