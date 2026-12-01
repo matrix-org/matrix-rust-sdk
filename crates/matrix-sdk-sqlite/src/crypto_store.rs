@@ -186,6 +186,8 @@ impl SqliteCryptoStore {
         pool_config: PoolConfig,
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool).await;
+
         let conn = pool.get().await?;
 
         conn.enable_incremental_auto_vacuum().await?;
