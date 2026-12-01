@@ -118,15 +118,14 @@ pub use memorystore::MemoryStore;
 pub use traits::{CryptoStore, DynCryptoStore, IntoCryptoStore};
 
 use self::caches::{SequenceNumber, StoreCache, StoreCacheGuard, UsersForKeyQuery};
+#[cfg(feature = "unstable-msc3814")]
+pub use crate::dehydrated_devices::DehydrationError;
+pub use crate::gossiping::{GossipRequest, SecretInfo};
 use crate::types::{
     events::room_key_withheld::RoomKeyWithheldContent, room_history::RoomKeyBundle,
 };
 #[cfg(feature = "experimental-x509-identity-verification")]
 use crate::x509::{X509Signer, X509Verifier};
-pub use crate::{
-    dehydrated_devices::DehydrationError,
-    gossiping::{GossipRequest, SecretInfo},
-};
 
 /// A wrapper for our CryptoStore trait object.
 ///
@@ -566,6 +565,7 @@ pub enum SecretsBundleExportError {
 
 impl Store {
     /// Create a new Store. A thin wrapper for [`Store::new_with_x509`].
+    #[cfg(any(test, feature = "testing", feature = "unstable-msc3814"))]
     pub(crate) fn new(
         account: StaticAccountData,
         identity: Arc<Mutex<PrivateCrossSigningIdentity>>,
@@ -1995,11 +1995,13 @@ mod tests {
     use strass::assert_let;
     use vodozemac::{Ed25519Keypair, megolm::SessionKey};
 
+    #[cfg(feature = "unstable-msc3814")]
+    use crate::store::types::DehydratedDeviceKey;
     use crate::{
         Account, OlmMachine,
         machine::test_helpers::get_machine_pair,
         olm::{InboundGroupSession, SenderData},
-        store::types::{DehydratedDeviceKey, RoomKeyWithheldEntry, StoredRoomKeyBundleData},
+        store::types::{RoomKeyWithheldEntry, StoredRoomKeyBundleData},
         types::{
             EventEncryptionAlgorithm,
             events::{
@@ -2281,6 +2283,7 @@ mod tests {
         assert!(status.is_complete(), "We should have imported all the cross-signing keys");
     }
 
+    #[cfg(feature = "unstable-msc3814")]
     #[async_test]
     async fn test_create_dehydrated_device_key() {
         let pickle_key = DehydratedDeviceKey::new();
@@ -2292,6 +2295,7 @@ mod tests {
         assert_eq!(pickle_key_from_slice.to_base64(), pickle_key.to_base64());
     }
 
+    #[cfg(feature = "unstable-msc3814")]
     #[async_test]
     async fn test_create_dehydrated_errors() {
         let too_small = [0u8; 22];
