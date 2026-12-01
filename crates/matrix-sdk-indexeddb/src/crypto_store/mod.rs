@@ -2298,7 +2298,7 @@ mod tests {
 #[cfg(all(test, target_family = "wasm"))]
 mod encrypted_tests {
     use matrix_sdk_crypto::{
-        cryptostore_integration_tests,
+        cryptostore_integration_tests, cryptostore_integration_tests_time,
         olm::Account,
         store::{CryptoStore, types::PendingChanges},
         vodozemac::base64_encode,
