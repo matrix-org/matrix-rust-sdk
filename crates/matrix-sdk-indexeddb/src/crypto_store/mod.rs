@@ -1762,6 +1762,8 @@ impl_crypto_store! {
         Ok(if let Some(lease) = lease {
             object_store.put(&self.serializer.serialize_value(&lease)?).with_key(key).build()?;
 
+            txn.commit().await?;
+
             Some(lease.generation)
         } else {
             None
