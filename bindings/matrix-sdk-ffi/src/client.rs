@@ -4624,11 +4624,13 @@ mod tests {
     async fn test_is_report_user_api_supported_before_matrix_1_14() {
         use matrix_sdk::test_utils::mocks::MatrixMockServer;
         use ruma::api::MatrixVersion;
+        use strass::assert_let;
 
         let server = MatrixMockServer::new().await;
         let client = ffi_client_with_version(&server, MatrixVersion::V1_13).await;
 
-        assert!(!client.is_report_user_api_supported().await.unwrap());
+        assert_let!(Ok(supported) = client.is_report_user_api_supported().await);
+        assert!(!supported);
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -4636,11 +4638,13 @@ mod tests {
     async fn test_is_report_user_api_supported_from_matrix_1_14() {
         use matrix_sdk::test_utils::mocks::MatrixMockServer;
         use ruma::api::MatrixVersion;
+        use strass::assert_let;
 
         let server = MatrixMockServer::new().await;
         let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
 
-        assert!(client.is_report_user_api_supported().await.unwrap());
+        assert_let!(Ok(supported) = client.is_report_user_api_supported().await);
+        assert!(supported);
     }
 
     #[cfg(not(target_family = "wasm"))]
