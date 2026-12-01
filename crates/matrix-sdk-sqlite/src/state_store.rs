@@ -2189,7 +2189,9 @@ impl StateStore for SqliteStateStore {
         })
         .await?;
 
-        conn.vacuum().await
+        // Free space on the filesystem. An incremental vacuum avoids the
+        // temporary doubling of the storage used by a full `VACUUM`.
+        conn.incremental_vacuum().await
     }
 
     async fn save_send_queue_request(
