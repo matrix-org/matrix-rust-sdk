@@ -68,6 +68,7 @@ use ruma::{
             media,
             membership::{join_room_by_id, join_room_by_id_or_alias},
             presence::{get_presence, set_presence as set_presence_status},
+            reporting::report_user,
             retention::get_retention_configuration,
             room::create_room,
             rtc::{
@@ -4214,6 +4215,25 @@ impl Client {
     /// Checks whether the provided `user_id` belongs to an ignored user.
     pub async fn is_user_ignored(&self, user_id: &UserId) -> bool {
         self.base_client().is_user_ignored(user_id).await
+    }
+
+    /// Reports a user to the homeserver admins.
+    ///
+    /// # Arguments
+    ///
+    /// - `user_id` - The ID of the user being reported.
+    /// - `reason` - The reason for the user being reported (can be blank).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the user is not found.
+    pub async fn report_user(
+        &self,
+        user_id: &UserId,
+        reason: String,
+    ) -> Result<report_user::v3::Response> {
+        let request = report_user::v3::Request::new(user_id.to_owned(), reason);
+        Ok(self.send(request).await?)
     }
 
     /// Gets the `max_upload_size` value from the homeserver, getting either a

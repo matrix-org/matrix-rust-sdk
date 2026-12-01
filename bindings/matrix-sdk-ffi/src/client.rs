@@ -2060,6 +2060,12 @@ impl Client {
         Ok(())
     }
 
+    pub async fn report_user(&self, user_id: String, reason: String) -> Result<(), ClientError> {
+        let user_id = UserId::parse(user_id)?;
+        self.inner.report_user(&user_id, reason).await?;
+        Ok(())
+    }
+
     pub fn subscribe_to_ignored_users(
         &self,
         listener: Box<dyn IgnoredUsersListener>,
@@ -2378,6 +2384,14 @@ impl Client {
 
         let supported_versions = self.inner.supported_versions().await?;
         Ok(report_room::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
+    }
+
+    /// Checks if the server supports the report user API.
+    pub async fn is_report_user_api_supported(&self) -> Result<bool, ClientError> {
+        use ruma::api::{Metadata, client::reporting::report_user};
+
+        let supported_versions = self.inner.supported_versions().await?;
+        Ok(report_user::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
     }
 
     /// Checks if the server supports the LiveKit RTC focus for placing calls.
@@ -4584,5 +4598,76 @@ mod tests {
         assert_let!(RtcTransport::Custom { transport_type, data } = RtcTransport::from(&custom));
         assert_eq!(transport_type, "com.example.custom");
         assert_eq!(data, r#"{"endpoint":"https://example.com"}"#);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn ffi_client_with_version(
+        server: &matrix_sdk::test_utils::mocks::MatrixMockServer,
+        version: ruma::api::MatrixVersion,
+    ) -> super::Client {
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let sdk_client = server
+            .client_builder()
+            .server_versions(vec![version])
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+
+        super::Client::new(sdk_client, None, None, None).await.unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_report_user_api_supported_before_matrix_1_14() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_13).await;
+
+        assert!(!client.is_report_user_api_supported().await.unwrap());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_report_user_api_supported_from_matrix_1_14() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        assert!(client.is_report_user_api_supported().await.unwrap());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_report_user() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        server.mock_report_user().with_reason("spam").ok().expect(1).mount().await;
+
+        client.report_user("@spammer:example.org".to_owned(), "spam".to_owned()).await.unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_report_user_with_invalid_user_id() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_14).await;
+
+        server.mock_report_user().ok().expect(0).mount().await;
+
+        assert!(client.report_user("not a user id".to_owned(), String::new()).await.is_err());
     }
 }
