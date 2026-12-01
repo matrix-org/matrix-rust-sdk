@@ -2171,3 +2171,27 @@ async fn test_sync_processing_of_custom_stripped_join_rule() {
         .await
         .expect("We should be able to process the sync despite there being a custom join rule");
 }
+
+#[async_test]
+async fn test_report_user() {
+    use ruma::{api::MatrixVersion, user_id};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().server_versions(vec![MatrixVersion::V1_14]).build().await;
+
+    server.mock_report_user().with_reason("spam").ok().expect(1).mount().await;
+
+    client.report_user(user_id!("@spammer:example.org"), "spam".to_owned()).await.unwrap();
+}
+
+#[async_test]
+async fn test_report_user_on_unstable_path() {
+    use ruma::{api::MatrixVersion, user_id};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().server_versions(vec![MatrixVersion::V1_13]).build().await;
+
+    server.mock_report_user().match_unstable_path().ok().expect(1).mount().await;
+
+    client.report_user(user_id!("@spammer:example.org"), String::new()).await.unwrap();
+}
