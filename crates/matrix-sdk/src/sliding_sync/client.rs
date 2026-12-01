@@ -9,6 +9,7 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::{deserialized_responses::ProcessedToDeviceEvent, timeout::timeout};
 use ruma::{
+    OwnedRoomId,
     api::{
         FeatureFlag, SupportedVersions,
         client::sync::sync_events::{
@@ -18,17 +19,15 @@ use ruma::{
     },
     assign,
     directory::RoomTypeFilter,
-    events::StateEventType,
+    events::{GlobalAccountDataEventType, StateEventType},
     presence::PresenceState,
     uint,
 };
 use tokio::sync::MutexGuard;
+use tracing::error;
 
 use super::{SlidingSync, SlidingSyncBuilder};
-use crate::{
-    Client, Result,
-    sync::{subscribe_to_room_latest_events, update_notification_mode_caches},
-};
+use crate::{Client, Result, sync::subscribe_to_room_latest_events};
 
 /// The connection ID of the dedicated sliding sync connection used by
 /// [`Client::has_encrypted_rooms`].
@@ -406,13 +405,7 @@ impl SlidingSyncResponseProcessor {
         handle_receipts_extension(&self.client, response, &mut sync_response, state_store_guard)
             .await?;
 
-        update_notification_mode_caches(
-            &self.client,
-            &previously_joined_rooms,
-            &sync_response,
-            state_store_guard,
-        )
-        .await;
+        update_in_memory_caches(&self.client, &previously_joined_rooms, &sync_response).await;
 
         self.response = Some(sync_response);
 
@@ -452,6 +445,71 @@ impl SlidingSyncResponseProcessor {
         self.client.call_sync_response_handlers(&response).await?;
 
         Ok(response)
+    }
+}
+
+/// Update the caches for the rooms that received updates.
+///
+/// This will only fill the in-memory caches, not save the info on disk.
+async fn update_in_memory_caches(
+    client: &Client,
+    previously_joined_rooms: &BTreeSet<OwnedRoomId>,
+    response: &SyncResponse,
+) {
+    let _timer = timer!(tracing::Level::TRACE, "update_in_memory_caches");
+
+    // If the push rules have changed, update the cached notification mode for
+    // _all_ the joined rooms.
+    if response.account_data.iter().any(|event| {
+        event
+            .get_field::<GlobalAccountDataEventType>("type")
+            .ok()
+            .flatten()
+            .is_some_and(|event_type| event_type == GlobalAccountDataEventType::PushRules)
+    }) {
+        let notification_settings = client.notification_settings().await;
+        let rules = notification_settings.rules().await;
+
+        // Update all joined rooms.
+        for room in client.joined_rooms() {
+            if let Some(mode) = rules.get_user_defined_room_notification_mode(room.room_id()) {
+                room.update_cached_user_defined_notification_mode(mode);
+            } else {
+                room.clear_user_defined_notification_mode();
+            }
+        }
+    } else {
+        // Otherwise, precompute the cached user-defined notification mode only
+        // for the newly joined rooms.
+
+        // We'll compute the rules only once, lazily, if needs be.
+        let mut rules = None;
+
+        for room_id in response
+            .rooms
+            .joined
+            .keys()
+            .filter(|room_id| !previously_joined_rooms.contains(*room_id))
+        {
+            let Some(room) = client.get_room(room_id) else {
+                error!(?room_id, "The room must exist since it has been joined");
+                continue;
+            };
+
+            // Reuse the previous `Rules` instance, or compute it once and for
+            // all.
+            let rules = if let Some(rules) = &mut rules {
+                rules
+            } else {
+                rules.insert(client.notification_settings().await.rules().await.clone())
+            };
+
+            // Define an initial value for the cached user-defined notification
+            // mode.
+            if let Some(mode) = rules.get_user_defined_room_notification_mode(room.room_id()) {
+                room.update_cached_user_defined_notification_mode(mode);
+            }
+        }
     }
 }
 
@@ -893,7 +951,7 @@ mod tests {
                 )
                 .add_list(
                     SlidingSyncList::builder("all")
-                        .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                        .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
                 )
                 .build()
                 .await?;

@@ -646,6 +646,12 @@ impl Client {
             )
             .await?;
 
+        // The cached user-defined notification modes restored with the rooms
+        // may be missing or stale, since they are only saved along with
+        // unrelated `RoomInfo` changes. Recompute them from the push rules,
+        // which are persisted in the state store.
+        self.update_cached_user_defined_notification_modes().await;
+
         // Next, activate R2D2 since the `OlmMachine` is now setup.
         #[cfg(feature = "e2e-encryption")]
         if let Some(event_cache) = self.event_cache() {
@@ -653,6 +659,21 @@ impl Client {
         }
 
         Ok(())
+    }
+
+    /// Recompute the cached user-defined notification mode of all the joined
+    /// rooms from the push rules in the state store.
+    async fn update_cached_user_defined_notification_modes(&self) {
+        let notification_settings = self.notification_settings().await;
+        let rules = notification_settings.rules().await;
+
+        for room in self.joined_rooms() {
+            if let Some(mode) = rules.get_user_defined_room_notification_mode(room.room_id()) {
+                room.update_cached_user_defined_notification_mode(mode);
+            } else {
+                room.clear_user_defined_notification_mode();
+            }
+        }
     }
 
     /// Create a [`WeakClient`], i.e. a weak reference to the [`Client`], for

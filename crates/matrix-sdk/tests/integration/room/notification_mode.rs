@@ -8,7 +8,7 @@ use matrix_sdk::{
 use matrix_sdk_base::{
     RoomState,
     cross_process_lock::CrossProcessLockConfig,
-    store::{MemoryStore, StateChanges, StoreConfig},
+    store::{MemoryStore, StoreConfig},
 };
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, async_test, event_factory::EventFactory,
@@ -16,9 +16,10 @@ use matrix_sdk_test::{
 use ruma::{
     RoomId,
     api::client::sync::sync_events::msc4186,
-    events::{AnyGlobalAccountDataEvent, GlobalAccountDataEventType},
+    events::AnyGlobalAccountDataEvent,
     push::{Action, ConditionalPushRule, NewSimplePushRule, Ruleset, SoundTweakValue, Tweak},
     serde::Raw,
+    user_id,
 };
 use serde_json::json;
 
@@ -218,73 +219,41 @@ fn push_rules_event(muted_room: Option<&RoomId>) -> Raw<AnyGlobalAccountDataEven
     .unwrap()
 }
 
-/// Save `event` in the state store, without going through a sync.
-async fn save_push_rules(client: &Client, event: Raw<AnyGlobalAccountDataEvent>) {
-    let mut changes = StateChanges::default();
-    changes.account_data.insert(GlobalAccountDataEventType::PushRules, event);
-    client.state_store().save_changes(&changes).await.unwrap();
-}
-
 #[async_test]
-async fn test_user_defined_notification_mode_updates_and_persists_the_cache() {
+async fn test_cached_notification_mode_is_restored_after_restart() {
     let server = MatrixMockServer::new().await;
     let state_store = Arc::new(MemoryStore::new());
     let room_id: &RoomId = TestRoom::Default.into();
 
-    // First run: the room is synced without any push rule, then the user mutes
-    // it. The new rules are only in the store: no sync updated the cache.
+    // First run: the user mutes the room, then the app is closed.
     {
         let client = build_client_with_state_store(&server, state_store.clone()).await;
         server
             .mock_sync()
             .ok_and_run(&client, |builder| {
-                builder.add_joined_room(JoinedRoomBuilder::default());
+                builder
+                    .add_joined_room(JoinedRoomBuilder::default())
+                    .add_global_account_data(push_rules_event(Some(room_id)));
             })
             .await;
-
-        save_push_rules(&client, push_rules_event(Some(room_id))).await;
-
-        let room = client.get_room(room_id).unwrap();
-        assert_eq!(room.user_defined_notification_mode().await, Some(RoomNotificationMode::Mute));
-        assert_eq!(room.cached_user_defined_notification_mode(), Some(RoomNotificationMode::Mute));
     }
 
-    // Restart: the cache filled by `user_defined_notification_mode()` must have
-    // been persisted.
-    {
-        let client = build_client_with_state_store(&server, state_store.clone()).await;
-        let room = client.get_room(room_id).unwrap();
-        assert_eq!(
-            room.cached_user_defined_notification_mode(),
-            Some(RoomNotificationMode::Mute),
-            "the cached mode must survive a restart",
-        );
-
-        // The user unmutes the room: the room-specific rule is gone, so the
-        // stale cached value must be cleared.
-        save_push_rules(&client, push_rules_event(None)).await;
-
-        assert_eq!(room.user_defined_notification_mode().await, None);
-        assert_eq!(
-            room.cached_user_defined_notification_mode(),
-            None,
-            "the cached mode must be cleared when the rule is removed",
-        );
-    }
-
-    // Restart again: the cleared cache must have been persisted too.
+    // Restart: before any sync, the room must be reported as muted.
     let client = build_client_with_state_store(&server, state_store).await;
     let room = client.get_room(room_id).unwrap();
-    assert_eq!(room.cached_user_defined_notification_mode(), None);
+    assert_eq!(room.cached_user_defined_notification_mode(), Some(RoomNotificationMode::Mute));
 }
 
 #[async_test]
-async fn test_cached_notification_mode_is_updated_and_persisted_by_sync_v2() {
+async fn test_stale_cached_notification_mode_is_fixed_after_restart() {
     let server = MatrixMockServer::new().await;
     let state_store = Arc::new(MemoryStore::new());
     let room_id: &RoomId = TestRoom::Default.into();
+    let f = EventFactory::new();
 
-    // First run: a `/sync` (v2) mutes the room.
+    // First run: the room is muted, and the cached mode is saved along with an
+    // unrelated `RoomInfo` change (a new message). Then the user unmutes the
+    // room, but the `RoomInfo` isn't saved again before the app is closed.
     {
         let client = build_client_with_state_store(&server, state_store.clone()).await;
         server
@@ -297,35 +266,27 @@ async fn test_cached_notification_mode_is_updated_and_persisted_by_sync_v2() {
             .await;
 
         let room = client.get_room(room_id).unwrap();
-        assert_eq!(
-            room.cached_user_defined_notification_mode(),
-            Some(RoomNotificationMode::Mute),
-            "the sync must fill the cache",
-        );
-    }
+        assert_eq!(room.user_defined_notification_mode().await, Some(RoomNotificationMode::Mute));
 
-    // Restart: before the first sync, the cached mode is read from the store.
-    {
-        let client = build_client_with_state_store(&server, state_store.clone()).await;
-        let room = client.get_room(room_id).unwrap();
-        assert_eq!(
-            room.cached_user_defined_notification_mode(),
-            Some(RoomNotificationMode::Mute),
-            "the cached mode must survive a restart",
-        );
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::default()
+                        .add_timeline_event(f.text_msg("hello").sender(user_id!("@alice:b.c"))),
+                );
+            })
+            .await;
 
-        // A new sync unmutes the room, which doesn't appear in the response.
         server
             .mock_sync()
             .ok_and_run(&client, |builder| {
                 builder.add_global_account_data(push_rules_event(None));
             })
             .await;
-
-        assert_eq!(room.cached_user_defined_notification_mode(), None);
     }
 
-    // Restart again: the cleared cache must have been persisted too.
+    // Restart: the stale cached mode must not be reported anymore.
     let client = build_client_with_state_store(&server, state_store).await;
     let room = client.get_room(room_id).unwrap();
     assert_eq!(room.cached_user_defined_notification_mode(), None);
