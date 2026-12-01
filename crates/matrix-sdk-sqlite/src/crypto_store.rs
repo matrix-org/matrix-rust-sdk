@@ -188,6 +188,8 @@ impl SqliteCryptoStore {
     ) -> Result<Self, OpenStoreError> {
         let conn = pool.get().await?;
 
+        conn.enable_incremental_auto_vacuum().await?;
+
         let version = conn.db_version().await?;
         debug!("Opened sqlite store with version {}", version);
 

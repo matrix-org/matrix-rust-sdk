@@ -156,6 +156,8 @@ impl SqliteMediaStore {
     ) -> Result<Self, OpenStoreError> {
         let conn = pool.get().await?;
 
+        conn.enable_incremental_auto_vacuum().await?;
+
         let version = conn.db_version().await?;
         run_migrations(&conn, version).await?;
 
