@@ -119,8 +119,8 @@ pub use errors::{
 pub use raw_x509_signature::{RawX509Signature, X509SignatureScheme};
 pub(crate) use x509_signer::X509Signer;
 pub use x509_signer::{RawX509Signer, ValidityError};
-pub use x509_verify::RawX509Verifier;
 pub(crate) use x509_verify::X509Verifier;
+pub use x509_verify::{RawX509Verifier, cert_matches_user_id};
 
 #[cfg(any(test, feature = "rust-x509-verifier-impl"))]
 mod rust_raw_x509_signer;
