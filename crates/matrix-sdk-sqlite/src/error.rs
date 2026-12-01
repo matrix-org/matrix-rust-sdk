@@ -125,6 +125,12 @@ pub enum Error {
 
     #[error("The store is closed")]
     StoreClosed,
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+
+    #[error("Failed to compact the database: {0}")]
+    Compaction(String),
 }
 
 macro_rules! impl_from {

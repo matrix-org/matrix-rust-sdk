@@ -33,6 +33,7 @@ mod media_store;
 #[cfg(feature = "state-store")]
 mod state_store;
 mod utils;
+mod vacuum;
 use std::{
     cmp::max,
     fmt,
