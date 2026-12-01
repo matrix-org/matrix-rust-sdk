@@ -780,6 +780,8 @@ mod impersonation {
         VerificationState::Unverified(VerificationLevel::MismatchedSender);
     const TRUSTED_UNVERIFIED: VerificationState =
         VerificationState::Unverified(VerificationLevel::UnverifiedIdentity);
+    const VIOLATION: VerificationState =
+        VerificationState::Unverified(VerificationLevel::VerificationViolation);
 
     fn ghost_id() -> &'static UserId {
         user_id!("@ghost:example.org")
@@ -878,6 +880,37 @@ mod impersonation {
         async fn cross_sign_bot(&self) {
             tests::setup_cross_signing_for_machine_test_helper(&self.bot, &self.bob).await;
             tests::sign_alice_device_for_machine_test_helper(&self.bot, &self.bob).await;
+        }
+
+        /// Simulate the bot's cross-signing identity changing after Bob had
+        /// verified it, and make Bob work out the sender of the session again.
+        async fn bot_identity_changes_after_verification(&self) {
+            let bot_identity = self
+                .bob
+                .store()
+                .get_identity(self.bot.user_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .other()
+                .unwrap();
+            bot_identity.mark_as_previously_verified().await.unwrap();
+
+            let session_id = self.content["session_id"].as_str().unwrap();
+            let mut session = self
+                .bob
+                .store()
+                .get_inbound_group_session(Self::room_id(), session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            session.sender_data =
+                SenderData::UnknownDevice { legacy_session: false, owner_check_failed: false };
+            self.bob.store().save_inbound_group_sessions(&[session]).await.unwrap();
+
+            // Decrypting a message from the bot itself stores the updated
+            // sender data, as a `/keys/query` response would.
+            self.state(self.bot.user_id()).await;
         }
 
         /// The impersonatable device `user_id` would publish for the bot's
@@ -1132,5 +1165,71 @@ mod impersonation {
         // is rejected.
         f.bob.set_impersonator_membership_check(None);
         assert_eq!(MISMATCHED, f.state(ghost_id()).await);
+    }
+
+    #[async_test]
+    async fn test_impersonated_message_inherits_the_impersonators_identity_change() {
+        let f = Fixture::new().await;
+        f.cross_sign_bot().await;
+        f.receive_devices(vec![(ghost_id(), f.ghost_device(ghost_id()).await)]).await;
+        assert_eq!(TRUSTED_UNVERIFIED, f.state(ghost_id()).await);
+
+        let strict =
+            DecryptionSettings { sender_device_trust_requirement: TrustRequirement::CrossSigned };
+        assert!(
+            f.bob
+                .decrypt_room_event(&f.event(ghost_id()), Fixture::room_id(), &strict)
+                .await
+                .is_ok()
+        );
+
+        f.bot_identity_changes_after_verification().await;
+
+        // The bot's own message gets the verification violation warning, and
+        // so does the message it sends as the ghost.
+        assert_eq!(VIOLATION, f.state(f.bot.user_id()).await);
+        assert_eq!(VIOLATION, f.state(ghost_id()).await);
+        assert_matches!(
+            f.bob
+                .get_room_event_encryption_info(&f.event(ghost_id()), Fixture::room_id())
+                .await
+                .unwrap()
+                .verification_state
+                .to_shield_state_lax(),
+            ShieldState::Red { .. }
+        );
+
+        // As for the bot's own messages, stricter trust requirements don't
+        // accept it.
+        assert!(
+            f.bob
+                .decrypt_room_event(&f.event(f.bot.user_id()), Fixture::room_id(), &strict)
+                .await
+                .is_err()
+        );
+        assert!(
+            f.bob
+                .decrypt_room_event(&f.event(ghost_id()), Fixture::room_id(), &strict)
+                .await
+                .is_err()
+        );
+    }
+
+    #[async_test]
+    async fn test_ghost_identity_vouching_ignores_the_impersonators_identity_change() {
+        let f = Fixture::new().await;
+        f.cross_sign_bot().await;
+
+        // The ghost has cross-signing keys and signed the impersonatable
+        // device, so the bot isn't what vouches for the message.
+        let unsigned = f.ghost_device(ghost_id()).await;
+        let ghost = f.receive_device_and_identity(unsigned.clone()).await;
+        let mut device_keys: DeviceKeys = serde_json::from_value(unsigned).unwrap();
+        ghost.inner.user_identity.lock().await.sign_device_keys(&mut device_keys).await.unwrap();
+        f.receive_devices(vec![(ghost_id(), serde_json::to_value(&device_keys).unwrap())]).await;
+        assert_eq!(TRUSTED_UNVERIFIED, f.state(ghost_id()).await);
+
+        f.bot_identity_changes_after_verification().await;
+        assert_eq!(TRUSTED_UNVERIFIED, f.state(ghost_id()).await);
     }
 }

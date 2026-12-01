@@ -2127,6 +2127,12 @@ impl OlmMachine {
     /// * the session owner's device is cross-signed by its owner, and
     /// * if `sender` has cross-signing keys, the impersonatable device is
     ///   signed by their self-signing key.
+    ///
+    /// If `sender` has no cross-signing keys, the impersonator is the only one
+    /// vouching for the message, so the message is never more trusted than one
+    /// from the impersonator itself: if the impersonator's identity changed
+    /// after it was verified, the state is
+    /// [`VerificationLevel::VerificationViolation`].
     #[cfg(feature = "experimental-msc4350")]
     async fn verify_impersonation(
         &self,
@@ -2208,6 +2214,14 @@ impl OlmMachine {
 
         let state = if verified {
             VerificationState::Verified
+        } else if self_signing_key.is_none()
+            && matches!(sender_data, SenderData::VerificationViolation(_))
+        {
+            // Nothing but the impersonator vouches for this message, and its
+            // identity changed after we verified it (MSC4350 treats this like
+            // a normal device whose signatures aren't trusted). Show the same
+            // warning as for the impersonator's own messages.
+            VerificationState::Unverified(VerificationLevel::VerificationViolation)
         } else {
             VerificationState::Unverified(VerificationLevel::UnverifiedIdentity)
         };
