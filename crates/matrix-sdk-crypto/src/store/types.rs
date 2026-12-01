@@ -321,6 +321,16 @@ impl std::fmt::Debug for BackupDecryptionKey {
     }
 }
 
+/// The name used to store the dehydrated-device pickle key in Secret Storage.
+///
+/// MSC3814 reserves `m.dehydrated_device` for the stable name; this is the
+/// unstable equivalent the implementation will publish until the MSC
+/// stabilizes.
+///
+/// TODO: This should be moved onto Ruma's [`SecretName`].
+#[cfg(feature = "unstable-msc3814")]
+pub const DEHYDRATION_KEY_SECRET_NAME: &str = "org.matrix.msc3814";
+
 /// The pickle key used to safely store the dehydrated device pickle.
 ///
 /// This input key material will be expanded using HKDF into an AES key, MAC
