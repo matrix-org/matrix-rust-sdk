@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use vodozemac::{Curve25519PublicKey, base64_encode};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::{DehydrationError, GossipRequest};
+#[cfg(feature = "unstable-msc3814")]
+use super::DehydrationError;
+use super::GossipRequest;
 #[cfg(feature = "experimental-push-secrets")]
 use crate::types::events::secret_push::SecretPushContent;
 use crate::{
@@ -347,6 +349,7 @@ impl DehydratedDeviceKey {
     /// Creates a new dehydration pickle key from the given slice.
     ///
     /// Fail if the slice length is not 32.
+    #[cfg(feature = "unstable-msc3814")]
     pub fn from_slice(slice: &[u8]) -> Result<Self, DehydrationError> {
         if slice.len() == 32 {
             let mut key = Box::new([0u8; 32]);

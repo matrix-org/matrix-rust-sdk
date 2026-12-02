@@ -40,7 +40,6 @@ use ruma::{
     DeviceId, DeviceKeyAlgorithm, MilliSecondsSinceUnixEpoch, OneTimeKeyAlgorithm, OwnedDeviceId,
     OwnedDeviceKeyId, OwnedTransactionId, OwnedUserId, RoomId, TransactionId, UInt, UserId,
     api::client::{
-        dehydrated_device::DehydratedDeviceData,
         keys::{
             claim_keys::v3::Request as KeysClaimRequest,
             get_keys::v3::Response as KeysQueryResponse,
@@ -66,6 +65,8 @@ use tracing::{
 };
 use vodozemac::{Curve25519PublicKey, Ed25519Signature, megolm::DecryptionError};
 
+#[cfg(feature = "unstable-msc3814")]
+use crate::dehydrated_devices::{DehydratedDevices, DehydrationError};
 #[cfg(feature = "experimental-push-secrets")]
 use crate::error::SecretPushError;
 #[cfg(feature = "experimental-send-custom-to-device")]
@@ -76,7 +77,6 @@ use crate::{
     CollectStrategy, CryptoStoreError, DecryptionSettings, DeviceData, LocalTrust,
     OwnUserIdentityData, RoomEventDecryptionResult, SignatureError, TrustRequirement,
     backups::{BackupMachine, MegolmV1BackupKey},
-    dehydrated_devices::{DehydratedDevices, DehydrationError},
     error::{EventError, MegolmError, MegolmResult, OlmError, OlmResult, SetRoomSettingsError},
     gossiping::GossipMachine,
     identities::{Device, IdentityManager, UserDevices, user::UserIdentity},
@@ -298,11 +298,12 @@ impl OlmMachine {
             .expect("Reading and writing to the memory store always succeeds")
     }
 
+    #[cfg(feature = "unstable-msc3814")]
     pub(crate) async fn rehydrate(
         &self,
         pickle_key: &[u8; 32],
         device_id: &DeviceId,
-        device_data: Raw<DehydratedDeviceData>,
+        device_data: Raw<ruma::api::client::dehydrated_device::DehydratedDeviceData>,
     ) -> Result<OlmMachine, DehydrationError> {
         let account = Account::rehydrate(pickle_key, self.user_id(), device_id, device_data)?;
         let static_account = account.static_data().clone();
@@ -3164,6 +3165,7 @@ impl OlmMachine {
     }
 
     /// Manage dehydrated devices.
+    #[cfg(feature = "unstable-msc3814")]
     pub fn dehydrated_devices(&self) -> DehydratedDevices {
         DehydratedDevices { inner: self.to_owned() }
     }

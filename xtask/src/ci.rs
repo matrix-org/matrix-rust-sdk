@@ -338,6 +338,15 @@ fn run_crypto_tests() -> Result<()> {
     )
     .run()?;
     cmd!(sh, "rustup run stable cargo nextest run -p matrix-sdk-crypto --features=experimental-encrypted-state-events").run()?;
+    cmd!(
+        sh,
+        "rustup run stable cargo nextest run -p matrix-sdk-crypto --features=unstable-msc3814,testing"
+    ).run()?;
+    cmd!(
+        sh,
+        "rustup run stable cargo test --doc -p matrix-sdk-crypto --features=unstable-msc3814,testing"
+    )
+    .run()?;
 
     cmd!(sh, "rustup run stable cargo nextest run -p matrix-sdk-crypto-ffi").run()?;
 
