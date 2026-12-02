@@ -165,6 +165,15 @@ impl EventLinkedChunk {
         self.chunks.replace_item_at(position, event)
     }
 
+    /// Insert events before the event at the specified position.
+    pub fn insert_events_at(
+        &mut self,
+        position: Position,
+        events: Vec<Event>,
+    ) -> Result<(), Error> {
+        self.chunks.insert_items_at(position, events)
+    }
+
     /// Search for a chunk, and return its identifier.
     pub fn chunk_identifier<'a, P>(&'a self, predicate: P) -> Option<ChunkIdentifier>
     where
