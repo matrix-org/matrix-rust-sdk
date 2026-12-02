@@ -612,6 +612,13 @@ impl IdentitiesBeingVerified {
             secrets.push(ruma::events::secret::request::SecretName::RecoveryKey);
         }
 
+        #[cfg(feature = "unstable-msc3814")]
+        if self.store.inner.load_dehydrated_device_pickle_key().await?.is_none() {
+            secrets.push(ruma::events::secret::request::SecretName::from(
+                crate::store::types::DEHYDRATION_KEY_SECRET_NAME,
+            ));
+        }
+
         Ok(GossipMachine::request_missing_secrets(self.user_id(), secrets))
     }
 
@@ -740,6 +747,8 @@ impl IdentitiesBeingVerified {
 pub(crate) mod tests {
     use std::sync::Arc;
 
+    #[cfg(feature = "unstable-msc3814")]
+    use matrix_sdk_test::async_test;
     use ruma::{
         DeviceId, UserId, device_id,
         events::{AnyToDeviceEventContent, ToDeviceEvent},
@@ -748,6 +757,8 @@ pub(crate) mod tests {
     use tokio::sync::Mutex;
 
     use super::{VerificationStore, event_enums::OutgoingContent};
+    #[cfg(feature = "unstable-msc3814")]
+    use crate::verification::IdentitiesBeingVerified;
     use crate::{
         Account, DeviceData, OtherUserIdentityData, OwnUserIdentityData,
         olm::PrivateCrossSigningIdentity,
@@ -760,6 +771,58 @@ pub(crate) mod tests {
             requests::{AnyOutgoingRequest, OutgoingRequest, OutgoingVerificationRequest},
         },
     };
+
+    #[async_test]
+    #[cfg(feature = "unstable-msc3814")]
+    async fn test_dehydration_key_secret_is_requested_if_missing() {
+        use crate::{SecretInfo, store::types::DEHYDRATION_KEY_SECRET_NAME};
+
+        // Given we are prepped to request secrets during the verification
+        // process
+        let ids = create_identities_being_verified();
+
+        // When we request secrets
+        let gossip_requests = ids.request_missing_secrets().await.unwrap();
+
+        // Then we requested the dehydration key secret
+        let dehydration_key_req = gossip_requests.iter().find(|r| {
+            if let SecretInfo::SecretRequest(s) = &r.info {
+                s.as_str() == DEHYDRATION_KEY_SECRET_NAME
+            } else {
+                false
+            }
+        });
+
+        assert!(dehydration_key_req.is_some(), "No dehydration key request found!");
+    }
+
+    #[cfg(feature = "unstable-msc3814")]
+    fn create_identities_being_verified() -> IdentitiesBeingVerified {
+        use crate::{
+            machine::test_helpers::create_unsigned_device, verification::IdentitiesBeingVerified,
+        };
+
+        let account = Account::with_device_id(user_id!("@u:s.co"), device_id!("DEVICE"));
+        let device = create_unsigned_device(account.device_keys());
+        let device_id = device.device_id();
+        let user_id = &account.user_id;
+        let identity = PrivateCrossSigningIdentity::empty(user_id);
+        let store = MemoryStore::new();
+        let static_account = account.static_data();
+        let store_wrapper = CryptoStoreWrapper::new(user_id, device_id, store);
+
+        IdentitiesBeingVerified {
+            private_identity: identity.clone(),
+            store: VerificationStore {
+                account: static_account.clone(),
+                private_identity: Arc::new(Mutex::new(identity)),
+                inner: Arc::new(store_wrapper),
+            },
+            device_being_verified: DeviceData::new(account.device_keys(), crate::LocalTrust::Unset),
+            own_identity: None,
+            identity_being_verified: None,
+        }
+    }
 
     pub(crate) fn request_to_event(
         sender: &UserId,
