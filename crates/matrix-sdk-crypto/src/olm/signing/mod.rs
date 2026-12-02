@@ -827,12 +827,11 @@ mod tests {
 
     #[cfg(feature = "experimental-x509-identity-verification")]
     #[async_test]
-    async fn test_private_identity_ignores_fallible_x509_signer() {
+    async fn test_private_identity_propagates_fallible_x509_signer() {
         use std::{pin::Pin, time::Duration};
 
         use crate::{
             SignatureError,
-            types::Signature,
             x509::{RawX509Signature, RawX509Signer, ValidityError, X509Signer},
         };
 
@@ -867,35 +866,8 @@ mod tests {
         let account = Account::with_device_id(user_id(), device_id!("DEVICEID"));
         let x509_signer = X509Signer::new(Arc::new(FailingRawX509Signer));
 
-        // Bootstrapping must not depend on a hardware key being present.
-        let identity = PrivateCrossSigningIdentity::for_account(&account, Some(&x509_signer))
-            .await
-            .expect("A failing X.509 signer must not prevent the identity being created");
-
-        let master = identity.master_key.lock().await;
-        let master = master.as_ref().unwrap();
-
-        let public_key = master.public_key().as_ref();
-        let signatures = &public_key.signatures;
-        let canonical_json = public_key.to_canonical_json().unwrap();
-
-        // The device's own signature is still applied, so the master key is
-        // well-formed ...
-        account
-            .has_signed_raw(signatures, &canonical_json)
-            .expect("The account should still have signed the master key");
-
-        // ... it just carries no X.509 signature yet.
-        // `OwnUserIdentity::refresh_x509_signature` adds one on a later
-        // `/keys/query`, once the hardware key is available again.
-        assert!(
-            !signatures
-                .get(user_id())
-                .expect("The master key should have signatures")
-                .values()
-                .any(|signature| matches!(signature, Ok(Signature::X509(_)))),
-            "The master key should carry no X.509 signature"
-        );
+        PrivateCrossSigningIdentity::for_account(&account, Some(&x509_signer))
+            .await.expect_err("A failing X.509 signer should cause the error to be propagated");
     }
 
     #[async_test]
