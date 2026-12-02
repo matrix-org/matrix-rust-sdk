@@ -30,7 +30,7 @@ use crate::{Client, Media, Result, TransmissionProgress, config::RequestConfig};
 pub struct UploadEncryptedFile<'a, R: ?Sized> {
     client: Client,
     reader: &'a mut R,
-    send_progress: SharedObservable<TransmissionProgress>,
+    send_progress: Option<SharedObservable<TransmissionProgress>>,
     request_config: Option<RequestConfig>,
 }
 
@@ -44,18 +44,24 @@ impl<'a, R: ?Sized> UploadEncryptedFile<'a, R> {
         }
     }
 
-    /// Replace the default `SharedObservable` used for tracking upload
-    /// progress.
+    /// Add an observable to track upload progress.
     ///
-    /// Note that any subscribers obtained from
-    /// [`subscribe_to_send_progress`][Self::subscribe_to_send_progress]
-    /// will be invalidated by this.
+    /// The observable value will be periodically updated as the request
+    /// progresses.
     pub fn with_send_progress_observable(
         mut self,
         send_progress: SharedObservable<TransmissionProgress>,
     ) -> Self {
-        self.send_progress = send_progress;
+        self.send_progress = Some(send_progress);
         self
+    }
+
+    /// Get a subscriber to observe the progress of sending the request body.
+    ///
+    /// If an observable was not added with `with_send_progress_observable`, one
+    /// is added to the request.
+    pub fn subscribe_to_send_progress(&mut self) -> Subscriber<TransmissionProgress> {
+        self.send_progress.get_or_insert_default().subscribe()
     }
 
     /// Replace the default request config used for the upload request.
@@ -65,11 +71,6 @@ impl<'a, R: ?Sized> UploadEncryptedFile<'a, R> {
     pub fn with_request_config(mut self, request_config: RequestConfig) -> Self {
         self.request_config = Some(request_config);
         self
-    }
-
-    /// Get a subscriber to observe the progress of sending the request body.
-    pub fn subscribe_to_send_progress(&self) -> Subscriber<TransmissionProgress> {
-        self.send_progress.subscribe()
     }
 }
 
@@ -96,7 +97,7 @@ where
             let response = client
                 .media()
                 .upload(&mime::APPLICATION_OCTET_STREAM, buf, request_config)
-                .with_send_progress_observable(send_progress)
+                .with_send_progress_observable_opt(send_progress)
                 .await?;
 
             let file: EncryptedFile = {

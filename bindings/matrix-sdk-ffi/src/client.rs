@@ -29,7 +29,7 @@ use matrix_sdk::media::MediaFileHandle as SdkMediaFileHandle;
 pub use matrix_sdk::sliding_sync::Version as SdkSlidingSyncVersion;
 use matrix_sdk::{
     Account, AuthApi, AuthSession, Client as MatrixClient, Error, SessionChange, SessionTokens,
-    ToDeviceMessage as SdkToDeviceMessage,
+    Subscriber, ToDeviceMessage as SdkToDeviceMessage,
     authentication::oauth::{
         ClientId, OAuthAuthorizationData, OAuthError as SdkOAuthError, OAuthSession,
     },
@@ -259,6 +259,21 @@ pub trait ClientSessionDelegate: SyncOutsideWasm + SendOutsideWasm {
 #[matrix_sdk_ffi_macros::export(callback_interface)]
 pub trait ProgressWatcher: SyncOutsideWasm + SendOutsideWasm {
     fn transmission_progress(&self, progress: TransmissionProgress);
+}
+
+impl dyn ProgressWatcher {
+    /// Spawn an async task to forward updates from a `SharedObservable` to this
+    /// watcher.
+    fn spawn_progress_forwarding_task(
+        self: Box<dyn ProgressWatcher>,
+        mut subscriber: Subscriber<matrix_sdk::TransmissionProgress>,
+    ) {
+        get_runtime_handle().spawn(async move {
+            while let Some(progress) = subscriber.next().await {
+                self.transmission_progress(progress.into());
+            }
+        });
+    }
 }
 
 /// A listener to the global (client-wide) update reporter of the send queue.
@@ -1262,26 +1277,25 @@ impl Client {
         mime_type: String,
         use_cache: bool,
         temp_dir: Option<String>,
+        progress_watcher: Option<Box<dyn ProgressWatcher>>,
     ) -> Result<Arc<MediaFileHandle>, ClientError> {
         #[cfg(not(target_family = "wasm"))]
         {
             let source = (*media_source).clone();
             let mime_type: mime::Mime = mime_type.parse()?;
 
-            let handle = self
-                .inner
-                .media()
-                .get_media_file(
-                    &MediaRequestParameters {
-                        source: source.media_source,
-                        format: MediaFormat::File,
-                    },
-                    filename,
-                    &mime_type,
-                    use_cache,
-                    temp_dir,
-                )
-                .await?;
+            let media = self.inner.media();
+            let params =
+                MediaRequestParameters { source: source.media_source, format: MediaFormat::File };
+            let mut request =
+                media.get_media_file(&params, filename, &mime_type, use_cache, temp_dir);
+
+            if let Some(progress_watcher) = progress_watcher {
+                let subscriber = request.subscribe_to_recv_progress();
+                progress_watcher.spawn_progress_forwarding_task(subscriber);
+            }
+
+            let handle = request.await?;
 
             Ok(Arc::new(MediaFileHandle::new(handle)))
         }
@@ -1590,15 +1604,11 @@ impl Client {
         progress_watcher: Option<Box<dyn ProgressWatcher>>,
     ) -> Result<String, ClientError> {
         let mime_type: mime::Mime = mime_type.parse().context("Parsing mime type")?;
-        let request = self.inner.media().upload(&mime_type, data, None);
+        let mut request = self.inner.media().upload(&mime_type, data, None);
 
         if let Some(progress_watcher) = progress_watcher {
-            let mut subscriber = request.subscribe_to_send_progress();
-            get_runtime_handle().spawn(async move {
-                while let Some(progress) = subscriber.next().await {
-                    progress_watcher.transmission_progress(progress.into());
-                }
-            });
+            let subscriber = request.subscribe_to_send_progress();
+            progress_watcher.spawn_progress_forwarding_task(subscriber);
         }
 
         let response = request.await?;
@@ -1609,15 +1619,21 @@ impl Client {
     pub async fn get_media_content(
         &self,
         media_source: Arc<MediaSource>,
+        progress_watcher: Option<Box<dyn ProgressWatcher>>,
     ) -> Result<Vec<u8>, ClientError> {
         let source = (*media_source).clone().media_source;
 
         debug!(?source, "requesting media file");
-        Ok(self
-            .inner
-            .media()
-            .get_media_content(&MediaRequestParameters { source, format: MediaFormat::File }, true)
-            .await?)
+        let params = MediaRequestParameters { source, format: MediaFormat::File };
+        let media = self.inner.media();
+        let mut request = media.get_media_content(&params, true);
+
+        if let Some(progress_watcher) = progress_watcher {
+            let subscriber = request.subscribe_to_recv_progress();
+            progress_watcher.spawn_progress_forwarding_task(subscriber);
+        }
+
+        Ok(request.await?)
     }
 
     #[uniffi::method(default(animated = false))]
