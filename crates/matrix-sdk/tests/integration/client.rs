@@ -2195,3 +2195,91 @@ async fn test_report_user_on_unstable_path() {
 
     client.report_user(user_id!("@spammer:example.org"), String::new()).await.unwrap();
 }
+
+#[async_test]
+async fn test_get_mutual_rooms() {
+    use ruma::{api::MatrixVersion, owned_room_id, user_id};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().server_versions(vec![MatrixVersion::V1_19]).build().await;
+    let user_id = user_id!("@alice:example.org");
+
+    server
+        .mock_get_mutual_rooms()
+        .match_user_id(user_id)
+        .match_from("next_batch_token")
+        .ok(3, vec![owned_room_id!("!c:example.org")], None)
+        .mock_once()
+        .mount()
+        .await;
+    server
+        .mock_get_mutual_rooms()
+        .match_user_id(user_id)
+        .ok(
+            3,
+            vec![owned_room_id!("!a:example.org"), owned_room_id!("!b:example.org")],
+            Some("next_batch_token"),
+        )
+        .mock_once()
+        .mount()
+        .await;
+
+    let first = client.get_mutual_rooms(user_id, None).await.unwrap();
+    assert_eq!(first.count, uint!(3));
+    assert_eq!(
+        first.joined,
+        vec![owned_room_id!("!a:example.org"), owned_room_id!("!b:example.org")]
+    );
+    assert_eq!(first.next_batch.as_deref(), Some("next_batch_token"));
+
+    let second = client.get_mutual_rooms(user_id, first.next_batch.as_deref()).await.unwrap();
+    assert_eq!(second.count, uint!(3));
+    assert_eq!(second.joined, vec![owned_room_id!("!c:example.org")]);
+    assert_eq!(second.next_batch, None);
+}
+
+#[async_test]
+async fn test_get_mutual_rooms_with_stable_feature_flag() {
+    use ruma::{api::FeatureFlag, owned_room_id, user_id};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().no_server_versions().build().await;
+    let user_id = user_id!("@alice:example.org");
+
+    server
+        .mock_versions()
+        .with_feature(FeatureFlag::Msc2666Stable.as_str(), true)
+        .ok()
+        .mount()
+        .await;
+    server
+        .mock_get_mutual_rooms()
+        .match_user_id(user_id)
+        .ok(1, vec![owned_room_id!("!a:example.org")], None)
+        .expect(1)
+        .mount()
+        .await;
+
+    let response = client.get_mutual_rooms(user_id, None).await.unwrap();
+    assert_eq!(response.count, uint!(1));
+    assert_eq!(response.joined, vec![owned_room_id!("!a:example.org")]);
+    assert_eq!(response.next_batch, None);
+}
+
+#[async_test]
+async fn test_get_mutual_rooms_without_server_support() {
+    use matrix_sdk::HttpError;
+    use ruma::{
+        api::{MatrixVersion, error::IntoHttpError},
+        user_id,
+    };
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().server_versions(vec![MatrixVersion::V1_18]).build().await;
+
+    server.mock_get_mutual_rooms().ok(0, vec![], None).expect(0).mount().await;
+
+    let result = client.get_mutual_rooms(user_id!("@alice:example.org"), None).await;
+    assert_let!(Err(Error::Http(http_error)) = result);
+    assert_matches!(*http_error, HttpError::IntoHttp(IntoHttpError::NoUnstablePath));
+}
