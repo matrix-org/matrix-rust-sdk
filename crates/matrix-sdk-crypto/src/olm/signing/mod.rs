@@ -591,8 +591,9 @@ impl PrivateCrossSigningIdentity {
             x509_signer
                 .sign_cross_signing_key(&account.user_id, cross_signing_key)
                 .await
-                .inspect_err(|e| tracing::warn!("Failed to sign cross signing key with X.509: {e}"))
-                .ok();
+                .inspect_err(|e| {
+                    tracing::warn!("Failed to sign cross signing key with X.509: {e}")
+                })?
         }
 
         Ok(Self::new_helper(account.user_id(), master))
