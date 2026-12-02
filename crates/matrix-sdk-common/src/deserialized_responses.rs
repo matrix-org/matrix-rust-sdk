@@ -494,6 +494,13 @@ pub struct TimelineEvent {
     /// or that they could be computed but there were none.
     #[serde(skip_serializing_if = "skip_serialize_push_actions")]
     push_actions: Option<Vec<Action>>,
+
+    /// Whether this copy of the event has been built by the send queue, rather
+    /// than received from sync.
+    ///
+    /// Only kept in memory, never persisted.
+    #[serde(skip)]
+    pub from_send_queue: bool,
 }
 
 // Don't serialize push actions if they're `None` or an empty vec.
@@ -584,7 +591,13 @@ impl TimelineEvent {
 
         let timestamp = extract_timestamp(raw, max_timestamp);
 
-        Self { event_id: kind.parse_event_id(), kind, push_actions, timestamp }
+        Self {
+            event_id: kind.parse_event_id(),
+            kind,
+            push_actions,
+            timestamp,
+            from_send_queue: false,
+        }
     }
 
     /// Transform this [`TimelineEvent`] into another [`TimelineEvent`] with the
@@ -614,6 +627,7 @@ impl TimelineEvent {
             kind,
             timestamp: self.timestamp,
             push_actions,
+            from_send_queue: self.from_send_queue,
         }
     }
 
@@ -635,6 +649,7 @@ impl TimelineEvent {
             kind: TimelineEventKind::UnableToDecrypt { event: self.raw().clone(), utd_info },
             timestamp: self.timestamp,
             push_actions: None,
+            from_send_queue: self.from_send_queue,
         }
     }
 
@@ -1367,6 +1382,7 @@ impl From<SyncTimelineEventDeserializationHelperV1> for TimelineEvent {
             kind,
             timestamp,
             push_actions: Some(push_actions),
+            from_send_queue: false,
         }
     }
 }
@@ -1431,6 +1447,7 @@ impl From<SyncTimelineEventDeserializationHelperV0> for TimelineEvent {
             kind,
             timestamp,
             push_actions: Some(push_actions),
+            from_send_queue: false,
         }
     }
 }
@@ -1694,6 +1711,7 @@ mod tests {
             kind,
             timestamp: Some(MilliSecondsSinceUnixEpoch(UInt::new_saturating(2189))),
             push_actions: Default::default(),
+            from_send_queue: false,
         };
 
         let serialized = serde_json::to_value(&room_event).unwrap();
@@ -2084,6 +2102,7 @@ mod tests {
             kind,
             timestamp: Some(MilliSecondsSinceUnixEpoch(UInt::new_saturating(2189))),
             push_actions: Default::default(),
+            from_send_queue: false,
         };
 
         with_settings!({ sort_maps => true, prepend_module_to_snapshot => false }, {

@@ -591,9 +591,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut prev_batch_token = timeline.prev_batch.take();
 
         let DeduplicationOutcome {
-            all_events: events,
-            in_memory_duplicated_event_ids,
-            in_store_duplicated_event_ids,
+            all_events: mut events,
+            mut in_memory_duplicated_event_ids,
+            mut in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
         } = filter_duplicate_events(
             &self.state.own_user_id,
@@ -603,6 +603,20 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             timeline.events,
         )
         .await?;
+
+        // Sync was faster than the send response: keep its copy, which is the
+        // authoritative one.
+        events.retain(|event| {
+            !event.from_send_queue
+                || !in_memory_duplicated_event_ids
+                    .iter()
+                    .chain(&in_store_duplicated_event_ids)
+                    .any(|(event_id, _)| event.event_id() == Some(event_id))
+        });
+        let is_in_batch =
+            |event_id: &OwnedEventId| events.iter().any(|event| event.event_id() == Some(event_id));
+        in_memory_duplicated_event_ids.retain(|(event_id, _)| is_in_batch(event_id));
+        in_store_duplicated_event_ids.retain(|(event_id, _)| is_in_batch(event_id));
 
         // If the timeline isn't limited, and we already knew about some past
         // events, then this definitely knows what the timeline head is (either
