@@ -29,6 +29,8 @@ use ruma::{
 };
 use serde::{Deserialize, Serialize};
 use vodozemac::{Curve25519PublicKey, base64_encode};
+#[cfg(feature = "unstable-msc3814")]
+use vodozemac::KeyError;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(feature = "unstable-msc3814")]
@@ -366,7 +368,11 @@ impl DehydratedDeviceKey {
             key.copy_from_slice(slice);
             Ok(DehydratedDeviceKey { inner: key })
         } else {
-            Err(DehydrationError::PickleKeyLength(slice.len()))
+            Err(DehydrationError::PickleKey(KeyError::InvalidKeyLength {
+                key_type: DEHYDRATION_KEY_SECRET_NAME,
+                expected_length: 32,
+                length: slice.len(),
+            }))
         }
     }
 
