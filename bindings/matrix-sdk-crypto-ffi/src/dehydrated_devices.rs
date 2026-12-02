@@ -27,8 +27,8 @@ pub enum DehydrationError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Store(#[from] matrix_sdk_crypto::CryptoStoreError),
-    #[error("The pickle key has an invalid length, expected 32 bytes, got {0}")]
-    PickleKeyLength(usize),
+    #[error(transparent)]
+    PickleKey(#[from] matrix_sdk_crypto::vodozemac::KeyError),
 }
 
 impl From<matrix_sdk_crypto::dehydrated_devices::DehydrationError> for DehydrationError {
@@ -43,8 +43,8 @@ impl From<matrix_sdk_crypto::dehydrated_devices::DehydrationError> for Dehydrati
                 Self::MissingSigningKey(e)
             }
             matrix_sdk_crypto::dehydrated_devices::DehydrationError::Store(e) => Self::Store(e),
-            matrix_sdk_crypto::dehydrated_devices::DehydrationError::PickleKeyLength(l) => {
-                Self::PickleKeyLength(l)
+            matrix_sdk_crypto::dehydrated_devices::DehydrationError::PickleKey(e) => {
+                Self::PickleKey(e)
             }
         }
     }
@@ -228,6 +228,8 @@ impl From<dehydrated_device::put_dehydrated_device::msc3814::Request>
 
 #[cfg(test)]
 mod tests {
+    use matrix_sdk_crypto::vodozemac::KeyError;
+
     use crate::{DehydratedDeviceKey, dehydrated_devices::DehydrationError};
 
     #[test]
@@ -250,8 +252,8 @@ mod tests {
         assert!(pickle_key.is_err());
 
         match pickle_key {
-            Err(DehydrationError::PickleKeyLength(pickle_key_length)) => {
-                assert_eq!(bytes.len(), pickle_key_length);
+            Err(DehydrationError::PickleKey(KeyError::InvalidKeyLength { length, .. })) => {
+                assert_eq!(bytes.len(), length);
             }
             _ => panic!("Should have failed!"),
         }

@@ -61,7 +61,7 @@ use futures_core::Stream;
 use matrix_sdk_base::crypto::{
     OlmError,
     dehydrated_devices::{DehydrationError, RehydratedDevice},
-    store::types::DehydratedDeviceKey,
+    store::types::{DEHYDRATION_KEY_SECRET_NAME, DehydratedDeviceKey},
     vodozemac::base64_decode,
 };
 use matrix_sdk_common::{
@@ -91,13 +91,6 @@ use crate::{
 
 /// The default display name uploaded for a freshly created dehydrated device.
 const DEFAULT_DEVICE_DISPLAY_NAME: &str = "Dehydrated device";
-
-/// The name used to store the dehydrated-device pickle key in Secret Storage.
-///
-/// MSC3814 reserves `m.dehydrated_device` for the stable name; this is the
-/// unstable equivalent the implementation will publish until the MSC
-/// stabilizes.
-const PICKLE_KEY_SECRET_NAME: &str = "org.matrix.msc3814";
 
 /// How often the rotation task started by [`DehydratedDevices::start`]
 /// re-creates the dehydrated device. Fixed at one week.
@@ -159,7 +152,7 @@ pub enum DehydratedDeviceError {
 
 /// Return a [`SecretName`] for the dehydrated-device pickle key entry.
 fn pickle_key_secret_name() -> SecretName {
-    SecretName::from(PICKLE_KEY_SECRET_NAME)
+    SecretName::from(DEHYDRATION_KEY_SECRET_NAME)
 }
 
 /// Lifecycle events emitted by [`DehydratedDevices`].

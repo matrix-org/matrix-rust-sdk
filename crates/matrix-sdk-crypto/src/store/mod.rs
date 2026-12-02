@@ -999,6 +999,10 @@ impl Store {
                     None
                 }
             }
+            #[cfg(feature = "unstable-msc3814")]
+            name if name.as_ref() == types::DEHYDRATION_KEY_SECRET_NAME => {
+                self.load_dehydrated_device_pickle_key().await?.map(|key| key.to_base64())
+            }
             name => {
                 warn!(secret = ?name, "Unknown secret was requested");
                 None
@@ -1205,6 +1209,33 @@ impl Store {
                 // server. We instead put the secret into a secret inbox where
                 // it will stay until it either gets overwritten or the user
                 // accepts the secret.
+            }
+            #[cfg(feature = "unstable-msc3814")]
+            name if name.as_str() == types::DEHYDRATION_KEY_SECRET_NAME => {
+                use crate::store::types::DehydratedDeviceKey;
+
+                // Decode the dehydration key. TODO: we could return `KeyError`
+                // directly to avoid the `unreachable!()`
+                let dehydration_key = match DehydratedDeviceKey::from_base64(
+                    &secret.event.content.secret,
+                ) {
+                    Ok(key) => key,
+                    Err(DehydrationError::PickleKey(error)) => {
+                        return Err(SecretImportError::Key { name: name.clone(), error });
+                    }
+                    Err(_) => {
+                        unreachable!(
+                            "Decoding a dehydration key cannot return a non-`PickleKey` error variant"
+                        )
+                    }
+                };
+
+                // Save the changes to the store.
+                let changes = Changes {
+                    dehydrated_device_pickle_key: Some(dehydration_key),
+                    ..Default::default()
+                };
+                self.save_changes(changes).await?;
             }
             name => {
                 warn!(secret = ?name, "Tried to import an unknown secret");

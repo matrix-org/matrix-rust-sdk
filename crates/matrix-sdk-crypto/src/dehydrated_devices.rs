@@ -52,7 +52,7 @@ use ruma::{
 };
 use thiserror::Error;
 use tracing::{instrument, trace};
-use vodozemac::{DehydratedDeviceError, LibolmPickleError};
+use vodozemac::{DehydratedDeviceError, KeyError, LibolmPickleError};
 
 use crate::{
     Account, CryptoStoreError, DecryptionSettings, EncryptionSyncChanges, OlmError, OlmMachine,
@@ -75,9 +75,9 @@ pub enum DehydrationError {
     #[error(transparent)]
     Pickle(#[from] DehydratedDeviceError),
 
-    /// The pickle key has an invalid length
-    #[error("The pickle key has an invalid length, expected 32 bytes, got {0}")]
-    PickleKeyLength(usize),
+    /// The pickle key is malformed in some way.
+    #[error(transparent)]
+    PickleKey(#[from] KeyError),
 
     /// The dehydrated device could not be signed by our user identity, we're
     /// missing the self-signing key.
