@@ -1,5 +1,6 @@
 use std::{fs, io::Read};
 
+use eyeball::SharedObservable;
 use matrix_sdk::{
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     test_utils::mocks::MatrixMockServer,
@@ -157,7 +158,7 @@ async fn test_get_media_file() {
     let client = server.client_builder().no_server_versions().build().await;
 
     server.mock_versions().with_versions(vec!["v1.1"]).ok().named("versions").mount().await;
-    server.mock_media_download().ok_plain_text().named("get_file").expect(1).mount().await;
+    server.mock_media_download().ok_plain_text().named("get_file").expect(2).mount().await;
 
     let request = MediaRequestParameters {
         source: MediaSource::Plain(owned_mxc_uri!("mxc://localhost/textfile")),
@@ -185,6 +186,28 @@ async fn test_get_media_file() {
     let mut content = String::new();
     file.read_to_string(&mut content).unwrap();
     assert_eq!(content, "Hello, World!");
+
+    // Test doing it with download progress updates:
+    let observer = SharedObservable::default();
+    let handle = client
+        .media()
+        .get_media_file(
+            &request,
+            Some("hello2.txt".to_owned()),
+            &mime::TEXT_PLAIN,
+            false,
+            Some(temp_dir.path().to_str().unwrap().to_owned()),
+        )
+        .with_recv_progress_observable(observer.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(handle.path().file_name().unwrap(), "hello2.txt");
+    assert_eq!(fs::read(handle.path()).unwrap(), b"Hello, World!");
+
+    let progress = observer.get();
+    assert_eq!(progress.current, b"Hello, World!".len());
+    assert_eq!(progress.total, b"Hello, World!".len());
 }
 
 #[async_test]
