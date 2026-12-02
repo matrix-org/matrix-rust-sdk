@@ -30,7 +30,7 @@ use ruma::{
 use serde::{Deserialize, Serialize};
 use vodozemac::{Curve25519PublicKey, base64_encode};
 #[cfg(feature = "unstable-msc3814")]
-use vodozemac::KeyError;
+use vodozemac::{KeyError, base64_decode};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(feature = "unstable-msc3814")]
@@ -387,6 +387,12 @@ impl DehydratedDeviceKey {
     /// Export the [`DehydratedDeviceKey`] as a base64 encoded string.
     pub fn to_base64(&self) -> String {
         base64_encode(self.inner.as_slice())
+    }
+
+    /// Import a [`DehydratedDeviceKey`] from a base64-encoded string.
+    #[cfg(feature = "unstable-msc3814")]
+    pub fn from_base64(input: impl AsRef<str>) -> Result<Self, DehydrationError> {
+        Self::from_slice(&base64_decode(input.as_ref().as_bytes()).map_err(KeyError::Base64Error)?)
     }
 }
 
