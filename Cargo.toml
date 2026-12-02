@@ -122,13 +122,13 @@ uniffi_bindgen = { version = "0.32.2", default-features = false, features = ["ca
 url = { version = "2.5.9", default-features = false }
 uuid = { version = "1.29.3", default-features = false }
 vergen-gitcl = { version = "10.0.3", default-features = false }
-vodozemac = { version = "0.11.2", features = ["insecure-pk-encryption", "experimental-session-config"] }
+vodozemac = { version = "0.12.0", features = ["insecure-pk-encryption", "experimental-session-config"] }
 wasm-bindgen = { version = "0.2.130", default-features = false }
 wasm-bindgen-test = { version = "0.3.80", default-features = false, features = ["std"] }
 web-sys = { version = "0.3.107", default-features = false }
 wiremock = { version = "0.6.5", default-features = false }
 zeroize = "1.9.2"
-zxcvbn = { version = "3.1.1", default-features = false }
+zxcvbn = { version = "3.1.2", default-features = false }
 
 matrix-sdk = { path = "crates/matrix-sdk", version = "0.20.0", default-features = false }
 matrix-sdk-base = { path = "crates/matrix-sdk-base", version = "0.20.0" }
@@ -252,5 +252,4 @@ lto = false
 
 [patch.crates-io]
 async-compat = { git = "https://github.com/element-hq/async-compat", rev = "5a27c8b290f1f1dcfc0c4ec22c464e38528aa591" }
-zxcvbn = { git = "https://github.com/shssoichiro/zxcvbn-rs", rev = "4e8e784b23541d118800df84feedf8160879d1af" }
 const_panic = { git = "https://github.com/jplatte/const_panic", rev = "e0b317a9a7bde2d48a7d15b6a60d70e4a41d3b5f" }

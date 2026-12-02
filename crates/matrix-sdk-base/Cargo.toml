@@ -48,6 +48,12 @@ experimental-push-secrets = [
     "matrix-sdk-crypto?/experimental-push-secrets"
 ]
 
+# Enable experimental support for dehydrated devices
+unstable-msc3814 = [
+    "experimental-push-secrets",
+    "matrix-sdk-crypto?/unstable-msc3814"
+]
+
 uniffi = ["dep:uniffi", "matrix-sdk-crypto?/uniffi", "matrix-sdk-common/uniffi"]
 
 # Private feature, see
