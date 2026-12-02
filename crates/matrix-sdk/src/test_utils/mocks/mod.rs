@@ -1188,6 +1188,12 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, ReportRoomEndpoint)
     }
 
+    /// Creates a prebuilt mock for reporting a user.
+    pub fn mock_report_user(&self) -> MockEndpoint<'_, ReportUserEndpoint> {
+        let mock = Mock::given(method("POST"));
+        self.mock_endpoint(mock, ReportUserEndpoint::default())
+    }
+
     /// Creates a prebuilt mock for the `/_matrix/client/versions` endpoint.
     pub fn mock_versions(&self) -> MockEndpoint<'_, VersionsEndpoint> {
         let mock = Mock::given(method("GET")).and(path_regex(r"^/_matrix/client/versions"));
@@ -1262,7 +1268,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that fetches the
     /// currently stored dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_get_dehydrated_device(&self) -> MockEndpoint<'_, GetDehydratedDeviceEndpoint> {
         let mock = Mock::given(method("GET"))
             .and(path_regex(r"^/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device$"));
@@ -1271,7 +1277,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that uploads a fresh
     /// dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_put_dehydrated_device(&self) -> MockEndpoint<'_, PutDehydratedDeviceEndpoint> {
         let mock = Mock::given(method("PUT"))
             .and(path_regex(r"^/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device$"));
@@ -1280,7 +1286,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that deletes the
     /// current dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_delete_dehydrated_device(
         &self,
     ) -> MockEndpoint<'_, DeleteDehydratedDeviceEndpoint> {
@@ -1291,7 +1297,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that fetches the queued
     /// to-device events for a dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_dehydrated_device_events(
         &self,
     ) -> MockEndpoint<'_, DehydratedDeviceEventsEndpoint> {
@@ -4081,6 +4087,34 @@ impl<'a> MockEndpoint<'a, ReportRoomEndpoint> {
     }
 }
 
+/// A prebuilt mock for a `POST /_matrix/client/v3/users/{userId}/report`
+/// request.
+#[derive(Default)]
+pub struct ReportUserEndpoint {
+    unstable_path: bool,
+}
+
+impl<'a> MockEndpoint<'a, ReportUserEndpoint> {
+    /// Expects the unstable MSC4260 path instead of the stable v3 one.
+    pub fn match_unstable_path(mut self) -> Self {
+        self.endpoint.unstable_path = true;
+        self
+    }
+
+    /// Looks for the given reason in the body.
+    pub fn with_reason(self, reason: &str) -> Self {
+        Self { mock: self.mock.and(body_partial_json(json!({ "reason": reason }))), ..self }
+    }
+
+    /// Returns a successful user report request.
+    pub fn ok(mut self) -> MatrixMock<'a> {
+        let prefix = if self.endpoint.unstable_path { "unstable/org.matrix.msc4260" } else { "v3" };
+        self.mock =
+            self.mock.and(path_regex(format!(r"^/_matrix/client/{prefix}/users/[^/]+/report$")));
+        self.ok_empty_json()
+    }
+}
+
 /// A prebuilt mock for `GET /versions` request.
 pub struct VersionsEndpoint {
     versions: Vec<&'static str>,
@@ -4424,10 +4458,10 @@ impl<'a> MockEndpoint<'a, UploadCrossSigningSignaturesEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `GET /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct GetDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, GetDehydratedDeviceEndpoint> {
     /// Returns a successful response carrying the given dehydrated device.
     pub fn ok(self, device_id: &DeviceId, device_data: Value) -> MatrixMock<'a> {
@@ -4451,10 +4485,10 @@ impl<'a> MockEndpoint<'a, GetDehydratedDeviceEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `PUT /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct PutDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, PutDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the supplied device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
@@ -4479,10 +4513,10 @@ impl<'a> MockEndpoint<'a, PutDehydratedDeviceEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `DELETE /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct DeleteDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, DeleteDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the deleted device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
@@ -4505,10 +4539,10 @@ impl<'a> MockEndpoint<'a, DeleteDehydratedDeviceEndpoint> {
 
 /// A prebuilt mock for the MSC3814 `POST /dehydrated_device/{device_id}/events`
 /// request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct DehydratedDeviceEventsEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, DehydratedDeviceEventsEndpoint> {
     /// Returns a successful response with the supplied events array and an
     /// optional pagination cursor.

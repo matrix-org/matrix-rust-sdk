@@ -57,7 +57,7 @@ features = ["lax_deserialize"]
 
 [dependencies.matrix-sdk-crypto]
 workspace = true
-features = ["qrcode", "automatic-room-key-forwarding", "uniffi"]
+features = ["qrcode", "automatic-room-key-forwarding", "unstable-msc3814", "uniffi"]
 
 [dependencies.matrix-sdk-sqlite]
 workspace = true

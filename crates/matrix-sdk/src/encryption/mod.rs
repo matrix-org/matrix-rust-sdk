@@ -112,6 +112,7 @@ use crate::{
 };
 
 pub mod backups;
+#[cfg(feature = "unstable-msc3814")]
 pub mod dehydrated_devices;
 pub mod futures;
 pub mod identities;
@@ -217,6 +218,7 @@ pub(crate) struct EncryptionData {
 
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
+    #[cfg(feature = "unstable-msc3814")]
     pub dehydrated_devices_state: dehydrated_devices::DehydratedDevicesState,
 }
 
@@ -228,6 +230,7 @@ impl EncryptionData {
             tasks: StdMutex::new(Default::default()),
             backup_state: Default::default(),
             recovery_state: Default::default(),
+            #[cfg(feature = "unstable-msc3814")]
             dehydrated_devices_state: Default::default(),
         }
     }
@@ -2053,6 +2056,7 @@ impl Encryption {
     /// user's behalf and that can receive end-to-end encrypted to-device events
     /// while the user is offline. See the [`dehydrated_devices`] module for the
     /// full lifecycle and an example.
+    #[cfg(feature = "unstable-msc3814")]
     pub fn dehydrated_devices(&self) -> dehydrated_devices::DehydratedDevices {
         dehydrated_devices::DehydratedDevices { client: self.client.to_owned() }
     }
