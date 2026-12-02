@@ -46,6 +46,7 @@ use matrix_sdk::{
         api::client::{
             account::request_openid_token,
             discovery::get_authorization_server_metadata::v1::Prompt as RumaOAuthPrompt,
+            membership::get_mutual_rooms,
             presence::get_presence,
             push::{EmailPusherData, PusherIds, PusherInit, PusherKind as RumaPusherKind},
             retention::{RoomIdOrAllRooms, get_retention_configuration},
@@ -2083,6 +2084,20 @@ impl Client {
         Ok(())
     }
 
+    /// Gets the rooms the current user shares with `user_id`.
+    ///
+    /// Pass the `next_batch` of a previous result as `from` to get the next
+    /// batch, or `None` for the first one.
+    pub async fn get_mutual_rooms(
+        &self,
+        user_id: String,
+        from: Option<String>,
+    ) -> Result<MutualRooms, ClientError> {
+        let user_id = UserId::parse(user_id)?;
+        let response = self.inner.get_mutual_rooms(&user_id, from.as_deref()).await?;
+        Ok(response.into())
+    }
+
     pub fn subscribe_to_ignored_users(
         &self,
         listener: Box<dyn IgnoredUsersListener>,
@@ -2409,6 +2424,14 @@ impl Client {
 
         let supported_versions = self.inner.supported_versions().await?;
         Ok(report_user::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
+    }
+
+    /// Checks if the server supports the mutual rooms API.
+    pub async fn is_mutual_rooms_api_supported(&self) -> Result<bool, ClientError> {
+        use ruma::api::Metadata;
+
+        let supported_versions = self.inner.supported_versions().await?;
+        Ok(get_mutual_rooms::v1::Request::PATH_BUILDER.is_supported(&supported_versions))
     }
 
     /// Checks if the server supports the LiveKit RTC focus for placing calls.
@@ -3339,6 +3362,24 @@ impl From<search_users::v3::Response> for SearchUsersResults {
     fn from(value: search_users::v3::Response) -> Self {
         let results: Vec<UserProfile> = value.results.iter().map(UserProfile::from).collect();
         SearchUsersResults { results, limited: value.limited }
+    }
+}
+
+/// A batch of the rooms the current user shares with another user.
+#[derive(uniffi::Record)]
+pub struct MutualRooms {
+    /// The total number of shared rooms, across all batches.
+    pub count: u64,
+    /// The IDs of the shared rooms in this batch.
+    pub joined: Vec<String>,
+    /// The token to pass as `from` to get the next batch, if there is one.
+    pub next_batch: Option<String>,
+}
+
+impl From<get_mutual_rooms::v1::Response> for MutualRooms {
+    fn from(value: get_mutual_rooms::v1::Response) -> Self {
+        let joined = value.joined.iter().map(ToString::to_string).collect();
+        MutualRooms { count: value.count.into(), joined, next_batch: value.next_batch }
     }
 }
 
@@ -4761,5 +4802,105 @@ mod tests {
         server.mock_report_user().ok().expect(0).mount().await;
 
         assert!(client.report_user("not a user id".to_owned(), String::new()).await.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_get_mutual_rooms() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::{api::MatrixVersion, owned_room_id, user_id};
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_19).await;
+
+        server
+            .mock_get_mutual_rooms()
+            .match_user_id(user_id!("@alice:example.org"))
+            .match_from("from_token")
+            .ok(2, vec![owned_room_id!("!a:example.org")], Some("next_batch_token"))
+            .expect(1)
+            .mount()
+            .await;
+
+        let mutual_rooms = client
+            .get_mutual_rooms("@alice:example.org".to_owned(), Some("from_token".to_owned()))
+            .await
+            .unwrap();
+
+        assert_eq!(mutual_rooms.count, 2);
+        assert_eq!(mutual_rooms.joined, vec!["!a:example.org".to_owned()]);
+        assert_eq!(mutual_rooms.next_batch.as_deref(), Some("next_batch_token"));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_get_mutual_rooms_with_invalid_user_id() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_19).await;
+
+        server.mock_get_mutual_rooms().ok(0, vec![], None).expect(0).mount().await;
+
+        assert!(client.get_mutual_rooms("not a user id".to_owned(), None).await.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_mutual_rooms_api_supported_before_matrix_1_19() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_18).await;
+
+        assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
+        assert!(!supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_mutual_rooms_api_supported_from_matrix_1_19() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use ruma::api::MatrixVersion;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        let client = ffi_client_with_version(&server, MatrixVersion::V1_19).await;
+
+        assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
+        assert!(supported);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_is_mutual_rooms_api_supported_with_stable_feature_flag() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use ruma::api::FeatureFlag;
+        use strass::assert_let;
+
+        let server = MatrixMockServer::new().await;
+        server
+            .mock_versions()
+            .with_feature(FeatureFlag::Msc2666Stable.as_str(), true)
+            .ok()
+            .mount()
+            .await;
+
+        let sdk_client = server
+            .client_builder()
+            .no_server_versions()
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+        let client = super::Client::new(sdk_client, None, None, None).await.unwrap();
+
+        assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
+        assert!(supported);
     }
 }

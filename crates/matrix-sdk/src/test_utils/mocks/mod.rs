@@ -1194,6 +1194,12 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, ReportUserEndpoint::default())
     }
 
+    /// Creates a prebuilt mock for getting the rooms shared with another user.
+    pub fn mock_get_mutual_rooms(&self) -> MockEndpoint<'_, GetMutualRoomsEndpoint> {
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v1/mutual_rooms"));
+        self.mock_endpoint(mock, GetMutualRoomsEndpoint).expect_default_access_token()
+    }
+
     /// Creates a prebuilt mock for the `/_matrix/client/versions` endpoint.
     pub fn mock_versions(&self) -> MockEndpoint<'_, VersionsEndpoint> {
         let mock = Mock::given(method("GET")).and(path_regex(r"^/_matrix/client/versions"));
@@ -4122,6 +4128,36 @@ impl<'a> MockEndpoint<'a, ReportUserEndpoint> {
         self.mock =
             self.mock.and(path_regex(format!(r"^/_matrix/client/{prefix}/users/[^/]+/report$")));
         self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for a `GET /_matrix/client/v1/mutual_rooms` request.
+pub struct GetMutualRoomsEndpoint;
+
+impl<'a> MockEndpoint<'a, GetMutualRoomsEndpoint> {
+    /// Expects the given `user_id` to be set on the request.
+    pub fn match_user_id(self, user_id: &UserId) -> Self {
+        Self { mock: self.mock.and(query_param("user_id", user_id.as_str())), ..self }
+    }
+
+    /// Expects an optional `from` to be set on the request.
+    pub fn match_from(self, from: &str) -> Self {
+        Self { mock: self.mock.and(query_param("from", from)), ..self }
+    }
+
+    /// Returns a successful response with the given count, rooms and optional
+    /// `next_batch` token.
+    pub fn ok(
+        self,
+        count: u64,
+        joined: Vec<OwnedRoomId>,
+        next_batch: Option<&str>,
+    ) -> MatrixMock<'a> {
+        let mut body = json!({ "count": count, "joined": joined });
+        if let Some(next_batch) = next_batch {
+            body["next_batch"] = next_batch.into();
+        }
+        self.ok_json(body)
     }
 }
 

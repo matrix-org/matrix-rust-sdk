@@ -71,7 +71,7 @@ use ruma::{
             filter::{FilterDefinition, create_filter::v3::Request as FilterUploadRequest},
             knock::knock_room,
             media,
-            membership::{join_room_by_id, join_room_by_id_or_alias},
+            membership::{get_mutual_rooms, join_room_by_id, join_room_by_id_or_alias},
             presence::{get_presence, set_presence as set_presence_status},
             reporting::report_user,
             retention::get_retention_configuration,
@@ -4312,6 +4312,34 @@ impl Client {
         reason: String,
     ) -> Result<report_user::v3::Response> {
         let request = report_user::v3::Request::new(user_id.to_owned(), reason);
+        Ok(self.send(request).await?)
+    }
+
+    /// Gets the rooms the current user shares with another user.
+    ///
+    /// Sends a request to `/_matrix/client/v1/mutual_rooms`. The homeserver
+    /// may split the list into batches: pass the `next_batch` of a response as
+    /// `from` to get the next one.
+    ///
+    /// # Arguments
+    ///
+    /// - `user_id` - The ID of the other user.
+    /// - `from` - The `next_batch` token of a previous response, or `None` for
+    ///   the first batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails. If the homeserver supports
+    /// neither Matrix 1.19 nor the stable MSC2666 feature, it returns an error
+    /// without sending the request.
+    pub async fn get_mutual_rooms(
+        &self,
+        user_id: &UserId,
+        from: Option<&str>,
+    ) -> Result<get_mutual_rooms::v1::Response> {
+        let request = assign!(get_mutual_rooms::v1::Request::new(user_id.to_owned()), {
+            from: from.map(ToOwned::to_owned),
+        });
         Ok(self.send(request).await?)
     }
 
