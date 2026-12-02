@@ -637,7 +637,7 @@ impl MediaStoreInner for SqliteMediaStore {
 
         let conn = self.read().await?;
 
-        let _ = conn
+        let removed = conn
             .with_immediate_transaction::<_, Self::Error, _>(move |txn| {
                 let mut removed = false;
 
@@ -748,6 +748,12 @@ impl MediaStoreInner for SqliteMediaStore {
                 Ok(removed)
             })
             .await?;
+
+        // If we removed media, defragment the database and free space on the
+        // filesystem.
+        if removed {
+            conn.vacuum().await?;
+        }
 
         Ok(())
     }

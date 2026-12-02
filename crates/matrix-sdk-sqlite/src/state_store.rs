@@ -2185,7 +2185,9 @@ impl StateStore for SqliteStateStore {
 
             Ok(())
         })
-        .await
+        .await?;
+
+        conn.vacuum().await
     }
 
     async fn save_send_queue_request(
