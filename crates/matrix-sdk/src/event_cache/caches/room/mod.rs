@@ -436,7 +436,9 @@ impl RoomEventCacheInner {
     /// Handle a single event from the `SendQueue`.
     ///
     /// The event is inserted if and only if the cache is not empty.
-    async fn insert_sent_event_from_send_queue(&self, event: Event) -> Result<()> {
+    async fn insert_sent_event_from_send_queue(&self, mut event: Event) -> Result<()> {
+        event.from_send_queue = true;
+
         let state = self.state.write().await?;
 
         // Insert the event if the room is not empty, otherwise it can break the
