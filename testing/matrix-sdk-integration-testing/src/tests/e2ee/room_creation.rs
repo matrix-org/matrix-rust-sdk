@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use matrix_sdk::{
-    ThreadingSupport,
+    EncryptionState, ThreadingSupport,
     ruma::{
         api::client::room::{create_room::v3::Request as CreateRoomRequest, get_room_event},
         events::{
@@ -61,6 +61,10 @@ async fn test_message_in_newly_created_encrypted_room_is_encrypted() -> Result<(
 
         let room = alice.create_room(request).await?;
         let room_id = room.room_id().to_owned();
+
+        // The room should be marked as encrypted immediately.
+        assert_eq!(room.encryption_state(), EncryptionState::Encrypted);
+
         bob.join_room_by_id(&room_id).await?;
 
         alice_sync.room_list_service().set_room_subscriptions(&[&room_id]).await;
