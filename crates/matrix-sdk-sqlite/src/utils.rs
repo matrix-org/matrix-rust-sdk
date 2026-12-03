@@ -157,12 +157,20 @@ pub(crate) trait SqliteAsyncConnExt {
 
     /// Apply the database-wide part of the [`RuntimeConfig`]; the
     /// per-connection pragmas are applied by [`crate::connection::Manager`].
+    ///
+    /// This is called when the store is opened, after the migrations, so it
+    /// also checkpoints the WAL, once for all the steps of the opening.
     async fn apply_runtime_config(&self, runtime_config: RuntimeConfig) -> Result<()> {
         if runtime_config.optimize {
             self.optimize().await?;
         }
 
-        self.incremental_vacuum().await?;
+        self.reclaim_free_pages().await?;
+
+        // Truncate the WAL, which could have been left over by a previous
+        // session, and gives the space of the pages freed above back to the
+        // filesystem.
+        self.wal_checkpoint().await;
 
         Ok(())
     }
@@ -259,6 +267,23 @@ pub(crate) trait SqliteAsyncConnExt {
     /// writing to it, is never an error: the free pages are reclaimed the next
     /// time.
     async fn incremental_vacuum(&self) -> Result<()> {
+        if self.reclaim_free_pages().await? > 0 {
+            // In WAL mode, the database file is only truncated when the WAL is
+            // checkpointed, so do it now to give the space back immediately.
+            // This can wait for the readers of other processes, so only do it
+            // when there is something to give back.
+            self.wal_checkpoint().await;
+        }
+
+        Ok(())
+    }
+
+    /// Run [`Self::incremental_vacuum`] without checkpointing the WAL
+    /// afterwards, and return the number of freed pages.
+    ///
+    /// Errors are handled like in [`Self::incremental_vacuum`]: when they are
+    /// only logged, 0 is returned.
+    async fn reclaim_free_pages(&self) -> Result<u64> {
         // `PRAGMA incremental_vacuum` returns one row per freed page, so all
         // the rows must be stepped through for the pages to be freed.
         let result = self
@@ -273,29 +298,25 @@ pub(crate) trait SqliteAsyncConnExt {
             .await;
 
         match result {
-            Ok(0) => trace!("Incremental vacuum complete, no page was freed"),
             Ok(freed_pages) => {
                 trace!(freed_pages, "Incremental vacuum complete");
-                // In WAL mode, the database file is only truncated when the WAL
-                // is checkpointed, so do it now to give the space back
-                // immediately. This can wait for the readers of other
-                // processes, so only do it when there is something to give
-                // back.
-                self.wal_checkpoint().await;
+                Ok(freed_pages)
             }
             Err(error) if is_busy_error(&error) => {
                 warn!(%error, "Skipped the incremental vacuum, the database is busy");
+                Ok(0)
             }
             Err(error) => {
                 #[cfg(not(any(test, debug_assertions)))]
-                tracing::warn!("Failed to run incremental vacuum on database: {error}");
+                {
+                    tracing::warn!("Failed to run incremental vacuum on database: {error}");
+                    Ok(0)
+                }
 
                 #[cfg(any(test, debug_assertions))]
-                return Err(error.into());
+                Err(error.into())
             }
         }
-
-        Ok(())
     }
 
     /// Adds a manual [WAL checkpoint] to copy back the contents of the WAL
