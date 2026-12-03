@@ -291,3 +291,43 @@ async fn test_stale_cached_notification_mode_is_fixed_after_restart() {
     let room = client.get_room(room_id).unwrap();
     assert_eq!(room.cached_user_defined_notification_mode(), None);
 }
+
+#[async_test]
+async fn test_persisted_cached_notification_mode_is_kept_after_restart() {
+    let server = MatrixMockServer::new().await;
+    let state_store = Arc::new(MemoryStore::new());
+    let room_id: &RoomId = TestRoom::Default.into();
+    let f = EventFactory::new();
+
+    // First run: the room is muted, and the cached mode is saved along with an
+    // unrelated `RoomInfo` change (a new message).
+    {
+        let client = build_client_with_state_store(&server, state_store.clone()).await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder
+                    .add_joined_room(JoinedRoomBuilder::default())
+                    .add_global_account_data(push_rules_event(Some(room_id)));
+            })
+            .await;
+
+        let room = client.get_room(room_id).unwrap();
+        assert_eq!(room.user_defined_notification_mode().await, Some(RoomNotificationMode::Mute));
+
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::default()
+                        .add_timeline_event(f.text_msg("hello").sender(user_id!("@alice:b.c"))),
+                );
+            })
+            .await;
+    }
+
+    // Restart: the room is still muted.
+    let client = build_client_with_state_store(&server, state_store).await;
+    let room = client.get_room(room_id).unwrap();
+    assert_eq!(room.cached_user_defined_notification_mode(), Some(RoomNotificationMode::Mute));
+}

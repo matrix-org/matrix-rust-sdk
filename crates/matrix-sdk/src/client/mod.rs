@@ -650,7 +650,7 @@ impl Client {
         // may be missing or stale, since they are only saved along with
         // unrelated `RoomInfo` changes. Recompute them from the push rules,
         // which are persisted in the state store.
-        self.update_cached_user_defined_notification_modes().await;
+        self.initialise_cached_user_defined_notification_modes().await;
 
         // Next, activate R2D2 since the `OlmMachine` is now setup.
         #[cfg(feature = "e2e-encryption")]
@@ -663,12 +663,18 @@ impl Client {
 
     /// Recompute the cached user-defined notification mode of all the joined
     /// rooms from the push rules in the state store.
-    async fn update_cached_user_defined_notification_modes(&self) {
+    async fn initialise_cached_user_defined_notification_modes(&self) {
         let notification_settings = self.notification_settings().await;
         let rules = notification_settings.rules().await;
 
-        for room in self.joined_rooms() {
-            if let Some(mode) = rules.get_user_defined_room_notification_mode(room.room_id()) {
+        // Compute the modes of all the rooms at once, so that the push rules
+        // are scanned only once, even with thousands of rooms.
+        let rooms = self.joined_rooms();
+        let modes =
+            rules.get_user_defined_room_notification_modes(rooms.iter().map(|room| room.room_id()));
+
+        for (room, mode) in rooms.iter().zip(modes) {
+            if let Some(mode) = mode {
                 room.update_cached_user_defined_notification_mode(mode);
             } else {
                 room.clear_user_defined_notification_mode();
