@@ -296,8 +296,8 @@ impl EventCacheDropHandles {
         Self {
             ignore_user_list_update_task,
             auto_shrink_linked_chunk_task,
-            // It is initialised with `EventCache::initialise_redecryptor`. See this method to learn
-            // more.
+            // It is initialised with `EventCache::initialise_redecryptor`. See
+            // this method to learn more.
             #[cfg(feature = "e2e-encryption")]
             redecryptor: OnceLock::new(),
             thread_subscriber_task,
@@ -901,15 +901,14 @@ mod tests {
         sync::{JoinedRoomUpdate, RoomUpdates, Timeline},
     };
     use matrix_sdk_test::{
-        JoinedRoomBuilder, SyncResponseBuilder, async_test, event_factory::EventFactory,
+        JoinedRoomBuilder, SyncResponseBuilder, TestRoom, User, async_test,
+        event_factory::EventFactory,
     };
-    use ruma::{event_id, room_id, user_id};
+    use ruma::event_id;
     use tokio::time::sleep;
 
     use super::{EventCacheError, RoomEventCacheGenericUpdate};
-    use crate::test_utils::{
-        assert_event_matches_msg, client::MockClientBuilder, logged_in_client,
-    };
+    use crate::test_utils::{assert_event_matches_msg, client::MockClientBuilder};
 
     #[cfg(not(target_family = "wasm"))]
     #[async_test]
@@ -965,7 +964,7 @@ mod tests {
             async {
                 loop {
                     let request = BackPaginationRequest {
-                        room_id: room_id!("!galette:saucisse.bzh").to_owned(),
+                        room_id: TestRoom::Default.into(),
                         priority: Priority::Normal,
                         stop: Box::new(|_| ControlFlow::Continue(())),
                         batch_size: 10,
@@ -989,17 +988,17 @@ mod tests {
 
     #[async_test]
     async fn test_get_event_by_id() {
-        let client = logged_in_client(None).await;
-        let room_id1 = room_id!("!galette:saucisse.bzh");
-        let room_id2 = room_id!("!crepe:saucisse.bzh");
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id1 = TestRoom::Default;
+        let room_id2 = TestRoom::Other;
 
-        client.base_client().get_or_create_room(room_id1, RoomState::Joined);
-        client.base_client().get_or_create_room(room_id2, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id1.into(), RoomState::Joined);
+        client.base_client().get_or_create_room(room_id2.into(), RoomState::Joined);
 
         let event_cache = client.event_cache().unwrap();
 
         // Insert two rooms with a few events.
-        let f = EventFactory::new().room(room_id1).sender(user_id!("@ben:saucisse.bzh"));
+        let f = EventFactory::new().room(room_id1).sender(User::Alice);
 
         let eid1 = event_id!("$1");
         let eid2 = event_id!("$2");
@@ -1025,14 +1024,14 @@ mod tests {
         };
 
         let mut updates = RoomUpdates::default();
-        updates.joined.insert(room_id1.to_owned(), joined_room_update1);
-        updates.joined.insert(room_id2.to_owned(), joined_room_update2);
+        updates.joined.insert(room_id1.into(), joined_room_update1);
+        updates.joined.insert(room_id2.into(), joined_room_update2);
 
         // Have the event cache handle them.
         event_cache.inner.handle_room_updates(updates).await.unwrap();
 
         // We can find the events in a single room.
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id1).await.unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id1.into()).await.unwrap();
 
         let found1 = room_event_cache.find_event(eid1).await.unwrap().unwrap();
         assert_event_matches_msg(&found1, "hey");
@@ -1048,17 +1047,17 @@ mod tests {
     #[async_test]
     async fn test_generic_update_when_loading_rooms() {
         // Create 2 rooms. One of them has data in the event cache storage.
-        let user = user_id!("@mnt_io:matrix.org");
+        let user = User::Alice;
 
-        let room_id_0 = room_id!("!raclette:patate.ch");
-        let room_id_1 = room_id!("!fondue:patate.ch");
+        let room_id_0 = TestRoom::Default;
+        let room_id_1 = TestRoom::Other;
 
         let event_factory = EventFactory::new().room(room_id_0).sender(user);
 
         let event_cache_store = MemoryStore::new();
         event_cache_store
             .handle_linked_chunk_updates(
-                LinkedChunkId::Room(room_id_0),
+                LinkedChunkId::Room(room_id_0.into()),
                 vec![
                     // Non-empty items chunk.
                     Update::NewItemsChunk {
@@ -1071,7 +1070,6 @@ mod tests {
                         items: vec![
                             event_factory
                                 .text_msg("hello")
-                                .sender(user)
                                 .event_id(event_id!("$ev0"))
                                 .into_event(),
                         ],
@@ -1095,14 +1093,14 @@ mod tests {
 
         let event_cache = client.event_cache().unwrap();
 
-        client.base_client().get_or_create_room(room_id_0, RoomState::Joined);
-        client.base_client().get_or_create_room(room_id_1, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id_0.into(), RoomState::Joined);
+        client.base_client().get_or_create_room(room_id_1.into(), RoomState::Joined);
 
         let mut generic_stream = event_cache.subscribe_to_room_generic_updates();
 
         // Room 0 has initial data, so it must trigger a generic update.
         {
-            let _room_event_cache = event_cache.room(room_id_0).await.unwrap();
+            let _room_event_cache = event_cache.room(room_id_0.into()).await.unwrap();
 
             assert_matches!(
                 generic_stream.recv().await,
@@ -1114,7 +1112,7 @@ mod tests {
 
         // Room 1 has NO initial data, so nothing should happen.
         {
-            let _room_event_cache = event_cache.room(room_id_1).await.unwrap();
+            let _room_event_cache = event_cache.room(room_id_1.into()).await.unwrap();
 
             assert!(generic_stream.recv().now_or_never().is_none());
         }
@@ -1123,15 +1121,15 @@ mod tests {
     #[async_test]
     async fn test_generic_update_when_paginating_room() {
         // Create 1 room, with 4 chunks in the event cache storage.
-        let user = user_id!("@mnt_io:matrix.org");
-        let room_id = room_id!("!raclette:patate.ch");
+        let user = User::Alice;
+        let room_id = TestRoom::Default;
 
         let event_factory = EventFactory::new().room(room_id).sender(user);
 
         let event_cache_store = MemoryStore::new();
         event_cache_store
             .handle_linked_chunk_updates(
-                LinkedChunkId::Room(room_id),
+                LinkedChunkId::Room(room_id.into()),
                 vec![
                     // Empty chunk.
                     Update::NewItemsChunk {
@@ -1156,7 +1154,6 @@ mod tests {
                         items: vec![
                             event_factory
                                 .text_msg("hello")
-                                .sender(user)
                                 .event_id(event_id!("$ev0"))
                                 .into_event(),
                         ],
@@ -1172,7 +1169,6 @@ mod tests {
                         items: vec![
                             event_factory
                                 .text_msg("world")
-                                .sender(user)
                                 .event_id(event_id!("$ev1"))
                                 .into_event(),
                         ],
@@ -1196,12 +1192,12 @@ mod tests {
 
         let event_cache = client.event_cache().unwrap();
 
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
 
         let mut generic_stream = event_cache.subscribe_to_room_generic_updates();
 
         // Room is initialised, it gets one event in the timeline.
-        let (room_event_cache, _) = event_cache.room(room_id).await.unwrap();
+        let (room_event_cache, _) = event_cache.room(room_id.into()).await.unwrap();
 
         assert_matches!(
             generic_stream.recv().await,
@@ -1240,24 +1236,24 @@ mod tests {
 
     #[async_test]
     async fn test_for_room_when_room_is_not_found() {
-        let client = logged_in_client(None).await;
-        let room_id = room_id!("!raclette:patate.ch");
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
         let event_cache = client.event_cache().unwrap();
 
         // Room doesn't exist. It returns an error.
         assert_matches!(
-            event_cache.room(room_id).await,
+            event_cache.room(room_id.into()).await,
             Err(EventCacheError::RoomNotFound { room_id: not_found_room_id }) => {
                 assert_eq!(room_id, not_found_room_id);
             }
         );
 
         // Now create the room.
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
 
         // Room exists. Everything fine.
-        assert!(event_cache.room(room_id).await.is_ok());
+        assert!(event_cache.room(room_id.into()).await.is_ok());
     }
 
     /// Test that the event cache does not create reference cycles or tasks that
@@ -1274,7 +1270,7 @@ mod tests {
         assert_eq!(event_cache_weak.strong_count(), 2);
 
         {
-            let room_id = room_id!("!room:example.org");
+            let room_id = TestRoom::Default;
 
             // Have the client know the room.
             let response = SyncResponseBuilder::default()
@@ -1283,7 +1279,7 @@ mod tests {
             client.inner.base_client.receive_sync_response(response).await.unwrap();
 
             let (_room_event_cache, _drop_handles) =
-                client.event_cache().unwrap().room(room_id).await.unwrap();
+                client.event_cache().unwrap().room(room_id.into()).await.unwrap();
         }
 
         drop(client);
@@ -1304,22 +1300,22 @@ mod tests {
     /// state half-created, which would make every later attempt fail.
     #[async_test]
     async fn test_cancelled_caches_creation_can_be_retried() {
-        let client = logged_in_client(None).await;
-        let room_id_a = room_id!("!a:saucisse.bzh");
-        let room_id_b = room_id!("!b:saucisse.bzh");
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id_a = TestRoom::Default;
+        let room_id_b = TestRoom::Other;
 
-        client.base_client().get_or_create_room(room_id_a, RoomState::Joined);
-        client.base_client().get_or_create_room(room_id_b, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id_a.into(), RoomState::Joined);
+        client.base_client().get_or_create_room(room_id_b.into(), RoomState::Joined);
 
         let event_cache = client.event_cache().unwrap();
 
-        let (room_a, _drop_handles) = event_cache.room(room_id_a).await.unwrap();
+        let (room_a, _drop_handles) = event_cache.room(room_id_a.into()).await.unwrap();
 
         // Hold the state write lock so that creating room B's caches waits on
         // it.
         let guard = room_a.state().write().await.unwrap();
 
-        let mut create_b = Box::pin(event_cache.room(room_id_b));
+        let mut create_b = Box::pin(event_cache.room(room_id_b.into()));
         assert!(create_b.as_mut().now_or_never().is_none());
 
         // Queue another writer behind room B's creation.
@@ -1335,6 +1331,6 @@ mod tests {
         drop(other_writer);
 
         // Creating room B's caches again works.
-        event_cache.room(room_id_b).await.unwrap();
+        event_cache.room(room_id_b.into()).await.unwrap();
     }
 }

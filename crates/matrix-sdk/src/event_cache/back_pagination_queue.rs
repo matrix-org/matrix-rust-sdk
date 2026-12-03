@@ -146,7 +146,8 @@ pub(crate) struct BackPaginationHandle {
     /// Cancels the request once every handle sharing it is dropped, unless
     /// disarmed by [`BackPaginationHandle::detach`].
     guard: Arc<DropGuard>,
-    // Only read by `join`, which the consumers awaiting a result are landing with.
+    // Only read by `join`, which the consumers awaiting a result are landing
+    // with.
     #[allow(dead_code)]
     completion: Option<oneshot::Receiver<BackPaginationRunResult>>,
 }
@@ -634,7 +635,7 @@ mod tests {
     use std::{collections::HashMap, ops::ControlFlow};
 
     use matrix_sdk_base::locks::Mutex;
-    use ruma::room_id;
+    use matrix_sdk_test::TestRoom;
 
     use super::{
         BackPaginationRequest, PendingRequest, Priority, cancellation_for, next_runnable,
@@ -642,10 +643,10 @@ mod tests {
     };
 
     /// Build a queued request for a room, at a priority, with an insertion seq.
-    fn queued(room_id: ruma::OwnedRoomId, priority: Priority, seq: u64) -> PendingRequest {
+    fn queued(room_id: TestRoom, priority: Priority, seq: u64) -> PendingRequest {
         PendingRequest {
             request: BackPaginationRequest {
-                room_id,
+                room_id: room_id.into(),
                 priority,
                 // Scheduling tests never evaluate the stop condition.
                 stop: Box::new(|_| ControlFlow::Continue(())),
@@ -663,14 +664,14 @@ mod tests {
     fn test_scheduling_priority_and_fifo() {
         use std::collections::BinaryHeap;
 
-        let (a, b, c, d) = (room_id!("!a:e"), room_id!("!b:e"), room_id!("!c:e"), room_id!("!d:e"));
+        let (a, b, c, d) = (TestRoom::Default, TestRoom::Other, TestRoom::V12, TestRoom::Invited);
 
         let mut pending_requests = BinaryHeap::new();
         // Push out of priority order, with monotonic seqs.
-        pending_requests.push(queued(a.to_owned(), Priority::Low, 0));
-        pending_requests.push(queued(b.to_owned(), Priority::High, 1));
-        pending_requests.push(queued(c.to_owned(), Priority::Normal, 2));
-        pending_requests.push(queued(d.to_owned(), Priority::High, 3));
+        pending_requests.push(queued(a, Priority::Low, 0));
+        pending_requests.push(queued(b, Priority::High, 1));
+        pending_requests.push(queued(c, Priority::Normal, 2));
+        pending_requests.push(queued(d, Priority::High, 3));
 
         let active_requests: HashMap<_, ()> = HashMap::new();
         let picked: Vec<_> = next_runnable(&mut pending_requests, &active_requests, 10)
@@ -679,7 +680,7 @@ mod tests {
             .collect();
 
         // High first (b before d by FIFO), then Normal, then Low.
-        assert_eq!(picked, vec![b.to_owned(), d.to_owned(), c.to_owned(), a.to_owned()]);
+        assert_eq!(picked, [b, d, c, a]);
     }
 
     /// `next_runnable` never returns more than `max_concurrent`.
@@ -688,8 +689,9 @@ mod tests {
         use std::collections::BinaryHeap;
 
         let mut pending_requests = BinaryHeap::new();
-        for (i, room) in [room_id!("!a:e"), room_id!("!b:e"), room_id!("!c:e")].iter().enumerate() {
-            pending_requests.push(queued((*room).to_owned(), Priority::Normal, i as u64));
+        for (i, room) in [TestRoom::Default, TestRoom::Other, TestRoom::V12].into_iter().enumerate()
+        {
+            pending_requests.push(queued(room, Priority::Normal, i as u64));
         }
 
         let active_requests: HashMap<_, ()> = HashMap::new();
@@ -706,15 +708,15 @@ mod tests {
     fn test_scheduling_per_room_single_flight() {
         use std::collections::BinaryHeap;
 
-        let (a, b) = (room_id!("!a:e"), room_id!("!b:e"));
+        let (a, b) = (TestRoom::Default, TestRoom::Other);
 
         // `a` is already running.
-        let active_requests = HashMap::from([(a.to_owned(), ())]);
+        let active_requests = HashMap::from([(a.into(), ())]);
 
         let mut pending_requests = BinaryHeap::new();
-        pending_requests.push(queued(a.to_owned(), Priority::High, 0)); // same room as active
-        pending_requests.push(queued(a.to_owned(), Priority::High, 1)); // and again
-        pending_requests.push(queued(b.to_owned(), Priority::Low, 2)); // a different room
+        pending_requests.push(queued(a, Priority::High, 0)); // same room as active
+        pending_requests.push(queued(a, Priority::High, 1)); // and again
+        pending_requests.push(queued(b, Priority::Low, 2)); // a different room
 
         let picked: Vec<_> = next_runnable(&mut pending_requests, &active_requests, 10)
             .into_iter()
@@ -722,7 +724,7 @@ mod tests {
             .collect();
 
         // Only `b` runs; both `a` requests stay queued (a is busy).
-        assert_eq!(picked, vec![b.to_owned()]);
+        assert_eq!(picked, [b]);
         assert_eq!(pending_requests.len(), 2);
     }
 
@@ -730,8 +732,9 @@ mod tests {
     /// dropping its handle can't cancel a run others are still waiting on.
     #[test]
     fn test_cancellation_is_shared_per_key() {
+        let room_id = TestRoom::Default;
         let cancellations = Mutex::new(HashMap::new());
-        let key = (room_id!("!a:e").to_owned(), Priority::Normal);
+        let key = (room_id.into(), Priority::Normal);
 
         let (first_token, first_guard) = cancellation_for(&cancellations, key.clone());
         let (second_token, second_guard) = cancellation_for(&cancellations, key.clone());
@@ -753,7 +756,7 @@ mod tests {
         assert!(!third_token.is_cancelled());
 
         // A different priority for the same room is a different run.
-        let other = (room_id!("!a:e").to_owned(), Priority::High);
+        let other = (room_id.into(), Priority::High);
         let (other_token, other_guard) = cancellation_for(&cancellations, other);
         drop(other_guard);
         assert!(other_token.is_cancelled());
@@ -765,12 +768,12 @@ mod tests {
     /// priority for the same room opens its own run.
     #[test]
     fn test_coalescing() {
-        let a = room_id!("!a:e");
+        let a = TestRoom::Default;
         let mut waiters = HashMap::new();
 
         let completion = || tokio::sync::oneshot::channel().0;
-        let normal = (a.to_owned(), Priority::Normal);
-        let high = (a.to_owned(), Priority::High);
+        let normal = (a.into(), Priority::Normal);
+        let high = (a.into(), Priority::High);
 
         // First request at (a, Normal): opens a new run.
         assert!(!try_coalesce(&mut waiters, &normal, completion()));
