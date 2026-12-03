@@ -3174,6 +3174,33 @@ mod encrypted_tests {
     }
 
     #[async_test]
+    async fn test_incremental_vacuum_does_not_fail_if_database_is_busy() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let store =
+            SqliteStateStore::open_with_config(&SqliteStoreConfig::new(tmpdir_path)).await.unwrap();
+
+        store.set_custom_value(b"key", vec![42; 100_000]).await.unwrap();
+        store.remove_custom_value(b"key").await.unwrap();
+
+        let conn = store.write().await.unwrap();
+        // Don't wait for the lock, to keep the test fast.
+        conn.query_row("PRAGMA busy_timeout = 0", (), |row| row.get::<_, i64>(0)).await.unwrap();
+
+        // Another connection, e.g. from another process, holds the write lock.
+        let other_conn = rusqlite::Connection::open(&db_path).unwrap();
+        other_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        conn.incremental_vacuum().await.unwrap();
+
+        other_conn.execute_batch("COMMIT;").unwrap();
+
+        let freelist_count =
+            conn.query_row("PRAGMA freelist_count", (), |row| row.get::<_, u32>(0)).await.unwrap();
+        assert!(freelist_count > 0, "the free pages should be reclaimed later");
+    }
+
+    #[async_test]
     async fn test_optimize_compacts_database() {
         let tmpdir_path = new_state_store_workspace();
         let db_path = tmpdir_path.join(super::DATABASE_NAME);

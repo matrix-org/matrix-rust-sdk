@@ -254,7 +254,10 @@ pub(crate) trait SqliteAsyncConnExt {
     /// cheaper. If pages were freed, the WAL is checkpointed afterwards so the
     /// database file is truncated right away.
     ///
-    /// Only returns an error in tests, otherwise the error is only logged.
+    /// Only returns an error in tests and debug builds, otherwise the error is
+    /// only logged. The database being busy, e.g. because another process is
+    /// writing to it, is never an error: the free pages are reclaimed the next
+    /// time.
     async fn incremental_vacuum(&self) -> Result<()> {
         // `PRAGMA incremental_vacuum` returns one row per freed page, so all
         // the rows must be stepped through for the pages to be freed.
@@ -279,6 +282,9 @@ pub(crate) trait SqliteAsyncConnExt {
                 // processes, so only do it when there is something to give
                 // back.
                 self.wal_checkpoint().await;
+            }
+            Err(error) if is_busy_error(&error) => {
+                warn!(%error, "Skipped the incremental vacuum, the database is busy");
             }
             Err(error) => {
                 #[cfg(not(any(test, debug_assertions)))]
@@ -311,6 +317,14 @@ pub(crate) trait SqliteAsyncConnExt {
 
         Ok(total_pages * page_size)
     }
+}
+
+/// Whether the error means that the database is locked by another connection.
+fn is_busy_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 #[async_trait]
