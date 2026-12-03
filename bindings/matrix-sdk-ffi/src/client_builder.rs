@@ -254,10 +254,10 @@ impl ClientBuilder {
     /// notification process for example.
     ///
     /// It disables the Event Cache and the Latest Events, see
-    /// [`matrix_sdk::ClientBuilder::with_event_cache`].
-    ///
-    /// For a SQLite DB, it also sets it up with low memory constraints, see
-    /// [`crate::store::SqliteStoreBuilder::system_is_memory_constrained`].
+    /// [`matrix_sdk::ClientBuilder::with_event_cache`]. With a SQLite store,
+    /// it also stops existing databases from being converted to incremental
+    /// auto-vacuum, see
+    /// `matrix_sdk_sqlite::SqliteStoreConfig::convert_to_incremental_auto_vacuum`.
     pub fn system_is_memory_constrained(self: Arc<Self>) -> Arc<Self> {
         let mut builder = unwrap_or_clone_arc(self);
         builder.system_is_memory_constrained = true;
