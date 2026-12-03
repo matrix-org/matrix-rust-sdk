@@ -121,9 +121,13 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool) {
 /// in memory the changes it fails to save, and its state would diverge from the
 /// database.
 ///
-/// In-flight operations get [`connection::POOL_DRAIN_TIMEOUT`] to release
-/// their connections. If they don't, e.g. because they wait for another
-/// connection of this store, the compaction is abandoned, so it never
+/// As a consequence, every call to the store is blocked during the whole copy,
+/// which can take several seconds for a large database. This should only be
+/// called while the app is idle.
+///
+/// In-flight operations get [`connection::POOL_DRAIN_TIMEOUT`] in total to
+/// release their connections. If they don't, e.g. because they wait for
+/// another connection of this store, the compaction is abandoned, so it never
 /// deadlocks.
 ///
 /// The connections are rebuilt even if the compaction failed. Rebuilding them
@@ -143,12 +147,13 @@ pub(crate) async fn compact_store(
         return Err(Error::StoreClosed);
     };
 
+    // The in-flight write and reads share the same deadline, so the store isn't
+    // blocked for longer than `POOL_DRAIN_TIMEOUT` waiting for them.
+    let deadline = tokio::time::Instant::now() + connection::POOL_DRAIN_TIMEOUT;
+
     // Wait for any in-flight write to finish.
-    let Ok(write_guard) = tokio::time::timeout(
-        connection::POOL_DRAIN_TIMEOUT,
-        inner.write_connection.clone().lock_owned(),
-    )
-    .await
+    let Ok(write_guard) =
+        tokio::time::timeout_at(deadline, inner.write_connection.clone().lock_owned()).await
     else {
         // Nothing was closed yet, keep using the current connections.
         *guard = Some(inner);
@@ -161,8 +166,8 @@ pub(crate) async fn compact_store(
     pool.close();
     connection::close_locked_connection(write_guard, write_connection).await;
 
-    let result = if connection::wait_for_pool_to_drain(&pool, connection::POOL_DRAIN_TIMEOUT).await
-    {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let result = if connection::wait_for_pool_to_drain(&pool, remaining).await {
         let path = db_path.clone();
         match tokio::task::spawn_blocking(move || vacuum_into_and_swap(&path)).await {
             Ok(result) => result,
