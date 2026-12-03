@@ -612,10 +612,12 @@ impl QrVerification {
         };
 
         match qr_code {
+            // Mode 0x00
             QrVerificationData::Verification(_) => {
                 check_master_key(qr_code.first_key(), other_identity)?;
                 check_master_key(qr_code.second_key(), &own_identity.to_owned().into())?;
             }
+            // Mode 0x01
             QrVerificationData::SelfVerification(_) => {
                 check_master_key(qr_code.first_key(), other_identity)?;
                 if qr_code.second_key() != store.account.identity_keys.ed25519 {
@@ -625,6 +627,7 @@ impl QrVerification {
                     });
                 }
             }
+            // Mode 0x02
             QrVerificationData::SelfVerificationNoMasterKey(_) => {
                 let device_key =
                     identities.device_being_verified.ed25519_key().ok_or_else(|| {
@@ -637,7 +640,17 @@ impl QrVerification {
                         found: qr_code.first_key().to_base64(),
                     });
                 }
-                check_master_key(qr_code.second_key(), other_identity)?;
+                // In this mode, the device showing the QR code does not yet
+                // trust the master key, and is relying on us (the scanner) to
+                // confirm it. So, we can only proceed if we have verified the
+                // master key.
+                if identities.own_identity.as_ref().is_some_and(|i| i.is_verified()) {
+                    check_master_key(qr_code.second_key(), other_identity)?;
+                } else {
+                    return Err(ScanError::MissingCrossSigningIdentity(
+                        identities.user_id().to_owned(),
+                    ));
+                }
             }
         }
 
