@@ -1056,7 +1056,7 @@ impl Store {
             let mut changes =
                 Changes { private_identity: Some(identity.clone()), ..Default::default() };
 
-            if diff.none_differ() {
+            if diff.none_differ() && identity.has_master_key().await {
                 public_identity.mark_as_verified();
                 changes.identities.changed.push(UserIdentityData::Own(public_identity.inner));
             }
