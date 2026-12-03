@@ -64,10 +64,18 @@ const MIN_REMAINING_DISK_SPACE: u64 = 50 * 1024 * 1024;
 /// This must be called before any connection of `pool` is created, since the
 /// database file is swapped.
 ///
+/// This only happens if it was enabled with
+/// [`crate::SqliteStoreConfig::convert_to_incremental_auto_vacuum`], since it
+/// rewrites the whole database file.
+///
 /// Failing to convert the database isn't fatal: the database keeps working
 /// without auto-vacuum, and the conversion will be tried again the next time
 /// the store is opened.
-pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool) {
+pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool, runtime_config: RuntimeConfig) {
+    if !runtime_config.convert_to_incremental_auto_vacuum {
+        return;
+    }
+
     if pool.status().size > 0 {
         warn!("Can't convert the database to incremental auto-vacuum, it has open connections");
         return;
