@@ -247,8 +247,9 @@ async fn rebuild_connections(
 /// - all the connections of this process must be closed before calling this,
 /// - the swap is abandoned if another connection, e.g. from another process,
 ///   modified the database during the copy, or still has it open afterwards. A
-///   connection opened by another process in the very short window between this
-///   last check and the swap can't be detected though.
+///   connection opened by another process between this last check and the swap,
+///   which only covers the rename of the file, can't be detected though: that
+///   would need a lock shared between processes.
 ///
 /// The compacted copy needs about as much disk space as the data of the
 /// database. If there isn't enough free disk space for it, plus a margin of
@@ -330,6 +331,15 @@ fn write_compacted_copy_and_swap(
         )));
     }
 
+    // `VACUUM INTO` doesn't sync the copy to the storage device. Make sure it
+    // is there before replacing the original file. The file is opened for
+    // writing, because Windows refuses to flush a read-only handle.
+    //
+    // This can take a while for a large database, so it is done before
+    // checking that the database isn't in use, to keep the window between
+    // that check and the swap as small as possible.
+    fs::OpenOptions::new().write(true).open(compacted_path)?.sync_all()?;
+
     // When the last connection to a database in WAL mode is closed, SQLite
     // removes the WAL and shared-memory files. If they are still around,
     // another connection still has the database open.
@@ -339,10 +349,6 @@ fn write_compacted_copy_and_swap(
         }
     }
 
-    // `VACUUM INTO` doesn't sync the copy to the storage device. Make sure it
-    // is there before replacing the original file. The file is opened for
-    // writing, because Windows refuses to flush a read-only handle.
-    fs::OpenOptions::new().write(true).open(compacted_path)?.sync_all()?;
     fs::rename(compacted_path, db_path)?;
     sync_parent_dir(db_path)?;
 
