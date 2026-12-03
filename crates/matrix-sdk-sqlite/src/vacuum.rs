@@ -283,8 +283,9 @@ fn write_compacted_copy_and_swap(
     }
 
     // `VACUUM INTO` doesn't sync the copy to the storage device. Make sure it
-    // is there before replacing the original file.
-    fs::File::open(compacted_path)?.sync_all()?;
+    // is there before replacing the original file. The file is opened for
+    // writing, because Windows refuses to flush a read-only handle.
+    fs::OpenOptions::new().write(true).open(compacted_path)?.sync_all()?;
     fs::rename(compacted_path, db_path)?;
     sync_parent_dir(db_path)?;
 
