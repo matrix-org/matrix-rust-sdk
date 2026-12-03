@@ -237,7 +237,7 @@ pub(crate) trait SqliteAsyncConnExt {
         // `crate::vacuum::convert_to_incremental_auto_vacuum` before any
         // connection is opened. If it failed, it will be tried again the next
         // time the store is opened.
-        if self.query_auto_vacuum().await? == INCREMENTAL {
+        if self.query_auto_vacuum().await? != INCREMENTAL {
             warn!("The database doesn't use incremental auto-vacuum");
         }
 
