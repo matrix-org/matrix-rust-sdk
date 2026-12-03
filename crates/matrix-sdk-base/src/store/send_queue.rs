@@ -576,6 +576,7 @@ impl fmt::Debug for QueuedRequest {
 
 #[cfg(test)]
 mod tests {
+    use assert_matches::assert_matches;
     use strass::assert_let;
 
     use super::{DependentQueuedRequestKind, QueuedRequestKind};
