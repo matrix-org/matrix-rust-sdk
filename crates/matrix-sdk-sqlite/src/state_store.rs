@@ -178,8 +178,6 @@ impl SqliteStateStore {
         };
         this.run_migrations(version, None).await?;
 
-        this.read().await?.wal_checkpoint().await;
-
         Ok(this)
     }
 
@@ -3171,6 +3169,34 @@ mod encrypted_tests {
         store.remove_custom_value(b"key").await.unwrap();
         store.write().await.unwrap().incremental_vacuum().await.unwrap();
         assert_eq!(wal_size(), 0, "the WAL should have been checkpointed");
+    }
+
+    #[async_test]
+    async fn test_open_truncates_leftover_wal_without_free_pages() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let wal_path = tmpdir_path.join(format!("{}-wal", super::DATABASE_NAME));
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let wal_size = || std::fs::metadata(&wal_path).unwrap().len();
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+
+        // Another connection keeps the database open, so the WAL isn't
+        // checkpointed and removed when the store's connections are dropped.
+        let other_conn = rusqlite::Connection::open(&db_path).unwrap();
+
+        // Leave data in the WAL, without any free page.
+        store.set_custom_value(b"key", vec![42; 100_000]).await.unwrap();
+        drop(store);
+        assert!(wal_size() > 0);
+
+        // Opening the store again truncates the WAL.
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        assert_eq!(wal_size(), 0, "the WAL should have been checkpointed");
+        assert_eq!(store.get_custom_value(b"key").await.unwrap(), Some(vec![42; 100_000]));
+
+        drop(other_conn);
     }
 
     #[async_test]
