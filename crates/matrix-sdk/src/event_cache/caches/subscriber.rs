@@ -210,7 +210,7 @@ pub enum AutoShrinkMessage {
 #[cfg(test)]
 mod tests {
     use assert_matches::assert_matches;
-    use ruma::owned_room_id;
+    use matrix_sdk_test::TestRoom;
     use tokio::sync::{broadcast, mpsc};
 
     use super::{AutoShrinkMessage, Subscriber, SubscribersHandle};
@@ -261,7 +261,7 @@ mod tests {
 
         let mut subscriber = Subscriber::new(
             subscriber_receiver,
-            AutoShrinkMessage::Room { room_id: owned_room_id!("!r0") },
+            AutoShrinkMessage::Room { room_id: TestRoom::Default.into() },
             auto_shrink_sender,
             &subscribers_handle,
         );
@@ -280,12 +280,12 @@ mod tests {
         let (auto_shrink_sender, mut auto_shrink_receiver) = mpsc::channel(1);
         let (_subscriber_sender, subscriber_receiver) = broadcast::channel::<()>(1);
         let subscribers_handle = SubscribersHandle::default();
-        let room_id = owned_room_id!("!r0");
-        let auto_shrink_message = AutoShrinkMessage::Room { room_id: room_id.clone() };
+        let room_id = TestRoom::Default;
+        let auto_shrink_message = AutoShrinkMessage::Room { room_id: room_id.into() };
 
         let subscriber0 = Subscriber::new(
             subscriber_receiver.resubscribe(),
-            AutoShrinkMessage::Room { room_id: room_id.clone() },
+            AutoShrinkMessage::Room { room_id: room_id.into() },
             auto_shrink_sender.clone(),
             &subscribers_handle,
         );
@@ -317,10 +317,10 @@ mod tests {
         let (auto_shrink_sender, mut auto_shrink_receiver) = mpsc::channel(1);
         let (_subscriber_sender, subscriber_receiver) = broadcast::channel::<()>(1);
         let subscribers_handle = SubscribersHandle::default();
-        let noisy_room_id = owned_room_id!("!r1");
-        let auto_shrink_noisy_message = AutoShrinkMessage::Room { room_id: noisy_room_id.clone() };
-        let room_id = owned_room_id!("!r0");
-        let auto_shrink_message = AutoShrinkMessage::Room { room_id };
+        let noisy_room_id = TestRoom::Other;
+        let auto_shrink_noisy_message = AutoShrinkMessage::Room { room_id: noisy_room_id.into() };
+        let room_id = TestRoom::Default;
+        let auto_shrink_message = AutoShrinkMessage::Room { room_id: room_id.into() };
 
         // Saturate the `auto_shrink` channel.
         auto_shrink_sender.try_send(auto_shrink_noisy_message).unwrap();
@@ -356,8 +356,8 @@ mod tests {
         let (auto_shrink_sender, auto_shrink_receiver) = mpsc::channel(1);
         let (_subscriber_sender, subscriber_receiver) = broadcast::channel::<()>(1);
         let subscribers_handle = SubscribersHandle::default();
-        let room_id = owned_room_id!("!r0");
-        let auto_shrink_message = AutoShrinkMessage::Room { room_id };
+        let room_id = TestRoom::Default;
+        let auto_shrink_message = AutoShrinkMessage::Room { room_id: room_id.into() };
 
         let subscriber = Subscriber::new(
             subscriber_receiver,

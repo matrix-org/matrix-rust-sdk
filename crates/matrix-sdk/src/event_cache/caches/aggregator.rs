@@ -368,7 +368,8 @@ impl EphemeralEvents {
 
 #[cfg(test)]
 mod tests {
-    use ruma::{event_id, events::receipt::ReceiptType, serde::Raw, user_id};
+    use matrix_sdk_test::User;
+    use ruma::{event_id, events::receipt::ReceiptType, serde::Raw};
     use serde_json::json;
 
     use super::EphemeralEvents;
@@ -379,9 +380,9 @@ mod tests {
 
     #[test]
     fn test_ephemeral_events_group_read_receipts() {
-        let own = user_id!("@me:server.org");
-        let alice = user_id!("@alice:server.org");
-        let bob = user_id!("@bob:server.org");
+        let own = User::Default;
+        let alice = User::Alice;
+        let bob = User::Bob;
         let thread_root = event_id!("$thread_root");
 
         let ephemeral = vec![
@@ -393,22 +394,22 @@ mod tests {
                 // Receipts in different groups (split path).
                 "$ev": {
                     "m.read": {
-                        "@alice:server.org": { "ts": 1, "thread_id": "$thread_root" },
-                        "@me:server.org": { "ts": 2 },
+                        alice: { "ts": 1, "thread_id": "$thread_root" },
+                        own: { "ts": 2 },
                     },
                     "m.read.private": {
-                        "@me:server.org": { "ts": 3, "thread_id": "$thread_root" },
+                        own: { "ts": 3, "thread_id": "$thread_root" },
                     },
                 },
                 // Receipts all in the same group (fast path).
                 "$other": {
-                    "m.read": { "@bob:server.org": { "ts": 4, "thread_id": "$thread_root" } },
+                    "m.read": { bob: { "ts": 4, "thread_id": "$thread_root" } },
                 },
             })),
             // Another receipt for `$other`, to be merged.
             receipt_event(json!({
                 "$other": {
-                    "m.read": { "@alice:server.org": { "ts": 5, "thread_id": "$thread_root" } },
+                    "m.read": { alice: { "ts": 5, "thread_id": "$thread_root" } },
                 },
             })),
         ];
@@ -418,7 +419,7 @@ mod tests {
             own_room_read_receipts,
             thread_read_receipts,
             own_thread_read_receipts,
-        } = EphemeralEvents::from_sync(own, ephemeral);
+        } = EphemeralEvents::from_sync(own.into(), ephemeral);
 
         // Room, all users: only the own unthreaded receipt.
         let room = room_read_receipts.unwrap();
@@ -459,12 +460,12 @@ mod tests {
 
     #[test]
     fn test_ephemeral_events_without_own_read_receipts() {
-        let own = user_id!("@me:server.org");
+        let own = User::Default;
         let ephemeral = vec![receipt_event(json!({
-            "$ev": { "m.read": { "@alice:server.org": { "ts": 1 } } },
+            "$ev": { "m.read": { User::Alice: { "ts": 1 } } },
         }))];
 
-        let events = EphemeralEvents::from_sync(own, ephemeral);
+        let events = EphemeralEvents::from_sync(own.into(), ephemeral);
 
         assert!(events.room_read_receipts.is_some());
         assert!(events.own_room_read_receipts.is_none());

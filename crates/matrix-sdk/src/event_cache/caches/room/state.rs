@@ -898,23 +898,23 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 #[cfg(test)]
 mod tests {
     use matrix_sdk_base::RoomState;
-    use matrix_sdk_test::{async_test, event_factory::EventFactory};
-    use ruma::{event_id, room_id, user_id};
+    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
+    use ruma::event_id;
 
-    use crate::test_utils::logged_in_client;
+    use crate::test_utils::client::MockClientBuilder;
 
     #[async_test]
     async fn test_save_event() {
-        let client = logged_in_client(None).await;
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
-        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let f = EventFactory::new().room(room_id).sender(User::Default);
         let event_id = event_id!("$1");
 
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
         let event_cache = client.event_cache().unwrap();
 
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
         room_event_cache
             .inner
             .state

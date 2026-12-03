@@ -177,22 +177,18 @@ mod tests {
         linked_chunk::{ChunkIdentifier, Update},
     };
     use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
-    use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
-    use ruma::{EventId, event_id, owned_event_id, room_id, serde::Raw, user_id};
+    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
+    use ruma::{EventId, event_id, owned_event_id, serde::Raw};
 
     use super::*;
 
     fn timeline_event(event_id: &EventId) -> TimelineEvent {
-        EventFactory::new()
-            .text_msg("")
-            .sender(user_id!("@mnt_io:matrix.org"))
-            .event_id(event_id)
-            .into_event()
+        EventFactory::new().text_msg("").sender(User::Alice).event_id(event_id).into_event()
     }
 
     #[async_test]
     async fn test_store_based_duplicated_event_ids_from_in_memory_vs_in_store() {
-        let user_id = user_id!("@user:example.com");
+        let user_id = User::Default;
         let event_id_0 = owned_event_id!("$ev0");
         let event_id_1 = owned_event_id!("$ev1");
         let event_id_2 = owned_event_id!("$ev2");
@@ -209,12 +205,12 @@ mod tests {
         let event_4 = timeline_event(&event_id_4);
 
         let event_cache_store = Arc::new(MemoryStore::new());
-        let room_id = room_id!("!fondue:raclette.ch");
+        let room_id = TestRoom::Default;
 
         // Prefill the store with ev1 and ev2.
         event_cache_store
             .handle_linked_chunk_updates(
-                LinkedChunkId::Room(room_id),
+                LinkedChunkId::Room(room_id.into()),
                 vec![
                     Update::NewItemsChunk {
                         previous: None,
@@ -257,9 +253,9 @@ mod tests {
             linked_chunk.push_events([event_1.clone(), event_2.clone(), event_3.clone()]);
 
             let outcome = filter_duplicate_events(
-                user_id,
+                user_id.into(),
                 event_cache_store_guard,
-                LinkedChunkId::Room(room_id),
+                LinkedChunkId::Room(room_id.into()),
                 &linked_chunk,
                 vec![event_0.clone(), event_1.clone(), event_2.clone(), event_3.clone()],
             )
@@ -273,9 +269,9 @@ mod tests {
         linked_chunk.push_events([event_2.clone(), event_3.clone()]);
 
         let outcome = filter_duplicate_events(
-            user_id,
+            user_id.into(),
             event_cache_store_guard,
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             &linked_chunk,
             vec![event_0, event_1, event_2, event_3, event_4],
         )
@@ -322,9 +318,9 @@ mod tests {
 
     #[async_test]
     async fn test_storage_deduplication() {
-        let user_id = user_id!("@user:example.com");
-        let room_id = room_id!("!galette:saucisse.bzh");
-        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let user_id = User::Default;
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().room(room_id).sender(User::Carol);
 
         let event_cache_store = Arc::new(MemoryStore::new());
 
@@ -347,7 +343,7 @@ mod tests {
         // Prefill the store with ev1 and ev2.
         event_cache_store
             .handle_linked_chunk_updates(
-                LinkedChunkId::Room(room_id),
+                LinkedChunkId::Room(room_id.into()),
                 vec![
                     // Non empty items chunk.
                     Update::NewItemsChunk {
@@ -390,9 +386,9 @@ mod tests {
             in_store_duplicated_event_ids,
             non_empty_all_duplicates,
         } = filter_duplicate_events(
-            user_id,
+            user_id.into(),
             event_cache_store_guard,
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             &linked_chunk,
             vec![ev1, ev2, ev3, ev4, ev5],
         )
