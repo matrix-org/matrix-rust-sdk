@@ -1247,12 +1247,22 @@ async fn generate_qr_code<T: Clone>(
     let verification = if let Some(identity) = &identities.identity_being_verified {
         match &identity {
             UserIdentityData::Own(i) => {
-                if let Some(master_key) = i.master_key().get_first_key() {
-                    if identities.can_sign_devices().await {
+                if let Some(own_public_master) = i.master_key().get_first_key() {
+                    // We should only generate a Mode 0x01 ("self verification")
+                    // QR code if we have the private part of our master key.
+                    //
+                    // VerificationStore::get_identities has already checked
+                    // that the public key in identity_being_verified matches
+                    // the private key in private_identity (if present), so we
+                    // just need to check that the private key actually exists.
+
+                    let has_private_master = identities.private_identity.has_master_key().await;
+
+                    if has_private_master && identities.can_sign_devices().await {
                         if let Some(device_key) = identities.other_device().ed25519_key() {
                             Some(QrVerification::new_self(
                                 request_state.flow_id.as_ref().to_owned(),
-                                master_key.to_owned(),
+                                own_public_master,
                                 device_key.to_owned(),
                                 identities,
                                 we_started,
@@ -1271,7 +1281,7 @@ async fn generate_qr_code<T: Clone>(
                         Some(QrVerification::new_self_no_master(
                             request_state.store.clone(),
                             request_state.flow_id.as_ref().to_owned(),
-                            master_key.to_owned(),
+                            own_public_master,
                             identities,
                             we_started,
                             Some(request_handle),
