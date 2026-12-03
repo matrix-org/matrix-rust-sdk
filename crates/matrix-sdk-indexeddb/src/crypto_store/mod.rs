@@ -1706,7 +1706,6 @@ impl_crypto_store! {
         key: &str,
         holder: &str,
     ) -> Result<Option<CrossProcessLockGeneration>> {
-        // As of 2023-06-23, the code below hasn't been tested yet.
         let key = JsValue::from_str(key);
         let txn = self
             .inner
