@@ -8,13 +8,111 @@ use matrix_sdk::{
         recovery::RecoveryState,
         verification::{QrVerificationData, QrVerificationState, VerificationRequest},
     },
-    ruma::{OwnedDeviceId, api::client::uiaa, events::key::verification::VerificationMethod},
+    ruma::{
+        OwnedDeviceId, TransactionId, UserId,
+        api::client::uiaa,
+        events::{key::verification::VerificationMethod, secret::request::SecretName},
+    },
     timeout::timeout,
 };
+use matrix_sdk_base::crypto::{GossipRequest, GossippedSecret, SecretInfo};
+use serde_json::json;
 use similar_asserts::assert_eq;
 use tracing::warn;
 
 use crate::helpers::{SyncTokenAwareClient, TestClientBuilder};
+
+/// How the first device changes the cross-signing identity after the second
+/// device has imported the private cross-signing keys.
+#[derive(Clone, Copy, Debug)]
+enum IdentityChange {
+    /// The whole identity gets reset, all three cross-signing keys are
+    /// replaced.
+    FullReset,
+    /// Only the master key gets replaced, the second device ends up with a
+    /// valid private self-signing key, but without the private master key.
+    ///
+    /// Synapse doesn't allow us to re-upload the existing self-signing and
+    /// user-signing keys with a signature from a new master key, so this is
+    /// simulated: the whole identity gets reset and the new private
+    /// self-signing key is then imported into the second device.
+    MasterKeyRotation,
+}
+
+/// Password auth data for a user created by the [`TestClientBuilder`], the
+/// password is the same as the localpart of the user.
+fn password_auth_data(user_id: &UserId) -> uiaa::AuthData {
+    uiaa::AuthData::Password(uiaa::Password::new(
+        uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(
+            user_id.localpart().to_owned(),
+        )),
+        user_id.localpart().to_owned(),
+    ))
+}
+
+/// Copy the private self-signing key, but neither the private master key nor
+/// the private user-signing key, from one client to another client of the same
+/// user.
+///
+/// The key is imported the same way a gossiped secret would be, this doesn't
+/// mark our own identity as verified.
+async fn import_self_signing_key(
+    from: &SyncTokenAwareClient,
+    to: &SyncTokenAwareClient,
+) -> Result<()> {
+    let user_id = from.user_id().unwrap().to_owned();
+
+    let self_signing_key = from
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .expect("The client should have an OlmMachine")
+        .export_cross_signing_keys()
+        .await?
+        .expect("The client should have private cross-signing keys")
+        .self_signing_key
+        .clone()
+        .expect("The client should have a private self-signing key");
+
+    // The import checks the private key against the public identity we have in
+    // the store, so make sure we know about the new public identity.
+    to.encryption().request_user_identity(&user_id).await?;
+
+    let olm_machine = to.olm_machine_for_testing().await;
+    let olm_machine = olm_machine.as_ref().expect("The client should have an OlmMachine");
+    let ed25519_key = olm_machine.identity_keys().ed25519.to_base64();
+
+    let request_id = TransactionId::new();
+    let event = serde_json::from_value(json!({
+        "sender": user_id,
+        "recipient": user_id,
+        "keys": { "ed25519": ed25519_key },
+        "recipient_keys": { "ed25519": ed25519_key },
+        "type": "m.secret.send",
+        "content": { "request_id": request_id, "secret": self_signing_key },
+    }))?;
+
+    let secret = GossippedSecret {
+        secret_name: SecretName::CrossSigningSelfSigningKey,
+        gossip_request: GossipRequest {
+            request_recipient: user_id.clone(),
+            request_id,
+            info: SecretInfo::SecretRequest(SecretName::CrossSigningSelfSigningKey),
+            sent_out: true,
+        },
+        event,
+    };
+
+    olm_machine.store().import_secret(&secret).await?;
+
+    let status = olm_machine.cross_signing_status().await;
+    assert!(
+        !status.has_master && status.has_self_signing && !status.has_user_signing,
+        "The client should only have the private self-signing key: {status:?}"
+    );
+
+    Ok(())
+}
 
 /// Which of the two devices displays the QR code, the other one scans it.
 #[derive(Clone, Copy, Debug)]
@@ -37,8 +135,9 @@ const QR_METHODS: [VerificationMethod; 3] = [
 /// 1. The first device creates a cross-signing identity and enables recovery.
 /// 2. The second device uses the recovery key to import the private
 ///    cross-signing keys.
-/// 3. The first device rotates the cross-signing identity, the private keys the
-///    second device holds are now stale.
+/// 3. The first device changes the cross-signing identity, as described by the
+///    given [`IdentityChange`], some or all of the private keys the second
+///    device holds are now stale.
 /// 4. A third device logs in and starts a verification request with the second
 ///    device, which the second device accepts.
 ///
@@ -46,6 +145,7 @@ const QR_METHODS: [VerificationMethod; 3] = [
 /// requests, which are in the ready state.
 async fn setup_stale_identity_verification(
     username: &str,
+    identity_change: IdentityChange,
 ) -> Result<(SyncTokenAwareClient, VerificationRequest, SyncTokenAwareClient, VerificationRequest)>
 {
     let first_client = SyncTokenAwareClient::new(
@@ -92,7 +192,7 @@ async fn setup_stale_identity_verification(
 
     warn!("The second device has recovered the private cross-signing keys");
 
-    // The first client now rotates the cross-signing identity.
+    // The first client now resets the cross-signing identity.
     let reset_future = async {
         if let Some(handle) = first_client
             .encryption()
@@ -102,12 +202,7 @@ async fn setup_stale_identity_verification(
             .expect("We should be able to start the identity reset")
         {
             handle
-                .reset(uiaa::AuthData::Password(uiaa::Password::new(
-                    uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(
-                        user_id.localpart().to_owned(),
-                    )),
-                    user_id.localpart().to_owned(),
-                )))
+                .reset(password_auth_data(&user_id))
                 .await
                 .expect("Providing the password to finalize the identity reset should work");
         }
@@ -117,6 +212,12 @@ async fn setup_stale_identity_verification(
         .await
         .expect("We should be able to reset our identity in a timely manner");
 
+    // For a master key rotation, the second client ends up with the new
+    // private self-signing key, but not with the new private master key.
+    if let IdentityChange::MasterKeyRotation = identity_change {
+        import_self_signing_key(&first_client, &second_client).await?;
+    }
+
     let new_master_key = first_client
         .encryption()
         .get_user_identity(&user_id)
@@ -124,9 +225,9 @@ async fn setup_stale_identity_verification(
         .expect("The first client should know about its own identity")
         .master_key()
         .clone();
-    assert_ne!(old_master_key, new_master_key, "The identity should have been rotated");
+    assert_ne!(old_master_key, new_master_key, "The master key should have been rotated");
 
-    warn!("The first device has rotated the cross-signing identity");
+    warn!(?identity_change, "The first device has changed the cross-signing identity");
 
     // The third client logs in, it only knows about the new identity.
     let third_client = SyncTokenAwareClient::new(
@@ -182,13 +283,14 @@ async fn setup_stale_identity_verification(
 }
 
 /// Run a QR code verification between the second and third device after the
-/// identity has been rotated, and check that it does not succeed.
+/// identity has been changed, and check that it does not succeed.
 async fn assert_qr_verification_with_stale_identity_fails(
     username: &str,
+    identity_change: IdentityChange,
     shower: QrShower,
 ) -> Result<()> {
     let (second_client, seconds_request, third_client, thirds_request) =
-        setup_stale_identity_verification(username).await?;
+        setup_stale_identity_verification(username, identity_change).await?;
 
     let user_id = third_client.user_id().unwrap().to_owned();
 
@@ -295,13 +397,46 @@ async fn assert_qr_verification_with_stale_identity_fails(
 /// the new device scans it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_qr_verification_with_stale_identity_stale_device_shows() -> Result<()> {
-    assert_qr_verification_with_stale_identity_fails("alice_stale_shows", QrShower::StaleDevice)
-        .await
+    assert_qr_verification_with_stale_identity_fails(
+        "alice_stale_shows",
+        IdentityChange::FullReset,
+        QrShower::StaleDevice,
+    )
+    .await
 }
 
 /// The new device shows the QR code, the device holding the stale private
 /// cross-signing keys scans it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_qr_verification_with_stale_identity_new_device_shows() -> Result<()> {
-    assert_qr_verification_with_stale_identity_fails("alice_new_shows", QrShower::NewDevice).await
+    assert_qr_verification_with_stale_identity_fails(
+        "alice_new_shows",
+        IdentityChange::FullReset,
+        QrShower::NewDevice,
+    )
+    .await
+}
+
+/// Only the master key has been rotated. The device holding only the still
+/// valid private self-signing key shows the QR code, the new device scans it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_qr_verification_with_rotated_master_key_stale_device_shows() -> Result<()> {
+    assert_qr_verification_with_stale_identity_fails(
+        "alice_master_stale_shows",
+        IdentityChange::MasterKeyRotation,
+        QrShower::StaleDevice,
+    )
+    .await
+}
+
+/// Only the master key has been rotated. The new device shows the QR code, the
+/// device holding only the still valid private self-signing key scans it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_qr_verification_with_rotated_master_key_new_device_shows() -> Result<()> {
+    assert_qr_verification_with_stale_identity_fails(
+        "alice_master_new_shows",
+        IdentityChange::MasterKeyRotation,
+        QrShower::NewDevice,
+    )
+    .await
 }
