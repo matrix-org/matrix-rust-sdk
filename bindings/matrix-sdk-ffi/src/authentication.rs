@@ -29,7 +29,10 @@ use matrix_sdk::{
 use ruma::serde::Raw;
 use url::Url;
 
-use crate::client::{Client, OAuthPrompt, SlidingSyncVersion};
+use crate::{
+    client::{Client, OAuthPrompt, SlidingSyncVersion},
+    error::TlsCertificateErrorKind,
+};
 
 #[derive(uniffi::Object)]
 pub struct HomeserverLoginDetails {
@@ -219,13 +222,49 @@ pub enum OAuthError {
     CallbackUrlInvalid,
     #[error("The OAuth login was cancelled by the user.")]
     Cancelled,
+    /// A server requires a TLS client certificate (mutual TLS), but none was
+    /// presented.
+    #[error("A client certificate is required: {message}")]
+    ClientCertificateRequired { message: String },
+    /// A server didn't accept the client certificate.
+    #[error("The client certificate was rejected: {message}")]
+    ClientCertificateRejected { message: String },
+    /// The private key of the client certificate couldn't be used.
+    #[error("The private key of the client certificate is unavailable: {message}")]
+    ClientCertificateUnavailable { message: String },
+    /// The certificate of a server isn't trusted.
+    #[error("The certificate of the server isn't trusted: {message}")]
+    ServerCertificateUntrusted { message: String },
 
     #[error("An error occurred: {message}")]
     Generic { message: String },
 }
 
+impl OAuthError {
+    fn tls_certificate(kind: TlsCertificateErrorKind, message: String) -> Self {
+        match kind {
+            TlsCertificateErrorKind::ClientCertificateRequired => {
+                Self::ClientCertificateRequired { message }
+            }
+            TlsCertificateErrorKind::ClientCertificateRejected => {
+                Self::ClientCertificateRejected { message }
+            }
+            TlsCertificateErrorKind::ClientCertificateUnavailable => {
+                Self::ClientCertificateUnavailable { message }
+            }
+            TlsCertificateErrorKind::ServerCertificateUntrusted => {
+                Self::ServerCertificateUntrusted { message }
+            }
+        }
+    }
+}
+
 impl From<SdkOAuthError> for OAuthError {
     fn from(e: SdkOAuthError) -> OAuthError {
+        if let Some(kind) = e.tls_certificate_error().and_then(TlsCertificateErrorKind::from_sdk) {
+            return Self::tls_certificate(kind, e.to_string());
+        }
+
         match e {
             SdkOAuthError::Discovery(error) if error.is_not_supported() => OAuthError::NotSupported,
             SdkOAuthError::AuthorizationCode(OAuthAuthorizationCodeError::RedirectUri(_))
@@ -244,6 +283,12 @@ impl From<Error> for OAuthError {
     fn from(e: Error) -> OAuthError {
         match e {
             Error::OAuth(e) => (*e).into(),
+            Error::Http(ref error) => {
+                match error.tls_certificate_error().and_then(TlsCertificateErrorKind::from_sdk) {
+                    Some(kind) => Self::tls_certificate(kind, e.to_string()),
+                    None => OAuthError::Generic { message: e.to_string() },
+                }
+            }
             _ => OAuthError::Generic { message: e.to_string() },
         }
     }

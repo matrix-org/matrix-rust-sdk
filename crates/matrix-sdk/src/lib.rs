@@ -23,7 +23,10 @@ pub use async_trait::async_trait;
 pub use bytes;
 pub use http_client::HttpClient;
 #[cfg(not(target_family = "wasm"))]
-pub use http_client::HttpSettings;
+pub use http_client::{
+    ClientCertificate, ClientCertificateError, ClientCertificateSignatureAlgorithm,
+    ClientCertificateSigner, HttpSettings,
+};
 pub use matrix_sdk_base::{
     CallIntentConsensus, ComposerDraft, ComposerDraftType, DraftAttachment, DraftAttachmentContent,
     DraftThumbnail, EncryptionState, PredecessorRoom, QueueWedgeError, Room as BaseRoom,
@@ -82,7 +85,7 @@ pub use client::{
 };
 pub use error::{
     BeaconError, Error, HttpError, HttpResult, NotificationSettingsError, RefreshTokenError,
-    Result, RumaApiError,
+    Result, RumaApiError, TlsCertificateError,
 };
 pub use http_client::{SupportedAuthScheme, SupportedPathBuilder, TransmissionProgress};
 #[cfg(all(feature = "e2e-encryption", feature = "sqlite"))]

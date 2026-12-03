@@ -55,18 +55,20 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
 use tracing::{Span, debug, field::debug, instrument, warn};
+#[cfg(not(target_family = "wasm"))]
+use url::Url;
 
 use super::{Client, ClientInner};
 #[cfg(feature = "e2e-encryption")]
 use crate::encryption::EncryptionSettings;
 #[cfg(not(target_family = "wasm"))]
-use crate::http_client::HttpSettings;
+use crate::http_client::{ClientCertificate, HttpSettings};
 #[cfg(feature = "experimental-search")]
 use crate::search_index::SearchIndex;
 #[cfg(feature = "experimental-search")]
 use crate::search_index::SearchIndexStoreKind;
 use crate::{
-    HttpError, IdParseError,
+    HttpError, IdParseError, TlsCertificateError,
     authentication::AuthCtx,
     client::caches::CachedValue::{Cached, NotSet},
     config::RequestConfig,
@@ -485,6 +487,37 @@ impl ClientBuilder {
         self
     }
 
+    /// Present a TLS client certificate to the homeserver, for homeservers
+    /// that require mutual TLS (mTLS).
+    ///
+    /// The certificate is only presented to the origins of the homeserver:
+    /// the server name or homeserver URL set on this builder, the homeserver
+    /// discovered from the server name, the server name of the user once
+    /// logged in, the OAuth 2.0 authorization server announced by the
+    /// homeserver, and the origins added with
+    /// [`client_certificate_origins`][ClientBuilder::client_certificate_origins].
+    ///
+    /// It can be replaced later with [`Client::set_client_certificate()`].
+    ///
+    /// It can't be used together with
+    /// [`add_root_certificates`][ClientBuilder::add_root_certificates] or
+    /// [`disable_built_in_root_certificates`][ClientBuilder::disable_built_in_root_certificates].
+    #[cfg(not(target_family = "wasm"))]
+    pub fn client_certificate(mut self, certificate: ClientCertificate) -> Self {
+        self.http_settings().client_certificate = Some(certificate);
+        self
+    }
+
+    /// Add origins to which the client certificate may be presented, in
+    /// addition to those of the homeserver.
+    ///
+    /// The path of the URLs is ignored. Only `https` URLs are used.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn client_certificate_origins(mut self, urls: Vec<Url>) -> Self {
+        self.http_settings().client_certificate_origins = urls;
+        self
+    }
+
     /// Specify a [`reqwest::Client`] instance to handle sending requests and
     /// receiving responses.
     ///
@@ -493,6 +526,7 @@ impl ClientBuilder {
     /// [`disable_ssl_verification`][ClientBuilder::disable_ssl_verification],
     /// [`add_root_certificates`][ClientBuilder::add_root_certificates],
     /// [`disable_built_in_root_certificates`][ClientBuilder::disable_built_in_root_certificates],
+    /// [`client_certificate`][ClientBuilder::client_certificate]
     /// and [`user_agent()`][ClientBuilder::user_agent].
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http_cfg = Some(HttpConfig::Custom(client));
@@ -703,22 +737,26 @@ impl ClientBuilder {
             client
         };
 
-        let http_client = HttpClient::new(
-            #[cfg_attr(target_family = "wasm", allow(clippy::infallible_destructuring_match))]
-            match self.http_cfg.unwrap_or_default() {
-                #[cfg(not(target_family = "wasm"))]
-                HttpConfig::Settings(mut settings) => {
-                    settings.apply_timeouts(&self.request_config);
-                    settings.make_client()?
-                }
-                HttpConfig::Custom(c) => c,
-            },
-            self.request_config,
-        );
+        #[cfg_attr(target_family = "wasm", allow(clippy::infallible_destructuring_match))]
+        let http_client = match self.http_cfg.unwrap_or_default() {
+            #[cfg(not(target_family = "wasm"))]
+            HttpConfig::Settings(settings) => {
+                HttpClient::with_settings(settings, self.request_config)?
+            }
+            HttpConfig::Custom(c) => HttpClient::new(c, self.request_config),
+        };
+
+        for url in homeserver_cfg.client_certificate_scope() {
+            http_client.allow_client_certificate_for(&url);
+        }
 
         #[allow(unused_variables)]
         let HomeserverDiscoveryResult { server, homeserver, supported_versions, well_known } =
             homeserver_cfg.discover(&http_client, self.well_known_lookup_disabled).await?;
+
+        // The homeserver was set on the builder, or announced by the server
+        // name.
+        http_client.allow_client_certificate_for(&homeserver);
 
         let sliding_sync_version = {
             let supported_versions = match supported_versions {
@@ -1020,6 +1058,20 @@ pub enum ClientBuildError {
     #[cfg(feature = "sqlite")]
     #[error(transparent)]
     SqliteStore(#[from] matrix_sdk_sqlite::OpenStoreError),
+}
+
+impl ClientBuildError {
+    /// If the homeserver couldn't be reached because of a certificate,
+    /// returns the reason.
+    ///
+    /// See [`HttpError::tls_certificate_error()`].
+    pub fn tls_certificate_error(&self) -> Option<TlsCertificateError> {
+        match self {
+            Self::Http(error) => error.tls_certificate_error(),
+            Self::AutoDiscovery(error) => TlsCertificateError::from_response_error(error),
+            _ => None,
+        }
+    }
 }
 
 // The http mocking library is not supported for wasm32

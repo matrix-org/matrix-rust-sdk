@@ -396,7 +396,7 @@ impl IntoFuture for GrantLoginWithScannedQrCode {
             let secrets_bundle = export_secrets_bundle(&self.client).await?;
 
             let mut channel = EstablishedSecureChannel::from_qr_code(
-                self.client.inner.http_client.inner.clone(),
+                &self.client.inner.http_client,
                 &self.qr_code_data,
                 QrCodeIntent::Reciprocate,
             )
@@ -606,6 +606,8 @@ mod test {
             messages::AuthorizationGrant,
             secure_channel::{EstablishedSecureChannel, test::MockedRendezvousServer},
         },
+        config::RequestConfig,
+        http_client::HttpClient,
         test_utils::mocks::MatrixMockServer,
     };
 
@@ -685,7 +687,7 @@ mod test {
         // Use the QR code to establish the secure channel from the new client
         // (Bob).
         let mut bob = EstablishedSecureChannel::from_qr_code(
-            reqwest::Client::new(),
+            &HttpClient::new(reqwest::Client::new(), RequestConfig::default()),
             &qr_code_data,
             QrCodeIntent::Login,
         )

@@ -41,12 +41,22 @@ use tracing::{Instrument, debug, error, field::debug, trace};
 use crate::{HttpResult, config::RequestConfig, error::HttpError};
 
 #[cfg(not(target_family = "wasm"))]
+mod client_certificate;
+#[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(target_family = "wasm")]
 mod wasm;
 
 #[cfg(not(target_family = "wasm"))]
+use client_certificate::ClientCertificateRouter;
+#[cfg(not(target_family = "wasm"))]
+pub use client_certificate::{
+    ClientCertificate, ClientCertificateError, ClientCertificateSignatureAlgorithm,
+    ClientCertificateSigner,
+};
+#[cfg(not(target_family = "wasm"))]
 pub use native::HttpSettings;
+use url::Url;
 
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -79,6 +89,10 @@ impl MaybeSemaphore {
 #[derive(Clone, Debug)]
 pub struct HttpClient {
     pub(crate) inner: reqwest::Client,
+    /// The HTTP client presenting the client certificate and its scope,
+    /// shared by all the clones of this client.
+    #[cfg(not(target_family = "wasm"))]
+    client_certificate: Arc<ClientCertificateRouter>,
     pub(crate) request_config: RequestConfig,
     concurrent_request_semaphore: MaybeSemaphore,
     next_request_id: Arc<AtomicU64>,
@@ -86,8 +100,23 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub(crate) fn new(inner: reqwest::Client, request_config: RequestConfig) -> Self {
+        Self::from_parts(
+            inner,
+            #[cfg(not(target_family = "wasm"))]
+            ClientCertificateRouter::without_settings(),
+            request_config,
+        )
+    }
+
+    fn from_parts(
+        inner: reqwest::Client,
+        #[cfg(not(target_family = "wasm"))] client_certificate: ClientCertificateRouter,
+        request_config: RequestConfig,
+    ) -> Self {
         HttpClient {
             inner,
+            #[cfg(not(target_family = "wasm"))]
+            client_certificate: Arc::new(client_certificate),
             request_config,
             concurrent_request_semaphore: MaybeSemaphore::new(
                 request_config.max_concurrent_requests,
@@ -96,9 +125,80 @@ impl HttpClient {
         }
     }
 
+    /// A copy of this client, sharing its connections and client certificate,
+    /// using `request_config` as the default config of each request.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) fn with_request_config(&self, request_config: RequestConfig) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            #[cfg(not(target_family = "wasm"))]
+            client_certificate: self.client_certificate.clone(),
+            request_config,
+            concurrent_request_semaphore: MaybeSemaphore::new(
+                request_config.max_concurrent_requests,
+            ),
+            next_request_id: self.next_request_id.clone(),
+        }
+    }
+
     /// The underlying [`reqwest::Client`].
+    ///
+    /// It never presents the client certificate.
     pub fn raw(&self) -> &reqwest::Client {
         &self.inner
+    }
+
+    /// The [`reqwest::Client`] to use for a request to `uri`: the one
+    /// presenting the client certificate if `uri` is in its scope, the
+    /// default one otherwise.
+    pub(crate) fn reqwest_client_for(&self, uri: &http::Uri) -> reqwest::Client {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(client) = self.client_certificate_client_for(uri) {
+            return client;
+        }
+
+        #[cfg(target_family = "wasm")]
+        let _ = uri;
+
+        self.inner.clone()
+    }
+
+    /// The [`reqwest::Client`] presenting the client certificate, if there is
+    /// one and `uri` is in its scope.
+    #[cfg(not(target_family = "wasm"))]
+    fn client_certificate_client_for(&self, uri: &http::Uri) -> Option<reqwest::Client> {
+        let url = Url::parse(&uri.to_string()).ok()?;
+        self.client_certificate.client_for(&url)
+    }
+
+    /// Allow presenting the client certificate to the origin of `url`.
+    ///
+    /// This must only be called for the homeserver, or for URLs announced by
+    /// the homeserver.
+    pub(crate) fn allow_client_certificate_for(&self, url: &Url) {
+        #[cfg(not(target_family = "wasm"))]
+        self.client_certificate.scope().allow(url);
+
+        #[cfg(target_family = "wasm")]
+        let _ = url;
+    }
+
+    /// Whether the client certificate may be presented to the origin of
+    /// `url`, if there is one.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn client_certificate_scope_allows(&self, url: &Url) -> bool {
+        self.client_certificate.scope().allows(url)
+    }
+
+    /// Replace or remove the client certificate presented to the homeserver.
+    ///
+    /// This only affects new requests, which use new connections.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn set_client_certificate(
+        &self,
+        certificate: Option<&ClientCertificate>,
+    ) -> Result<(), ClientCertificateError> {
+        self.client_certificate.set_certificate(certificate)
     }
 
     fn get_request_id(&self) -> String {

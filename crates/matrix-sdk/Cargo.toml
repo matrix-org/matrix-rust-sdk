@@ -52,7 +52,7 @@ indexeddb = [
 ]
 # If enabled, reqwest depends on and installs aws-lc-rs as the default crypto
 # provider for rustls
-rustls-aws-lc-rs = ["reqwest/rustls"]
+rustls-aws-lc-rs = ["reqwest/rustls", "rustls/aws-lc-rs"]
 
 qrcode = ["e2e-encryption", "matrix-sdk-base/qrcode"]
 automatic-room-key-forwarding = ["e2e-encryption", "matrix-sdk-base/automatic-room-key-forwarding"]
@@ -190,6 +190,10 @@ backon = "1.6.0"
 # only activate reqwest's stream feature on non-wasm, the wasm part seems to not
 # support *sending* streams, which makes it useless for us.
 reqwest = { workspace = true, features = ["stream", "gzip", "http2", "rustls-no-provider"] }
+# Used to present client certificates (mutual TLS) whose private key is kept by
+# the platform, which reqwest doesn't support.
+rustls = { workspace = true, features = ["std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
 tokio = { workspace = true, features = ["fs", "rt", "macros"] }
 wiremock = { workspace = true, optional = true }
 
@@ -221,7 +225,9 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 ctor.workspace = true
 proptest.workspace = true
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12"] }
 wiremock.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]

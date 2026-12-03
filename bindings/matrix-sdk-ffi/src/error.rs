@@ -42,6 +42,10 @@ pub enum ClientError {
     MatrixApi { kind: ErrorKind, code: String, msg: String, details: Option<String> },
     #[error("content scanner error {reason:?}: {info}")]
     ContentScanner { reason: matrix_sdk_contentscanner::ErrorReason, info: String },
+    /// The request failed because of a certificate, for example because the
+    /// homeserver requires or rejected the client certificate.
+    #[error("certificate error {kind:?}: {msg}")]
+    TlsCertificate { kind: TlsCertificateErrorKind, msg: String },
 }
 
 impl ClientError {
@@ -52,6 +56,48 @@ impl ClientError {
     pub(crate) fn from_err<E: Error>(e: E) -> Self {
         let details = Some(format!("{e:?}"));
         Self::from_str(e, details)
+    }
+
+    /// Convert an [`HttpError`], keeping the reason of a certificate error.
+    fn from_http_error(error: HttpError) -> Self {
+        match error.tls_certificate_error().and_then(TlsCertificateErrorKind::from_sdk) {
+            Some(kind) => Self::TlsCertificate { kind, msg: error.to_string() },
+            None => Self::from_err(error),
+        }
+    }
+}
+
+/// A failure caused by a certificate, instead of the homeserver being
+/// unreachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum TlsCertificateErrorKind {
+    /// The homeserver requires a client certificate (mutual TLS), but none
+    /// was presented.
+    ClientCertificateRequired,
+    /// The homeserver didn't accept the client certificate, for example
+    /// because it is expired, revoked or issued by an authority it doesn't
+    /// trust. Some servers also report this when no client certificate was
+    /// presented.
+    ClientCertificateRejected,
+    /// The private key of the client certificate couldn't be used, for
+    /// example because it was removed from the platform's key store.
+    ClientCertificateUnavailable,
+    /// The certificate of the homeserver isn't trusted, for example because
+    /// it is self-signed, expired or issued for another name.
+    ServerCertificateUntrusted,
+}
+
+impl TlsCertificateErrorKind {
+    pub(crate) fn from_sdk(error: matrix_sdk::TlsCertificateError) -> Option<Self> {
+        use matrix_sdk::TlsCertificateError as Sdk;
+
+        Some(match error {
+            Sdk::ClientCertificateRequired => Self::ClientCertificateRequired,
+            Sdk::ClientCertificateRejected => Self::ClientCertificateRejected,
+            Sdk::ClientCertificateUnavailable => Self::ClientCertificateUnavailable,
+            Sdk::ServerCertificateUntrusted => Self::ServerCertificateUntrusted,
+            _ => return None,
+        })
     }
 }
 
@@ -78,6 +124,10 @@ impl From<matrix_sdk::Error> for ClientError {
     fn from(e: matrix_sdk::Error) -> Self {
         match e {
             matrix_sdk::Error::Http(http_error) => {
+                if http_error.tls_certificate_error().is_some() {
+                    return Self::from_http_error(*http_error);
+                }
+
                 if let Some(api_error) = http_error.as_client_api_error() {
                     match &api_error.body {
                         ErrorBody::Standard(StandardErrorBody { kind, message, .. }) => {
@@ -131,7 +181,7 @@ impl From<CryptoStoreError> for ClientError {
 
 impl From<HttpError> for ClientError {
     fn from(e: HttpError) -> Self {
-        Self::from_err(e)
+        Self::from_http_error(e)
     }
 }
 
@@ -902,5 +952,106 @@ impl TryFrom<RumaApiErrorKind> for ErrorKind {
             // In any other case, return it as the mapping not being yet implemented
             _ => Err(NotYetImplemented),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use matrix_sdk::{
+        ClientBuildError as SdkClientBuildError, HttpError,
+        authentication::oauth::{OAuthError as SdkOAuthError, error::OAuthDiscoveryError},
+        bytes::Bytes,
+    };
+    use matrix_sdk_base::http::StatusCode;
+    use ruma::api::{
+        client::uiaa::UiaaResponse,
+        error::{Error as RumaError, ErrorBody, FromHttpResponseError},
+    };
+
+    use super::{ClientError, TlsCertificateErrorKind};
+    use crate::{authentication::OAuthError, client_builder::ClientBuildError};
+
+    /// The response of nginx when `ssl_verify_client` is enabled.
+    fn proxy_error(message: &str) -> FromHttpResponseError<UiaaResponse> {
+        let page = format!(
+            "<html><head><title>400 {message}</title></head><body>\
+             <center><h1>400 Bad Request</h1></center><center>{message}</center>\
+             <hr><center>nginx</center></body></html>"
+        );
+        let body = ErrorBody::NotJson {
+            deserialization_error: Arc::new(
+                serde_json::from_str::<serde_json::Value>(&page).unwrap_err(),
+            ),
+            bytes: Bytes::from(page),
+        };
+        FromHttpResponseError::Server(UiaaResponse::MatrixError(RumaError::new(
+            StatusCode::BAD_REQUEST,
+            body,
+        )))
+    }
+
+    #[test]
+    fn test_client_error_from_certificate_error() {
+        let error = HttpError::from(proxy_error("No required SSL certificate was sent"));
+        assert!(matches!(
+            ClientError::from(error),
+            ClientError::TlsCertificate {
+                kind: TlsCertificateErrorKind::ClientCertificateRequired,
+                ..
+            }
+        ));
+
+        let error = HttpError::from(proxy_error("The SSL certificate error"));
+        assert!(matches!(
+            ClientError::from(matrix_sdk::Error::Http(Box::new(error))),
+            ClientError::TlsCertificate {
+                kind: TlsCertificateErrorKind::ClientCertificateRejected,
+                ..
+            }
+        ));
+
+        let error = HttpError::from(proxy_error("Some other page"));
+        assert!(matches!(ClientError::from(error), ClientError::Generic { .. }));
+    }
+
+    #[test]
+    fn test_client_build_error_from_certificate_error() {
+        let error = SdkClientBuildError::AutoDiscovery(Box::new(proxy_error(
+            "No required SSL certificate was sent",
+        )));
+        assert!(matches!(
+            ClientBuildError::from(error),
+            ClientBuildError::ClientCertificateRequired(_)
+        ));
+
+        let error =
+            SdkClientBuildError::Http(HttpError::from(proxy_error("The SSL certificate error")));
+        assert!(matches!(
+            ClientBuildError::from(error),
+            ClientBuildError::ClientCertificateRejected(_)
+        ));
+
+        let error = SdkClientBuildError::Http(HttpError::from(proxy_error("Some other page")));
+        assert!(matches!(ClientBuildError::from(error), ClientBuildError::ServerUnreachable(_)));
+    }
+
+    #[test]
+    fn test_oauth_error_from_certificate_error() {
+        let error = SdkOAuthError::Discovery(OAuthDiscoveryError::Http(HttpError::from(
+            proxy_error("No required SSL certificate was sent"),
+        )));
+        assert!(matches!(OAuthError::from(error), OAuthError::ClientCertificateRequired { .. }));
+
+        // For example when the homeserver is called after logging in.
+        let error = matrix_sdk::Error::Http(Box::new(HttpError::from(proxy_error(
+            "The SSL certificate error",
+        ))));
+        assert!(matches!(OAuthError::from(error), OAuthError::ClientCertificateRejected { .. }));
+
+        let error =
+            matrix_sdk::Error::Http(Box::new(HttpError::from(proxy_error("Some other page"))));
+        assert!(matches!(OAuthError::from(error), OAuthError::Generic { .. }));
     }
 }

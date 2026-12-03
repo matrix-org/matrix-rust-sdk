@@ -20,10 +20,14 @@ use oauth2::{
 };
 use oauth2_reqwest::ReqwestClient;
 
+use crate::http_client::HttpClient;
+
 /// An HTTP client for making OAuth 2.0 requests.
 #[derive(Debug, Clone)]
 pub(super) struct OAuthHttpClient {
-    pub(super) inner: ReqwestClient,
+    /// The client of the homeserver, to present its client certificate to the
+    /// authorization server if needed.
+    pub(super) inner: HttpClient,
     /// Rewrite HTTPS requests to use HTTP instead.
     ///
     /// This is a workaround to bypass some checks that require an HTTPS URL,
@@ -55,7 +59,8 @@ impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
                 request
             };
 
-            let response = self.inner.call(request).await?;
+            let client = ReqwestClient::from(self.inner.reqwest_client_for(request.uri()));
+            let response = client.call(request).await?;
 
             Ok(response)
         })

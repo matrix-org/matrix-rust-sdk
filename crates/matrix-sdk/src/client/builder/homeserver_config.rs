@@ -45,6 +45,16 @@ pub(super) enum UrlScheme {
     Https,
 }
 
+impl UrlScheme {
+    /// The URL of `server_name` with this scheme.
+    fn url(self, server_name: &ServerName) -> String {
+        match self {
+            UrlScheme::Http => format!("http://{server_name}"),
+            UrlScheme::Https => format!("https://{server_name}"),
+        }
+    }
+}
+
 /// The `Ok` result for `HomeserverConfig::discover`.
 pub(super) struct HomeserverDiscoveryResult {
     pub server: Option<Url>,
@@ -54,6 +64,30 @@ pub(super) struct HomeserverDiscoveryResult {
 }
 
 impl HomeserverConfig {
+    /// The URLs, set on the builder, to which a client certificate may be
+    /// presented before the homeserver is discovered.
+    pub(super) fn client_certificate_scope(&self) -> Vec<Url> {
+        match self {
+            Self::HomeserverUrl(url) => Url::parse(url).ok().into_iter().collect(),
+            Self::ServerName { server, protocol } => {
+                Url::parse(&protocol.url(server)).ok().into_iter().collect()
+            }
+            Self::ServerNameOrHomeserverUrl(server_name_or_url) => {
+                let server_name_url =
+                    sanitize_server_name(server_name_or_url).ok().and_then(|server_name| {
+                        let protocol = if server_name_or_url.starts_with("http://") {
+                            UrlScheme::Http
+                        } else {
+                            UrlScheme::Https
+                        };
+                        Url::parse(&protocol.url(&server_name)).ok()
+                    });
+
+                server_name_url.into_iter().chain(Url::parse(server_name_or_url).ok()).collect()
+            }
+        }
+    }
+
     /// Resolve this configuration into a homeserver URL.
     ///
     /// If `well_known_lookup_disabled` is set, no request is ever made to the
@@ -182,6 +216,14 @@ async fn discover_homeserver_from_server_name_or_url(
             }
             Err(e) => {
                 debug!(error = %e, "Checking supported versions failed.");
+
+                // A certificate error is more helpful than the failure of the
+                // discovery, which might just not be set up.
+                if e.tls_certificate_error().is_some()
+                    && discovery_error.as_ref().is_none_or(|e| e.tls_certificate_error().is_none())
+                {
+                    return Err(ClientBuildError::Http(e));
+                }
             }
         }
     }

@@ -213,7 +213,7 @@ impl EstablishedSecureChannel {
     /// Establish a secure channel from a scanned QR code.
     #[instrument(skip(client))]
     pub(super) async fn from_qr_code(
-        client: reqwest::Client,
+        client: &HttpClient,
         qr_code_data: &QrCodeData,
         expected_mode: QrCodeIntent,
     ) -> Result<Self, Error> {
@@ -228,7 +228,7 @@ impl EstablishedSecureChannel {
         } else {
             trace!("Attempting to create a new inbound secure channel from a QR code.");
 
-            let client = HttpClient::new(client, RequestConfig::short_retry());
+            let client = client.with_request_config(RequestConfig::short_retry());
 
             // The other side has crated a rendezvous channel, we're going to
             // connect to it and send this initial encrypted message through it.
@@ -429,6 +429,8 @@ pub(super) mod test {
     use super::{EstablishedSecureChannel, SecureChannel};
     use crate::{
         Client,
+        config::RequestConfig,
+        http_client::HttpClient,
         test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
     };
 
@@ -756,7 +758,7 @@ pub(super) mod test {
 
         let bob_task = spawn(async move {
             EstablishedSecureChannel::from_qr_code(
-                reqwest::Client::new(),
+                &HttpClient::new(reqwest::Client::new(), RequestConfig::default()),
                 &qr_code_data,
                 QrCodeIntent::Login,
             )

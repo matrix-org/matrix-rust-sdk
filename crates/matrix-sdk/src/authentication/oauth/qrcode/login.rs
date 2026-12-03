@@ -441,10 +441,8 @@ impl LoginWithQrCode {
     async fn establish_secure_channel(
         &self,
     ) -> Result<EstablishedSecureChannel, SecureChannelError> {
-        let http_client = self.client.inner.http_client.inner.clone();
-
         let channel = EstablishedSecureChannel::from_qr_code(
-            http_client,
+            &self.client.inner.http_client,
             &self.qr_code_data,
             QrCodeIntent::Login,
         )
@@ -1023,7 +1021,7 @@ mod test {
         let qr_code_data = qr_receiver.await.expect("Alice should receive the QR code");
 
         let mut channel = EstablishedSecureChannel::from_qr_code(
-            alice.inner.http_client.inner.clone(),
+            &alice.inner.http_client,
             &qr_code_data,
             QrCodeIntent::Reciprocate,
         )

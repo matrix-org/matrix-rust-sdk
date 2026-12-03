@@ -30,14 +30,15 @@ use matrix_sdk_base::{
     cross_process_lock::CrossProcessLockUnobtained, event_cache::store::EventCacheStoreError,
     media::store::MediaStoreError,
 };
-use oauth2::{RequestTokenError, basic::BasicErrorResponseType};
+use oauth2::{ErrorResponse, HttpClientError, RequestTokenError, basic::BasicErrorResponseType};
 use reqwest::Error as ReqwestError;
 use ruma::{
     IdParseError,
     api::{
         client::uiaa::{UiaaInfo, UiaaResponse},
         error::{
-            ErrorKind, FromHttpResponseError, IntoHttpError, RetryAfter, UnknownTokenErrorData,
+            ErrorBody, ErrorKind, FromHttpResponseError, IntoHttpError, RetryAfter,
+            UnknownTokenErrorData,
         },
     },
     events::{room::power_levels::PowerLevelsError, tag::InvalidUserTagName},
@@ -92,6 +93,11 @@ pub enum HttpError {
     /// [`HttpError`] into an [`Arc`] to be able to clone it.
     #[error(transparent)]
     Cached(Arc<HttpError>),
+
+    /// Error while configuring the client certificate of the HTTP client.
+    #[cfg(not(target_family = "wasm"))]
+    #[error(transparent)]
+    ClientCertificate(#[from] crate::ClientCertificateError),
 }
 
 #[rustfmt::skip] // stop rustfmt breaking the `<code>` in docs across multiple lines
@@ -154,6 +160,9 @@ impl HttpError {
     /// or permanent.
     pub(crate) fn retry_kind(&self) -> RetryKind {
         match self {
+            // Retrying doesn't help if a certificate is rejected.
+            HttpError::Reqwest(_) if self.tls_certificate_error().is_some() => RetryKind::Permanent,
+
             // If it was a plain network error, it's either that we're
             // disconnected from the internet, or that the remote is, so retry a
             // few times.
@@ -182,6 +191,99 @@ impl HttpError {
     /// format for an endpoint that is not implemented.
     pub fn is_endpoint_not_implemented(&self) -> bool {
         self.as_client_api_error().is_some_and(|error| error.is_endpoint_not_implemented())
+    }
+
+    /// If the request failed because of a certificate, during the TLS
+    /// handshake or as reported by a reverse proxy, returns the reason.
+    ///
+    /// This allows to tell the user that the homeserver requires a client
+    /// certificate (mutual TLS), rejected it or isn't trusted, rather than
+    /// that it is unreachable.
+    pub fn tls_certificate_error(&self) -> Option<TlsCertificateError> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Reqwest(error) => TlsCertificateError::from_error_chain(error),
+            Self::Api(error) => TlsCertificateError::from_response_error(error),
+            Self::RefreshToken(RefreshTokenError::MatrixAuth(error)) => {
+                error.tls_certificate_error()
+            }
+            Self::RefreshToken(RefreshTokenError::OAuth(error)) => error.tls_certificate_error(),
+            Self::Cached(error) => error.tls_certificate_error(),
+            _ => None,
+        }
+    }
+}
+
+/// A failure caused by a certificate, see
+/// [`HttpError::tls_certificate_error()`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsCertificateError {
+    /// The server requires a client certificate (mutual TLS), but none was
+    /// presented.
+    ClientCertificateRequired,
+
+    /// The server didn't accept the client certificate, for example because
+    /// it is expired, revoked or issued by an authority it doesn't trust.
+    ///
+    /// Some servers also report this when no client certificate was
+    /// presented.
+    ClientCertificateRejected,
+
+    /// The private key of the client certificate couldn't be used, for example
+    /// because it was removed from the platform's key store.
+    ClientCertificateUnavailable,
+
+    /// The certificate of the server isn't trusted, for example because it is
+    /// self-signed, expired or issued for another name.
+    ServerCertificateUntrusted,
+}
+
+impl TlsCertificateError {
+    /// The error pages of nginx when `ssl_verify_client` is enabled: nginx
+    /// completes the TLS handshake and responds with a `400 Bad Request`.
+    const PROXY_ERROR_PAGES: [(&[u8], Self); 2] = [
+        (b"No required SSL certificate was sent", Self::ClientCertificateRequired),
+        (b"The SSL certificate error", Self::ClientCertificateRejected),
+    ];
+
+    /// Get the certificate error from the error page of a reverse proxy.
+    pub(crate) fn from_response_error(error: &FromHttpResponseError<RumaApiError>) -> Option<Self> {
+        let FromHttpResponseError::Server(UiaaResponse::MatrixError(error)) = error else {
+            return None;
+        };
+
+        if error.status_code != StatusCode::BAD_REQUEST {
+            return None;
+        }
+
+        let ErrorBody::NotJson { bytes, .. } = &error.body else {
+            return None;
+        };
+
+        Self::from_proxy_error_page(bytes)
+    }
+
+    /// Get the certificate error from a failed request to the OAuth 2.0
+    /// authorization server.
+    pub(crate) fn from_oauth_request_error<T: ErrorResponse + 'static>(
+        error: &RequestTokenError<HttpClientError<ReqwestError>, T>,
+    ) -> Option<Self> {
+        match error {
+            #[cfg(not(target_family = "wasm"))]
+            RequestTokenError::Request(HttpClientError::Reqwest(error)) => {
+                Self::from_error_chain(error.as_ref())
+            }
+            // The body of an error response that isn't JSON.
+            RequestTokenError::Parse(_, body) => Self::from_proxy_error_page(body),
+            _ => None,
+        }
+    }
+
+    fn from_proxy_error_page(body: &[u8]) -> Option<Self> {
+        Self::PROXY_ERROR_PAGES.into_iter().find_map(|(message, certificate_error)| {
+            body.windows(message.len()).any(|window| window == message).then_some(certificate_error)
+        })
     }
 }
 

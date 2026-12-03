@@ -141,7 +141,7 @@ use super::{
     session_verification::SessionVerificationController,
 };
 #[cfg(not(target_family = "wasm"))]
-use crate::http_client::HttpClient;
+use crate::http_client::{ClientCertificate, ClientCertificateError, HttpClient};
 use crate::{
     ClientError,
     authentication::{
@@ -613,6 +613,21 @@ impl Client {
     /// request config and concurrency limits.
     pub fn http_client(&self) -> Arc<HttpClient> {
         Arc::new(HttpClient { inner: self.inner.http_client().clone() })
+    }
+
+    /// Replace or remove the TLS client certificate presented to the
+    /// homeserver, see [`HttpSettings::client_certificate`].
+    ///
+    /// New requests use new connections with the new certificate.
+    ///
+    /// [`HttpSettings::client_certificate`]: crate::http_client::HttpSettings::client_certificate
+    pub fn set_client_certificate(
+        &self,
+        certificate: Option<Arc<ClientCertificate>>,
+    ) -> Result<(), ClientCertificateError> {
+        Ok(self
+            .inner
+            .set_client_certificate(certificate.map(|certificate| certificate.inner.clone()))?)
     }
 }
 

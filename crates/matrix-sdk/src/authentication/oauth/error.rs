@@ -33,6 +33,7 @@ use ruma::{
 
 #[cfg(feature = "e2e-encryption")]
 pub use super::cross_process::CrossProcessRefreshLockError;
+use crate::TlsCertificateError;
 
 /// An error when interacting with the OAuth 2.0 authorization server.
 pub type OAuthRequestError<T> =
@@ -97,6 +98,28 @@ pub enum OAuthError {
     /// into a new session that is different than the old one.
     #[error("new logged-in session is different than current client session")]
     SessionMismatch,
+}
+
+impl OAuthError {
+    /// If a request failed because of a certificate, during the TLS handshake
+    /// or as reported by a reverse proxy, returns the reason.
+    ///
+    /// See [`HttpError::tls_certificate_error()`](crate::HttpError::tls_certificate_error).
+    pub fn tls_certificate_error(&self) -> Option<TlsCertificateError> {
+        match self {
+            Self::Discovery(OAuthDiscoveryError::Http(error)) => error.tls_certificate_error(),
+            Self::Discovery(OAuthDiscoveryError::Oidc(error))
+            | Self::AuthorizationCode(OAuthAuthorizationCodeError::RequestToken(error))
+            | Self::RefreshToken(error) => TlsCertificateError::from_oauth_request_error(error),
+            Self::ClientRegistration(OAuthClientRegistrationError::OAuth(error)) => {
+                TlsCertificateError::from_oauth_request_error(error)
+            }
+            Self::Logout(OAuthTokenRevocationError::Revoke(error)) => {
+                TlsCertificateError::from_oauth_request_error(error)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// All errors that can occur when discovering the OAuth 2.0 server metadata.

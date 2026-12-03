@@ -54,7 +54,7 @@ use crate::http_client::HttpSettings;
 use crate::store;
 use crate::{
     client::ClientSessionDelegate,
-    error::ClientError,
+    error::{ClientError, TlsCertificateErrorKind},
     helpers::unwrap_or_clone_arc,
     store::{StoreBuilder, StoreBuilderOutcome},
 };
@@ -88,6 +88,19 @@ pub enum ClientBuildError {
     SlidingSync(MatrixSlidingSyncError),
     #[error(transparent)]
     SlidingSyncVersion(VersionBuilderError),
+    /// The homeserver requires a TLS client certificate (mutual TLS), but none
+    /// was presented.
+    #[error("The homeserver requires a client certificate: {0}")]
+    ClientCertificateRequired(MatrixClientBuildError),
+    /// The homeserver didn't accept the client certificate.
+    #[error("The homeserver rejected the client certificate: {0}")]
+    ClientCertificateRejected(MatrixClientBuildError),
+    /// The private key of the client certificate couldn't be used.
+    #[error("The private key of the client certificate is unavailable: {0}")]
+    ClientCertificateUnavailable(MatrixClientBuildError),
+    /// The certificate of the homeserver isn't trusted.
+    #[error("The certificate of the homeserver isn't trusted: {0}")]
+    ServerCertificateUntrusted(MatrixClientBuildError),
     #[error(transparent)]
     Sdk(MatrixClientBuildError),
     #[error(transparent)]
@@ -98,6 +111,23 @@ pub enum ClientBuildError {
 
 impl From<MatrixClientBuildError> for ClientBuildError {
     fn from(e: MatrixClientBuildError) -> Self {
+        if let Some(kind) = e.tls_certificate_error().and_then(TlsCertificateErrorKind::from_sdk) {
+            return match kind {
+                TlsCertificateErrorKind::ClientCertificateRequired => {
+                    ClientBuildError::ClientCertificateRequired(e)
+                }
+                TlsCertificateErrorKind::ClientCertificateRejected => {
+                    ClientBuildError::ClientCertificateRejected(e)
+                }
+                TlsCertificateErrorKind::ClientCertificateUnavailable => {
+                    ClientBuildError::ClientCertificateUnavailable(e)
+                }
+                TlsCertificateErrorKind::ServerCertificateUntrusted => {
+                    ClientBuildError::ServerCertificateUntrusted(e)
+                }
+            };
+        }
+
         match e {
             MatrixClientBuildError::InvalidServerName => ClientBuildError::InvalidServerName,
             MatrixClientBuildError::WellKnownLookupDisabled => {
@@ -555,6 +585,13 @@ impl ClientBuilder {
             if http_settings.disable_built_in_root_certificates {
                 inner_builder = inner_builder.disable_built_in_root_certificates();
             }
+
+            if let Some(certificate) = http_settings.client_certificate {
+                inner_builder = inner_builder.client_certificate(certificate);
+            }
+
+            inner_builder =
+                inner_builder.client_certificate_origins(http_settings.client_certificate_origins);
 
             if let Some(proxy) = http_settings.proxy {
                 inner_builder = inner_builder.proxy(proxy);

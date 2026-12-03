@@ -141,6 +141,8 @@ use crate::{
     sliding_sync::Version as SlidingSyncVersion,
     sync::{RoomUpdate, SyncResponse},
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::{ClientCertificate, ClientCertificateError};
 #[cfg(feature = "e2e-encryption")]
 use crate::{
     cross_process_lock::CrossProcessLock,
@@ -640,6 +642,14 @@ impl Client {
         room_load_settings: RoomLoadSettings,
         #[cfg(feature = "e2e-encryption")] custom_account: Option<olm::Account>,
     ) -> Result<()> {
+        // The homeserver vouches for the server name of the user, which is used
+        // for the `.well-known` lookups.
+        if let Ok(server_name_url) =
+            Url::parse(&format!("https://{}", session_meta.user_id.server_name()))
+        {
+            self.inner.http_client.allow_client_certificate_for(&server_name_url);
+        }
+
         // First off, activate the base client.
         self.inner
             .base_client
@@ -689,6 +699,22 @@ impl Client {
     /// Use [`HttpClient::raw()`] to get the underlying [`reqwest::Client`].
     pub fn http_client(&self) -> &HttpClient {
         &self.inner.http_client
+    }
+
+    /// Replace or remove the TLS client certificate presented to the
+    /// homeserver, see [`ClientBuilder::client_certificate()`].
+    ///
+    /// New requests use new connections with the new certificate, requests
+    /// that are already being sent are not affected.
+    ///
+    /// This fails if the client was built with a custom HTTP client, or if
+    /// the HTTP client presenting the certificate couldn't be built.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_client_certificate(
+        &self,
+        certificate: Option<ClientCertificate>,
+    ) -> Result<(), ClientCertificateError> {
+        self.inner.http_client.set_client_certificate(certificate.as_ref())
     }
 
     pub(crate) fn locks(&self) -> &ClientLocks {

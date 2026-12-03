@@ -202,7 +202,6 @@ use oauth2::{
     basic::BasicClient as OAuthClient,
 };
 pub use oauth2::{ClientId, CsrfToken};
-use oauth2_reqwest::ReqwestClient;
 use ruma::{
     DeviceId, OwnedDeviceId,
     api::client::discovery::get_authorization_server_metadata::{
@@ -306,7 +305,7 @@ pub struct OAuth {
 impl OAuth {
     pub(crate) fn new(client: Client) -> Self {
         let http_client = OAuthHttpClient {
-            inner: ReqwestClient::from(client.inner.http_client.inner.clone()),
+            inner: client.inner.http_client.clone(),
             #[cfg(test)]
             insecure_rewrite_https_to_http: false,
         };
@@ -745,6 +744,17 @@ impl OAuth {
             metadata.insecure_validate_urls()?;
         } else {
             metadata.validate_urls()?;
+        }
+
+        // The authorization server was announced by the homeserver, so it is
+        // part of its deployment and might require its client certificate.
+        let http_client = self.client.http_client();
+        for url in [&metadata.issuer, &metadata.token_endpoint, &metadata.revocation_endpoint]
+            .into_iter()
+            .chain(&metadata.registration_endpoint)
+            .chain(&metadata.device_authorization_endpoint)
+        {
+            http_client.allow_client_certificate_for(url);
         }
 
         Ok(metadata)
