@@ -334,19 +334,25 @@ pub(crate) async fn reopen_connections(
         return Ok(());
     }
 
-    *guard = Some(build_connections(db_path, pool_config, runtime_config).await?);
+    use crate::utils::SqliteAsyncConnExt as _;
+
+    let connections = build_connections(db_path, pool_config, runtime_config).await?;
+    connections.write_connection.lock().await.apply_runtime_config(runtime_config).await?;
+    *guard = Some(connections);
 
     Ok(())
 }
 
 /// Build new connections to the database at `db_path`.
+///
+/// The per-connection pragmas of `runtime_config` are applied, but not the
+/// database-wide part, see
+/// [`crate::utils::SqliteAsyncConnExt::apply_runtime_config`].
 pub(crate) async fn build_connections(
     db_path: PathBuf,
     pool_config: PoolConfig,
     runtime_config: crate::RuntimeConfig,
 ) -> crate::error::Result<SqliteConnectionsInner> {
-    use crate::utils::SqliteAsyncConnExt as _;
-
     // Rebuild the pool (connections are created lazily on first get()).
     let pool = Pool::builder(Manager::new(db_path, runtime_config))
         .config(pool_config)
@@ -357,7 +363,6 @@ pub(crate) async fn build_connections(
         })?;
 
     let write_conn = pool.get().await?;
-    write_conn.apply_runtime_config(runtime_config).await?;
 
     Ok(SqliteConnectionsInner { pool, write_connection: Arc::new(Mutex::new(write_conn)) })
 }
