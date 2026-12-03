@@ -618,9 +618,13 @@ impl RoomSendQueue {
             return Err(RoomSendQueueError::RoomNotJoined);
         }
 
+        // Merge before queueing: a request that can't be merged would be stored
+        // and then fail on every send.
+        let serialized_event = upload::merge_extra_content(content.clone(), extra_content.clone())?;
+
         let request = QueuedRequestKind::Event {
-            content: content.clone(),
-            extra_content: extra_content.clone(),
+            content,
+            extra_content,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration,
         };
@@ -641,7 +645,7 @@ impl RoomSendQueue {
         self.send_update(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
             transaction_id,
             content: LocalEchoContent::Event {
-                serialized_event: upload::merge_extra_content(content, extra_content)?,
+                serialized_event,
                 send_handle: send_handle.clone(),
                 send_error: None,
             },
