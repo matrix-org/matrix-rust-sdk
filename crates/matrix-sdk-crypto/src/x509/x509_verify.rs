@@ -18,7 +18,7 @@ use cms::cert::x509::{
     Certificate,
     attr::AttributeValue,
     der,
-    der::oid as const_oid,
+    der::{DecodePem, oid as const_oid},
     ext::pkix::{SubjectAltName, name::GeneralName},
 };
 use ruma::{MatrixUri, OwnedUserId, UserId, matrix_uri::MatrixId};
@@ -113,6 +113,20 @@ impl X509Verifier {
         }
 
         self.x509_verify.verify(message.as_bytes(), &res.raw_x509signature)
+    }
+}
+
+/// Parse the given PEM-encoded certificate, and determine if it matches the
+/// given User ID.
+///
+/// Returns `false` for unparsable certificates.
+pub fn cert_matches_user_id(user_id: &UserId, certificate_pem: impl AsRef<str>) -> bool {
+    match Certificate::from_pem(certificate_pem.as_ref().as_bytes()) {
+        Err(_) => {
+            tracing::warn!("Unable to parse PEM certificate");
+            false
+        }
+        Ok(cert) => cert_contains_user_id_or_equivalent_email(user_id, &cert),
     }
 }
 
@@ -333,6 +347,21 @@ pub(crate) mod tests {
 
         // Then the answer is empty
         assert!(user_id.is_none());
+    }
+
+    #[test]
+    fn test_cert_matches_user_id_with_pem_cert() {
+        // Given a certificate containing a user ID in the SAN
+        let (cert, _) =
+            cert_and_key_with_user_id_in_subject_alternate_name("@myname:company.co.uk");
+
+        // The user ID matches
+        assert!(cert_matches_user_id("@myname:company.co.uk".try_into().unwrap(), &(cert.pem())));
+    }
+
+    #[test]
+    fn test_cert_matches_user_id_returns_false_for_unparsable_cert() {
+        assert!(!cert_matches_user_id("@myname:company.co.uk".try_into().unwrap(), "baz"));
     }
 
     #[async_test]
