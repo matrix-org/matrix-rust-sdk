@@ -154,7 +154,7 @@ impl SqliteMediaStore {
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
     ) -> Result<Self, OpenStoreError> {
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool).await;
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
 
         let conn = pool.get().await?;
 

@@ -146,7 +146,7 @@ impl SqliteStateStore {
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
         let db_path = pool.manager().database_path.clone();
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool).await;
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
 
         let conn = pool.get().await?;
 
@@ -3075,8 +3075,23 @@ mod encrypted_tests {
             store.close().await.unwrap();
         }
 
-        // Opening it again converts it to incremental auto-vacuum, and keeps
-        // the data.
+        // By default, opening it again doesn't convert it, and the store keeps
+        // working.
+        {
+            let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+            assert_eq!(query_auto_vacuum(&store).await, 0);
+            assert_matches!(
+                store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap(),
+                Some(StateStoreDataValue::SyncToken(token)) => {
+                    assert_eq!(token, "foo");
+                }
+            );
+            store.close().await.unwrap();
+        }
+
+        // When enabled, opening it again converts it to incremental
+        // auto-vacuum, and keeps the data.
+        let store_open_config = store_open_config.convert_to_incremental_auto_vacuum(true);
         let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
         assert_eq!(query_auto_vacuum(&store).await, 2);
         assert_matches!(
