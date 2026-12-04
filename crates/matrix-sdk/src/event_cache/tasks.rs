@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ops::ControlFlow,
     sync::{Arc, Weak},
 };
@@ -34,7 +34,8 @@ use tokio::{
 use tracing::{Instrument as _, Span, debug, error, info, info_span, instrument, trace, warn};
 
 use super::{
-    AutoShrinkMessage, Caches, CachesByRoom, EventCacheInner, RoomEventCacheLinkedChunkUpdate,
+    AutoShrinkMessage, Caches, CachesByRoom, EventCacheInner, Result,
+    RoomEventCacheLinkedChunkUpdate, StaleThreadSummaries,
 };
 use crate::{
     client::WeakClient,
@@ -173,6 +174,73 @@ pub(super) async fn auto_shrink_linked_chunk_task(
                 ControlFlow::Break(())
             }
         }
+    }
+}
+
+/// Update the summaries of the threads a back-pagination of a room has loaded
+/// events for.
+///
+/// The number of replies of a thread is the number of in-thread events the
+/// Event Cache knows. A sync updates it when it brings in-thread events; a
+/// back-pagination of the room can bring some too. The room cache must not
+/// interact with the thread caches though, so:
+///
+/// - The room cache sends the threads it has loaded events for, see
+///   [`StaleThreadSummaries`].
+/// - The task spawned here, owned by the [`EventCacheInner`], asks each thread
+///   cache to update its summary, and the room cache to broadcast it, like a
+///   sync does.
+///
+/// [`EventCacheInner`]: super::EventCacheInner
+#[instrument(skip_all)]
+pub(super) async fn update_stale_thread_summaries_task(
+    inner: Weak<EventCacheInner>,
+    mut stale_thread_summaries_receiver: mpsc::UnboundedReceiver<StaleThreadSummaries>,
+) {
+    while let Some(StaleThreadSummaries { room_id, thread_ids }) =
+        stale_thread_summaries_receiver.recv().await
+    {
+        trace!(%room_id, ?thread_ids, "received notification to update thread summaries");
+
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+
+        if let Err(err) = update_thread_summaries(&inner, &room_id, thread_ids).await {
+            warn!(%room_id, ?err, "Failed to update the thread summaries after a back-pagination");
+        }
+    }
+
+    info!("Update stale thread summaries task has been closed, exiting");
+
+    async fn update_thread_summaries(
+        inner: &EventCacheInner,
+        room_id: &RoomId,
+        thread_ids: BTreeSet<OwnedEventId>,
+    ) -> Result<()> {
+        let caches = inner.all_caches_for_room(room_id).await?;
+
+        for thread_id in thread_ids {
+            // Only a thread that has a summary already is updated. For the
+            // other ones, the summary bundled with the thread root is more
+            // accurate than the count of the few replies that have just been
+            // loaded.
+            let has_summary = inner
+                .thread_info(room_id, &thread_id)
+                .await?
+                .is_some_and(|thread_info| thread_info.latest_event.is_some());
+
+            if !has_summary {
+                continue;
+            }
+
+            let thread = caches.thread(thread_id).await?;
+            let new_thread_summary = thread.update_thread_summary().await?;
+
+            caches.room().update_thread_summary(thread.thread_id(), new_thread_summary)?;
+        }
+
+        Ok(())
     }
 }
 

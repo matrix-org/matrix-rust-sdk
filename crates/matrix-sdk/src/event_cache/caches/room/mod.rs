@@ -16,7 +16,11 @@ pub mod pagination;
 mod state;
 mod updates;
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 use eyeball::SharedObservable;
 use matrix_sdk_base::{
@@ -85,6 +89,7 @@ impl fmt::Debug for RoomEventCache {
 
 impl RoomEventCache {
     /// Create a new [`RoomEventCache`] using the given room and store.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         room_id: OwnedRoomId,
         weak_room: WeakRoom,
@@ -92,6 +97,7 @@ impl RoomEventCache {
         state: CacheStateLock<RoomStateSelector>,
         shared_pagination_status: SharedObservable<SharedPaginationStatus>,
         auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+        stale_thread_summaries_sender: mpsc::UnboundedSender<StaleThreadSummaries>,
         update_sender: RoomEventCacheUpdateSender,
     ) -> Self {
         Self {
@@ -103,6 +109,7 @@ impl RoomEventCache {
                 update_sender,
                 pagination_batch_token_notifier: Notify::new(),
                 auto_shrink_sender,
+                stale_thread_summaries_sender,
                 shared_pagination_status,
             }),
         }
@@ -345,6 +352,21 @@ impl RoomEventCache {
     }
 }
 
+/// The threads of a room for which a back-pagination of the room has loaded
+/// in-thread events: their summaries are out of date.
+///
+/// A room cache doesn't know the thread caches, so it can't update the
+/// summaries itself. It sends this message instead, see
+/// `tasks::update_stale_thread_summaries_task`.
+#[derive(Debug)]
+pub(in super::super) struct StaleThreadSummaries {
+    /// The room the threads are part of.
+    pub room_id: OwnedRoomId,
+
+    /// The roots of the threads.
+    pub thread_ids: BTreeSet<OwnedEventId>,
+}
+
 /// The (non-cloneable) details of the `RoomEventCache`.
 pub(super) struct RoomEventCacheInner {
     /// The room id for this room.
@@ -368,6 +390,12 @@ pub(super) struct RoomEventCacheInner {
     /// See doc comment around [`EventCache::auto_shrink_linked_chunk_task`] for
     /// more details.
     auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+
+    /// Sender to tell which threads got in-thread events from a
+    /// back-pagination of this room.
+    ///
+    /// See doc comment of [`StaleThreadSummaries`].
+    stale_thread_summaries_sender: mpsc::UnboundedSender<StaleThreadSummaries>,
 
     /// Update sender for this room.
     update_sender: RoomEventCacheUpdateSender,
