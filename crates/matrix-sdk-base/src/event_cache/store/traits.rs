@@ -114,6 +114,30 @@ pub trait EventCacheStore: AsyncTraitDeps {
         insert_default_if_missing: bool,
     ) -> Result<Option<ThreadInfo>, Self::Error>;
 
+    /// Load the [`ThreadInfo`]s of several threads of a room, if they exist.
+    ///
+    /// This is like [`Self::load_thread_info`] for several threads at once,
+    /// without inserting the missing ones. Unknown threads are ignored, and
+    /// the results are returned in no particular order.
+    ///
+    /// The default implementation calls [`Self::load_thread_info`] for each
+    /// thread, stores should override it if they can do better.
+    async fn load_thread_infos(
+        &self,
+        room_id: &RoomId,
+        thread_ids: Vec<OwnedEventId>,
+    ) -> Result<Vec<(OwnedEventId, ThreadInfo)>, Self::Error> {
+        let mut thread_infos = Vec::new();
+
+        for thread_id in thread_ids {
+            if let Some(thread_info) = self.load_thread_info(room_id, &thread_id, false).await? {
+                thread_infos.push((thread_id, thread_info));
+            }
+        }
+
+        Ok(thread_infos)
+    }
+
     /// Update the [`ThreadInfo`] associated to `room_id` and `thread_id`.
     ///
     /// If it does not exist, this method **must fail**! Normally, the
@@ -234,6 +258,32 @@ pub trait EventCacheStore: AsyncTraitDeps {
         event_id: &EventId,
         filter: Option<&[RelationType]>,
     ) -> Result<Vec<(Event, Option<Position>)>, Self::Error>;
+
+    /// Find which of the given events of a room have related events,
+    /// optionally only with the given relation types.
+    ///
+    /// This is like checking whether [`Self::find_event_relations`] returns
+    /// something, for several events at once. Unknown event IDs are ignored,
+    /// and the events are returned in no particular order.
+    ///
+    /// The default implementation calls [`Self::find_event_relations`] for
+    /// each event, stores should override it if they can do better.
+    async fn filter_events_with_relations(
+        &self,
+        room_id: &RoomId,
+        event_ids: Vec<OwnedEventId>,
+        filter: Option<&[RelationType]>,
+    ) -> Result<Vec<OwnedEventId>, Self::Error> {
+        let mut events_with_relations = Vec::new();
+
+        for event_id in event_ids {
+            if !self.find_event_relations(room_id, &event_id, filter).await?.is_empty() {
+                events_with_relations.push(event_id);
+            }
+        }
+
+        Ok(events_with_relations)
+    }
 
     /// Find all events in a room whose timestamp is strictly older than
     /// `cutoff_ms` milliseconds since the Unix epoch.
@@ -400,6 +450,14 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
             .map_err(Into::into)
     }
 
+    async fn load_thread_infos(
+        &self,
+        room_id: &RoomId,
+        thread_ids: Vec<OwnedEventId>,
+    ) -> Result<Vec<(OwnedEventId, ThreadInfo)>, Self::Error> {
+        self.0.load_thread_infos(room_id, thread_ids).await.map_err(Into::into)
+    }
+
     async fn update_thread_info(
         &self,
         room_id: &RoomId,
@@ -452,6 +510,15 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
         filter: Option<&[RelationType]>,
     ) -> Result<Vec<(Event, Option<Position>)>, Self::Error> {
         self.0.find_event_relations(room_id, event_id, filter).await.map_err(Into::into)
+    }
+
+    async fn filter_events_with_relations(
+        &self,
+        room_id: &RoomId,
+        event_ids: Vec<OwnedEventId>,
+        filter: Option<&[RelationType]>,
+    ) -> Result<Vec<OwnedEventId>, Self::Error> {
+        self.0.filter_events_with_relations(room_id, event_ids, filter).await.map_err(Into::into)
     }
 
     async fn find_events_before_timestamp(
