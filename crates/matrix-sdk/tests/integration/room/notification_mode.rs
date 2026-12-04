@@ -1,18 +1,27 @@
+use std::sync::Arc;
+
 use assert_matches::assert_matches;
 use matrix_sdk::{
-    SlidingSyncList, notification_settings::RoomNotificationMode,
+    Client, SlidingSyncList, notification_settings::RoomNotificationMode,
     test_utils::mocks::MatrixMockServer,
 };
-use matrix_sdk_base::RoomState;
+use matrix_sdk_base::{
+    RoomState,
+    cross_process_lock::CrossProcessLockConfig,
+    store::{MemoryStore, StoreConfig},
+};
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, async_test, event_factory::EventFactory,
 };
 use ruma::{
+    RoomId,
     api::client::sync::sync_events::msc4186,
     events::AnyGlobalAccountDataEvent,
     push::{Action, ConditionalPushRule, NewSimplePushRule, Ruleset, SoundTweakValue, Tweak},
     serde::Raw,
+    user_id,
 };
+use serde_json::json;
 
 #[async_test]
 async fn test_get_notification_mode() {
@@ -164,4 +173,161 @@ async fn test_cached_notification_mode_is_updated_when_syncing() {
     // And the custom notification mode for the room has been removed
     let room = client.get_room(room_id.into()).expect("Room not found");
     assert!(room.cached_user_defined_notification_mode().is_none());
+}
+
+/// Build a client on top of `state_store`, which outlives the clients like
+/// the on-disk store of an app that gets restarted.
+async fn build_client_with_state_store(
+    server: &MatrixMockServer,
+    state_store: Arc<MemoryStore>,
+) -> Client {
+    server
+        .client_builder()
+        .on_builder(move |builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                    holder_name: "test".to_owned(),
+                })
+                .state_store(state_store),
+            )
+        })
+        .build()
+        .await
+}
+
+/// An `m.push_rules` event muting `muted_room`, or without any room-specific
+/// rule if `muted_room` is `None`.
+fn push_rules_event(muted_room: Option<&RoomId>) -> Raw<AnyGlobalAccountDataEvent> {
+    let override_rules = match muted_room {
+        Some(room_id) => json!([{
+            "actions": [],
+            "rule_id": room_id,
+            "default": false,
+            "enabled": true,
+            "conditions": [{ "kind": "event_match", "key": "room_id", "pattern": room_id }],
+        }]),
+        None => json!([]),
+    };
+
+    Raw::from_json_string(
+        json!({
+            "type": "m.push_rules",
+            "content": { "global": { "override": override_rules } },
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+#[async_test]
+async fn test_cached_notification_mode_is_restored_after_restart() {
+    let server = MatrixMockServer::new().await;
+    let state_store = Arc::new(MemoryStore::new());
+    let room_id: &RoomId = TestRoom::Default.into();
+
+    // First run: the user mutes the room, then the app is closed.
+    {
+        let client = build_client_with_state_store(&server, state_store.clone()).await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder
+                    .add_joined_room(JoinedRoomBuilder::default())
+                    .add_global_account_data(push_rules_event(Some(room_id)));
+            })
+            .await;
+    }
+
+    // Restart: before any sync, the room must be reported as muted.
+    let client = build_client_with_state_store(&server, state_store).await;
+    let room = client.get_room(room_id).unwrap();
+    assert_eq!(room.cached_user_defined_notification_mode(), Some(RoomNotificationMode::Mute));
+}
+
+#[async_test]
+async fn test_stale_cached_notification_mode_is_fixed_after_restart() {
+    let server = MatrixMockServer::new().await;
+    let state_store = Arc::new(MemoryStore::new());
+    let room_id: &RoomId = TestRoom::Default.into();
+    let f = EventFactory::new();
+
+    // First run: the room is muted, and the cached mode is saved along with an
+    // unrelated `RoomInfo` change (a new message). Then the user unmutes the
+    // room, but the `RoomInfo` isn't saved again before the app is closed.
+    {
+        let client = build_client_with_state_store(&server, state_store.clone()).await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder
+                    .add_joined_room(JoinedRoomBuilder::default())
+                    .add_global_account_data(push_rules_event(Some(room_id)));
+            })
+            .await;
+
+        let room = client.get_room(room_id).unwrap();
+        assert_eq!(room.user_defined_notification_mode().await, Some(RoomNotificationMode::Mute));
+
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::default()
+                        .add_timeline_event(f.text_msg("hello").sender(user_id!("@alice:b.c"))),
+                );
+            })
+            .await;
+
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_global_account_data(push_rules_event(None));
+            })
+            .await;
+    }
+
+    // Restart: the stale cached mode must not be reported anymore.
+    let client = build_client_with_state_store(&server, state_store).await;
+    let room = client.get_room(room_id).unwrap();
+    assert_eq!(room.cached_user_defined_notification_mode(), None);
+}
+
+#[async_test]
+async fn test_persisted_cached_notification_mode_is_kept_after_restart() {
+    let server = MatrixMockServer::new().await;
+    let state_store = Arc::new(MemoryStore::new());
+    let room_id: &RoomId = TestRoom::Default.into();
+    let f = EventFactory::new();
+
+    // First run: the room is muted, and the cached mode is saved along with an
+    // unrelated `RoomInfo` change (a new message).
+    {
+        let client = build_client_with_state_store(&server, state_store.clone()).await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder
+                    .add_joined_room(JoinedRoomBuilder::default())
+                    .add_global_account_data(push_rules_event(Some(room_id)));
+            })
+            .await;
+
+        let room = client.get_room(room_id).unwrap();
+        assert_eq!(room.user_defined_notification_mode().await, Some(RoomNotificationMode::Mute));
+
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::default()
+                        .add_timeline_event(f.text_msg("hello").sender(user_id!("@alice:b.c"))),
+                );
+            })
+            .await;
+    }
+
+    // Restart: the room is still muted.
+    let client = build_client_with_state_store(&server, state_store).await;
+    let room = client.get_room(room_id).unwrap();
+    assert_eq!(room.cached_user_defined_notification_mode(), Some(RoomNotificationMode::Mute));
 }

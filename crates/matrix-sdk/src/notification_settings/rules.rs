@@ -67,23 +67,65 @@ impl Rules {
         &self,
         room_id: &RoomId,
     ) -> Option<RoomNotificationMode> {
-        // Search for an enabled `Override` rule
-        if self.ruleset.override_.iter().any(|x| {
-            // enabled
-            x.enabled &&
-            // with a condition of type `EventMatch` for this `room_id`
-            // (checking on x.rule_id is not sufficient here as more than one
-            // override rule may have a condition matching on `room_id`)
-            x.conditions.iter().any(|x| matches!(
-                x,
-                PushCondition::EventMatch(data) if data.key == "room_id" && data.pattern == *room_id
-            )) &&
-            // and without a Notify action
-            !x.actions.iter().any(|x| x.should_notify())
-        }) {
+        if self.muted_room_ids().any(|muted_room_id| muted_room_id == room_id.as_str()) {
             return Some(RoomNotificationMode::Mute);
         }
 
+        self.get_room_rule_notification_mode(room_id)
+    }
+
+    /// Gets the user defined notification mode for many rooms, in the same
+    /// order as `room_ids`.
+    ///
+    /// Same as calling [`Self::get_user_defined_room_notification_mode`] for
+    /// each room, but the `Override` rules are scanned only once: the cost is
+    /// linear in the number of rooms and rules, instead of their product.
+    pub(crate) fn get_user_defined_room_notification_modes<'a>(
+        &self,
+        room_ids: impl IntoIterator<Item = &'a RoomId>,
+    ) -> Vec<Option<RoomNotificationMode>> {
+        // Only the muted rooms need to be collected: a mute is found by
+        // scanning the conditions of all the `Override` rules. The `Room` rules
+        // are already indexed by `room_id` in the `Ruleset`, so looking them up
+        // is a hash lookup.
+        let muted_room_ids: std::collections::HashSet<&str> = self.muted_room_ids().collect();
+
+        room_ids
+            .into_iter()
+            .map(|room_id| {
+                if muted_room_ids.contains(room_id.as_str()) {
+                    Some(RoomNotificationMode::Mute)
+                } else {
+                    self.get_room_rule_notification_mode(room_id)
+                }
+            })
+            .collect()
+    }
+
+    /// Gets the IDs of the rooms muted by an `Override` rule.
+    ///
+    /// A room is muted by an enabled `Override` rule without a `Notify` action,
+    /// with an `EventMatch` condition on its `room_id`. Checking on the
+    /// `rule_id` is not sufficient here, as more than one override rule may
+    /// have a condition matching on `room_id`.
+    fn muted_room_ids(&self) -> impl Iterator<Item = &str> {
+        self.ruleset
+            .override_
+            .iter()
+            .filter(|rule| {
+                rule.enabled && !rule.actions.iter().any(|action| action.should_notify())
+            })
+            .flat_map(|rule| &rule.conditions)
+            .filter_map(|condition| match condition {
+                PushCondition::EventMatch(data) if data.key == "room_id" => {
+                    Some(data.pattern.as_str())
+                }
+                _ => None,
+            })
+    }
+
+    /// Gets the notification mode of a room from its `Room` rule, if any.
+    fn get_room_rule_notification_mode(&self, room_id: &RoomId) -> Option<RoomNotificationMode> {
         // Search for an enabled `Room` rule where `rule_id` is the `room_id`
         if let Some(rule) = self.ruleset.get(RuleKind::Room, room_id) {
             // if this rule contains a `Notify` action
@@ -430,6 +472,43 @@ pub(crate) mod tests {
         // The mode should be Mute as there is an Override rule that doesn't
         // notify, with a condition matching the room_id_a
         assert_eq!(mode, Some(RoomNotificationMode::Mute));
+    }
+
+    #[async_test]
+    async fn test_get_user_defined_room_notification_modes() {
+        let muted = RoomId::parse("!muted:matrix.org").unwrap();
+        let override_notify = RoomId::parse("!override_notify:matrix.org").unwrap();
+        let room_notify = RoomId::parse("!room_notify:matrix.org").unwrap();
+        let room_no_notify = RoomId::parse("!room_no_notify:matrix.org").unwrap();
+        let no_rule = RoomId::parse("!no_rule:matrix.org").unwrap();
+
+        let rules = Rules::new(build_ruleset(vec![
+            (RuleKind::Override, &muted, false),
+            (RuleKind::Override, &override_notify, true),
+            (RuleKind::Room, &room_notify, true),
+            (RuleKind::Room, &room_no_notify, false),
+        ]));
+
+        let room_ids = [&muted, &override_notify, &room_notify, &room_no_notify, &no_rule];
+        let modes = rules.get_user_defined_room_notification_modes(
+            room_ids.iter().map(|room_id| room_id.as_ref()),
+        );
+
+        assert_eq!(
+            modes,
+            vec![
+                Some(RoomNotificationMode::Mute),
+                None,
+                Some(RoomNotificationMode::AllMessages),
+                Some(RoomNotificationMode::MentionsAndKeywordsOnly),
+                None,
+            ]
+        );
+
+        // The result must be the same as computing the modes one by one.
+        for (room_id, mode) in room_ids.iter().zip(modes) {
+            assert_eq!(rules.get_user_defined_room_notification_mode(room_id), mode);
+        }
     }
 
     #[async_test]
