@@ -50,7 +50,7 @@ use super::{
     },
 };
 use crate::{
-    CryptoStoreError, DeviceData, Sas,
+    CryptoStoreError, DeviceData, Sas, SasState,
     olm::StaticAccountData,
     types::requests::{OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest},
 };
@@ -1392,14 +1392,26 @@ async fn receive_start<T: Clone>(
                         .verification_cache
                         .get(sender, request_state.flow_id.as_str());
                     match old_verification {
-                        Some(Verification::SasV1(_old)) => {
+                        Some(Verification::SasV1(old)) => {
                             // If there is already a SAS verification, i.e. we
                             // already started one before the other side tried
                             // to do the same; ignore it if we did and we're the
                             // lexicographically smaller user ID (or device ID
                             // if equal).
+                            //
+                            // This only applies if both sides sent a start
+                            // event and neither of them has been accepted yet.
+                            // A start event for a SAS verification that has
+                            // already progressed further is unexpected and must
+                            // not replace it.
                             use std::cmp::Ordering;
-                            if !matches!(
+                            if !matches!(old.state(), SasState::Created { .. }) {
+                                warn!(
+                                    state = ?old.state(),
+                                    "Ignoring a verification start event for an already started SAS verification"
+                                );
+                                Ok(None)
+                            } else if !matches!(
                                 (
                                     sender.cmp(own_user_id),
                                     other_device_data.device_id().cmp(own_device_id)
