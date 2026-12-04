@@ -174,7 +174,9 @@ impl SyncTaskSupervisor {
                     receiver.recv().await.unwrap_or_else(TerminationReport::supervisor_error);
 
                 match report.origin {
-                    TerminationOrigin::EncryptionSync | TerminationOrigin::RoomList => {}
+                    TerminationOrigin::EncryptionSync
+                    | TerminationOrigin::RoomList
+                    | TerminationOrigin::IgnoreList => {}
                     // Since the sync service aren't running anymore, we can
                     // only receive a report from the supervisor. It would have
                     // probably made sense to have separate channels for reports
@@ -259,6 +261,14 @@ impl SyncTaskSupervisor {
         let offline_mode = inner.with_offline_mode;
         let parent_span = inner.parent_span.clone();
 
+        // Blocking or unblocking a user clears the event cache backing the room
+        // list, which then loses its latest events and its ordering. Watch the
+        // ignore list to expire both sync sessions when it changes, so that the
+        // server sends us a fresh snapshot of the rooms. This subscriber only
+        // yields values when the list actually changes.
+        let mut ignore_list_subscriber =
+            room_list_service.client().subscribe_to_ignore_user_list_changes();
+
         let future = async move {
             loop {
                 let (room_list_task, encryption_sync_task) = Self::spawn_child_tasks(
@@ -272,13 +282,21 @@ impl SyncTaskSupervisor {
 
                 sync_permit_guard = MaybeAcquiredPermit::Unacquired(encryption_sync_permit.clone());
 
-                let report = if let Some(report) = receiver.recv().await {
-                    report
-                } else {
-                    info!("internal channel has been closed?");
-                    // We should still stop the child tasks in the unlikely
-                    // scenario that our receiver died.
-                    TerminationReport::supervisor_error()
+                let report = tokio::select! {
+                    report = receiver.recv() => match report {
+                        Some(report) => report,
+                        None => {
+                            info!("internal channel has been closed?");
+                            // We should still stop the child tasks in the unlikely
+                            // scenario that our receiver died.
+                            TerminationReport::supervisor_error()
+                        }
+                    },
+
+                    // The ignore list changed: the sessions are expired below,
+                    // then the syncs are restarted.
+                    _ = ignore_list_subscriber.next() =>
+                        TerminationReport::ignore_list_changed(),
                 };
 
                 // If one service failed, make sure to request stopping the
@@ -286,7 +304,7 @@ impl SyncTaskSupervisor {
                 let (stop_room_list, stop_encryption) = match &report.origin {
                     TerminationOrigin::EncryptionSync => (true, false),
                     TerminationOrigin::RoomList => (false, true),
-                    TerminationOrigin::Supervisor => (true, true),
+                    TerminationOrigin::Supervisor | TerminationOrigin::IgnoreList => (true, true),
                 };
 
                 // Stop both services, and wait for the streams to properly
@@ -344,6 +362,14 @@ impl SyncTaskSupervisor {
                         state.set(State::Error(Arc::new(error)));
                         break;
                     }
+                } else if matches!(report.origin, TerminationOrigin::IgnoreList) {
+                    // The ignore list changed, so the in-memory event cache has
+                    // been cleared: expire both sessions and let the loop
+                    // restart the syncs, so the room list is filled again from
+                    // a fresh server snapshot.
+                    room_list_service.expire_sync_session().await;
+                    encryption_sync.expire_sync_session().await;
+                    state.set(State::Running);
                 } else if matches!(report.origin, TerminationOrigin::Supervisor) {
                     state.set(State::Idle);
                     break;
@@ -717,6 +743,9 @@ impl SyncService {
 enum TerminationOrigin {
     EncryptionSync,
     RoomList,
+    /// The ignore user list changed, so the event cache backing the room
+    /// list has been cleared and the sync sessions must be expired.
+    IgnoreList,
     Supervisor,
 }
 
@@ -741,6 +770,12 @@ impl TerminationReport {
     /// [`TerminationOrigin::RoomList`] and `error` set to [`Error::RoomList`].
     fn room_list(error: Option<room_list_service::Error>) -> Self {
         Self { origin: TerminationOrigin::RoomList, error: error.map(Error::RoomList) }
+    }
+
+    /// Create a new [`TerminationReport`] with `origin` set to
+    /// [`TerminationOrigin::IgnoreList`] and `error` set to `None`.
+    fn ignore_list_changed() -> Self {
+        Self { origin: TerminationOrigin::IgnoreList, error: None }
     }
 
     /// Create a new [`TerminationReport`] with `origin` set to
