@@ -35,7 +35,7 @@ use matrix_sdk::{
     test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_base::event_cache::store::{EventCacheStore, MemoryStore};
-use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
+use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory};
 use ruma::{
     event_id,
     events::{
@@ -43,7 +43,6 @@ use ruma::{
         receipt::{ReceiptThread, ReceiptType},
         room::member::MembershipState,
     },
-    room_id,
 };
 
 /// Test that the unread count increases when new messages arrive and no read
@@ -55,12 +54,12 @@ async fn test_unread_count_new_message_no_receipt() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -98,12 +97,12 @@ async fn test_unread_count_new_message_with_known_receipt() {
     let event_cache = client.event_cache().unwrap();
 
     let own_user_id = client.user_id().unwrap();
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -154,13 +153,13 @@ async fn test_unread_count_implicit_receipt_own_message() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
     let own_user_id = client.user_id().unwrap();
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -213,13 +212,13 @@ async fn test_unread_count_receipt_only_no_new_message() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
     let own_user_id = client.user_id().unwrap();
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -285,13 +284,13 @@ async fn test_unread_count_pending_receipt() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
     let own_user_id = client.user_id().unwrap();
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -376,12 +375,12 @@ async fn test_unread_count_accumulates_across_syncs() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -439,12 +438,12 @@ async fn test_state_event_does_not_increment_unread() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id);
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let mut generic_room_updates = event_cache.subscribe_to_room_generic_updates();
 
     server
@@ -471,12 +470,12 @@ async fn test_reaction_does_not_increment_unread() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -512,12 +511,12 @@ async fn test_mentions_increments_unread_mentions() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     assert!(thread_updates.is_empty());
 
@@ -564,13 +563,13 @@ async fn test_compute_unread_counts_considers_active_receipt() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
 
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -651,13 +650,13 @@ async fn test_unread_counts_updated_after_duplicate_only_sync_response() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
 
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     assert!(thread_updates.is_empty());
 
@@ -727,7 +726,7 @@ async fn test_read_receipt_from_store_used_as_latest_active() {
     let event_cache_store = MemoryStore::new();
     let server = MatrixMockServer::new().await;
 
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
@@ -785,7 +784,7 @@ async fn test_read_receipt_from_store_used_as_latest_active() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id.into(), thread_id).await.unwrap();
     let (_, mut thread_updates) = thread.subscribe().await.unwrap();
     let mut thread_info_updates = thread.subscribe_to_thread_info().await.unwrap();
 
@@ -825,7 +824,7 @@ async fn test_read_receipt_from_store_used_as_latest_active() {
 /// network.
 #[async_test]
 async fn test_compute_unread_counts_after_backfill_from_disk() {
-    let room_id = room_id!("!r");
+    let room_id = TestRoom::Default;
     let thread_id = event_id!("$t");
     let f = EventFactory::new().room(room_id).sender(User::Bob);
 
@@ -835,7 +834,7 @@ async fn test_compute_unread_counts_after_backfill_from_disk() {
     let event_cache_store = MemoryStore::new();
     event_cache_store
         .handle_linked_chunk_updates(
-            LinkedChunkId::Thread(room_id, thread_id),
+            LinkedChunkId::Thread(room_id.into(), thread_id),
             vec![
                 Update::NewItemsChunk { previous: None, new: ChunkIdentifier::new(0), next: None },
                 Update::PushItems {
@@ -895,7 +894,7 @@ async fn test_compute_unread_counts_after_backfill_from_disk() {
 
     let _ = server.sync_joined_room(&client, room_id).await;
     let (thread_event_cache, _drop_handles) =
-        client.event_cache().unwrap().thread(room_id, thread_id).await.unwrap();
+        client.event_cache().unwrap().thread(room_id.into(), thread_id).await.unwrap();
     let (initial_events, mut thread_cache_updates) = thread_event_cache.subscribe().await.unwrap();
 
     // Only the last chunk is loaded: $4 and $5. $1, $2 and $3 are in the store.
