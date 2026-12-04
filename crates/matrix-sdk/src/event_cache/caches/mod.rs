@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
 };
 
-use aggregator::EphemeralEvents;
+use aggregator::{Aggregation, EphemeralEvents};
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
@@ -332,17 +332,25 @@ impl Caches {
         // Deserialize ephemeral events and group their read receipts, in a
         // single pass.
         let EphemeralEvents {
-            room_read_receipts,
-            own_room_read_receipts,
-            thread_read_receipts,
-            own_thread_read_receipts,
+            read_receipts_for_room,
+            own_read_receipts_for_room,
+            read_receipts_for_threads,
+            own_read_receipts_for_threads,
+            read_receipts_for_all,
+            own_read_receipts_for_all,
         } = EphemeralEvents::from_sync(room.own_user_id(), original_ephemeral);
 
         // Room.
         {
+            let mut own_read_receipts = own_read_receipts_for_room;
+            own_read_receipts.extend(own_read_receipts_for_all.iter());
+
+            let mut read_receipts = read_receipts_for_room;
+            read_receipts.extend(read_receipts_for_all.iter());
+
             room.handle_joined_room_update(
                 original_timeline.clone(),
-                own_room_read_receipts,
+                &own_read_receipts,
                 account_data,
                 ambiguity_changes,
                 avatar_changes,
@@ -351,9 +359,11 @@ impl Caches {
 
             // Broadcast the read receipts, regardless of their user ids. These
             // will be later handled by other components, like the timeline.
-            if let Some(event) = room_read_receipts {
-                room.update_sender()
-                    .send(RoomEventCacheUpdate::AddReadReceiptEvent { event }, None);
+            if let Some(read_receipts_event) = read_receipts.into_inner() {
+                room.update_sender().send(
+                    RoomEventCacheUpdate::AddReadReceiptEvent { event: read_receipts_event },
+                    None,
+                );
             }
         }
 
@@ -372,7 +382,8 @@ impl Caches {
 
                 aggregator::aggregate_timeline_and_read_receipts_for_threads(
                     &original_timeline,
-                    own_thread_read_receipts,
+                    own_read_receipts_for_threads,
+                    &own_read_receipts_for_all,
                     all_states.threads(),
                     all_states.room(),
                     &internals.room_version_rules.redaction,
@@ -380,20 +391,22 @@ impl Caches {
                 .await?
             };
 
-            for (thread_id, (timeline, read_receipts)) in timeline_and_read_receipts_for_threads {
-                // Update the thread summary if and only if there are new
-                // events.
+            for (thread_id, Aggregation { timeline, own_read_receipts }) in
+                timeline_and_read_receipts_for_threads
+            {
                 let has_new_timeline_events = timeline.events.is_empty().not();
 
-                if has_new_timeline_events.not() && read_receipts.is_none() {
+                if has_new_timeline_events.not() && own_read_receipts.is_none() {
                     // There are no timeline or own read receipt updates, so
                     // there is nothing to do.
                     continue;
                 }
 
                 let thread = self.thread(thread_id).await?;
-                thread.handle_joined_room_update(timeline, read_receipts).await?;
+                thread.handle_joined_room_update(timeline, &own_read_receipts).await?;
 
+                // Update the thread summary if and only if there are new
+                // events.
                 if has_new_timeline_events {
                     let new_thread_summary = thread.update_thread_summary().await?;
 
@@ -402,17 +415,25 @@ impl Caches {
             }
 
             // Broadcast the thread read receipts unconditionally, after the
-            // timeline updates have been sent. A thread without a
-            // cache has no subscribers, so there is no need to
-            // create one.
-            if !thread_read_receipts.is_empty() {
+            // timeline updates have been sent. A thread without a cache has no
+            // subscribers, so there is no need to create one.
+            if read_receipts_for_threads.is_empty().not() {
                 let threads = self.threads.read().await;
 
-                for (thread_id, event) in thread_read_receipts {
+                for (thread_id, mut read_receipts) in read_receipts_for_threads {
+                    read_receipts.extend(read_receipts_for_all.iter());
+
+                    let Some(read_receipts_event) = read_receipts.into_inner() else {
+                        continue;
+                    };
+
                     if let Some(thread) = threads.get(&thread_id) {
-                        thread
-                            .update_sender()
-                            .send(ThreadEventCacheUpdate::AddReadReceiptEvent { event }, None);
+                        thread.update_sender().send(
+                            ThreadEventCacheUpdate::AddReadReceiptEvent {
+                                event: read_receipts_event,
+                            },
+                            None,
+                        );
                     }
                 }
             }
@@ -452,7 +473,8 @@ impl Caches {
             // Account data are not used by any cache.
             account_data: _,
 
-            // Extract the original timeline as it's going to be used by all caches.
+            // Extract the original timeline as it's going to be used by all
+            // caches.
             timeline: original_timeline,
 
             // Extract other data, only useful for the room cache.
@@ -487,7 +509,9 @@ impl Caches {
                 .await?
             };
 
-            for (thread_id, (timeline, _read_receipts)) in timeline_and_read_receipts_for_threads {
+            for (thread_id, Aggregation { timeline, own_read_receipts: _ }) in
+                timeline_and_read_receipts_for_threads
+            {
                 let thread = self.thread(thread_id).await?;
                 thread.handle_left_room_update(timeline).await?;
             }
