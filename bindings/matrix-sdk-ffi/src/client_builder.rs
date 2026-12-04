@@ -255,6 +255,9 @@ impl ClientBuilder {
     ///
     /// It disables the Event Cache and the Latest Events, see
     /// [`matrix_sdk::ClientBuilder::with_event_cache`].
+    ///
+    /// For a SQLite DB, it also sets it up with low memory constraints, see
+    /// [`crate::store::SqliteStoreBuilder::system_is_memory_constrained`].
     pub fn system_is_memory_constrained(self: Arc<Self>) -> Arc<Self> {
         let mut builder = unwrap_or_clone_arc(self);
         builder.system_is_memory_constrained = true;
@@ -486,8 +489,23 @@ impl ClientBuilder {
         let mut inner_builder = MatrixClient::builder()
             .cross_process_store_config(builder.cross_process_lock_config.into());
 
-        let (store_path, cache_path) = if let Some(store) = &builder.store {
-            match store.build()? {
+        let (store_path, cache_path) = if let Some(store_builder) = &builder.store {
+            let store = match store_builder {
+                #[cfg(feature = "sqlite")]
+                StoreBuilder::Sqlite(sqlite_config) => {
+                    // To avoid the case where the
+                    // `system_is_memory_constrained` fields between
+                    // `ClientBuilder` and `SqliteStoreBuilder` don't match,
+                    // we'll have the `ClientBuilder` one override the always
+                    // `false` by default value in `SqliteStoreBuilder` instead.
+                    let mut sqlite_config = sqlite_config.clone();
+                    sqlite_config.system_is_memory_constrained =
+                        builder.system_is_memory_constrained;
+                    StoreBuilder::Sqlite(sqlite_config).build()?
+                }
+                _ => store_builder.build()?,
+            };
+            match store {
                 #[cfg(feature = "sqlite")]
                 StoreBuilderOutcome::Sqlite { config, cache_path, store_path: data_path } => {
                     inner_builder = inner_builder
