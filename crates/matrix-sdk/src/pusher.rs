@@ -54,26 +54,14 @@ impl Pusher {
 // The http mocking library is not supported for wasm32
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use matrix_sdk_test::{async_test, test_json};
+    use matrix_sdk_test::async_test;
     use ruma::{
         api::client::push::{PusherIds, PusherInit, PusherKind},
         push::HttpPusherData,
     };
     use serde_json::json;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{body_partial_json, method, path},
-    };
 
-    use crate::test_utils::logged_in_client;
-
-    async fn mock_api(server: MockServer) {
-        Mock::given(method("POST"))
-            .and(path("_matrix/client/r0/pushers/set"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY))
-            .mount(&server)
-            .await;
-    }
+    use crate::test_utils::mocks::MatrixMockServer;
 
     fn dummy_pusher() -> PusherInit {
         PusherInit {
@@ -88,9 +76,10 @@ mod tests {
 
     #[async_test]
     async fn test_set_pusher() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        mock_api(server).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        server.mock_set_pusher().ok().expect(1).mount().await;
 
         let response = client.pusher().set(dummy_pusher().into(), false).await;
 
@@ -99,15 +88,15 @@ mod tests {
 
     #[async_test]
     async fn test_set_pusher_forwards_append_flag() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
 
-        Mock::given(method("POST"))
-            .and(path("_matrix/client/r0/pushers/set"))
-            .and(body_partial_json(json!({ "append": true })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY))
+        server
+            .mock_set_pusher()
+            .body_matches_partial_json(json!({ "append": true }))
+            .ok()
             .expect(1)
-            .mount(&server)
+            .mount()
             .await;
 
         let response = client.pusher().set(dummy_pusher().into(), true).await;
@@ -117,9 +106,10 @@ mod tests {
 
     #[async_test]
     async fn test_delete_pusher() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        mock_api(server).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        server.mock_set_pusher().ok().expect(1).mount().await;
 
         // prepare pusher ids
         let pusher_ids = PusherIds::new("pushKey".to_owned(), "app_id".to_owned());

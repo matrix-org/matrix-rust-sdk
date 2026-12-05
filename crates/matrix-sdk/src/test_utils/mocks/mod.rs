@@ -2084,6 +2084,12 @@ impl MatrixMockServer {
         )));
         self.mock_endpoint(mock, SetGlobalAccountDataEndpoint).expect_default_access_token()
     }
+
+    /// Creates a prebuilt mock for setting a pusher.
+    pub fn mock_set_pusher(&self) -> MockEndpoint<'_, SetPusherEndpoint> {
+        let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/pushers/set"));
+        self.mock_endpoint(mock, SetPusherEndpoint).expect_default_access_token()
+    }
 }
 
 /// A specification for a push rule ID.
@@ -6173,6 +6179,16 @@ impl<'a> MockEndpoint<'a, SetGlobalAccountDataEndpoint> {
         self.body_json(account_data.into())
     }
 
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for `POST /_matrix/client/v3/pushers/set`.
+pub struct SetPusherEndpoint;
+
+impl<'a> MockEndpoint<'a, SetPusherEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
         self.ok_empty_json()
