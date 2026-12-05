@@ -214,61 +214,15 @@ mod tests {
     use assert_matches::assert_matches;
     use eyeball_im::VectorDiff;
     use futures_util::StreamExt;
-    use matrix_sdk_test::{async_test, test_json};
-    use ruma::{
-        RoomAliasId, RoomId, directory::Filter, owned_server_name, room::JoinRuleKind, serde::Raw,
-    };
-    use serde_json::Value as JsonValue;
+    use matrix_sdk_test::async_test;
+    use ruma::{RoomAliasId, RoomId, owned_server_name, room::JoinRuleKind};
     use stream_assert::assert_pending;
-    use wiremock::{
-        Match, Mock, MockServer, Request, ResponseTemplate,
-        matchers::{method, path_regex},
-    };
 
     use crate::{
         Client,
         room_directory_search::{RoomDescription, RoomDirectorySearch},
-        test_utils::logged_in_client,
+        test_utils::mocks::{MatrixMockServer, PublicRoomsBody},
     };
-
-    struct RoomDirectorySearchMatcher {
-        next_token: Option<String>,
-        filter_term: Option<String>,
-        limit: u32,
-    }
-
-    impl Match for RoomDirectorySearchMatcher {
-        fn matches(&self, request: &Request) -> bool {
-            let Ok(body) = request.body_json::<Raw<JsonValue>>() else {
-                return false;
-            };
-
-            // The body's `since` field is set equal to the matcher's
-            // next_token.
-            if !body.get_field::<String>("since").is_ok_and(|s| s == self.next_token) {
-                return false;
-            }
-
-            if !body.get_field::<u32>("limit").is_ok_and(|s| s == Some(self.limit)) {
-                return false;
-            }
-
-            // The body's `filter` field has `generic_search_term` equal to the
-            // matcher's next_token.
-            if !body.get_field::<Filter>("filter").is_ok_and(|s| {
-                if self.filter_term.is_none() {
-                    s.is_none() || s.is_some_and(|s| s.generic_search_term.is_none())
-                } else {
-                    s.is_some_and(|s| s.generic_search_term == self.filter_term)
-                }
-            }) {
-                return false;
-            }
-
-            method("POST").matches(request)
-                && path_regex("/_matrix/client/../publicRooms").matches(request)
-        }
-    }
 
     fn get_first_page_description() -> RoomDescription {
         RoomDescription {
@@ -296,9 +250,9 @@ mod tests {
         }
     }
 
-    async fn new_server_and_client() -> (MockServer, Client) {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+    async fn new_server_and_client() -> (MatrixMockServer, Client) {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
         (server, client)
     }
 
@@ -307,9 +261,12 @@ mod tests {
         let (server, client) = new_server_and_client().await;
 
         let mut room_directory_search = RoomDirectorySearch::new(client);
-        Mock::given(RoomDirectorySearchMatcher { next_token: None, filter_term: None, limit: 1 })
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS))
-            .mount(&server)
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1))
+            .ok_default()
+            .expect(1)
+            .mount()
             .await;
 
         let via_server = owned_server_name!("some.server.org");
@@ -327,9 +284,12 @@ mod tests {
         let (server, client) = new_server_and_client().await;
 
         let mut room_directory_search = RoomDirectorySearch::new(client);
-        Mock::given(RoomDirectorySearchMatcher { next_token: None, filter_term: None, limit: 1 })
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS))
-            .mount(&server)
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1))
+            .ok_default()
+            .expect(1)
+            .mount()
             .await;
 
         room_directory_search.search(None, 1, None).await.unwrap();
@@ -338,16 +298,13 @@ mod tests {
         assert!(!room_directory_search.is_at_last_page());
         assert_eq!(room_directory_search.loaded_pages(), 1);
 
-        Mock::given(RoomDirectorySearchMatcher {
-            next_token: Some("p190q".into()),
-            filter_term: None,
-            limit: 1,
-        })
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS_FINAL_PAGE),
-        )
-        .mount(&server)
-        .await;
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1).since("p190q"))
+            .ok_final_page()
+            .expect(1)
+            .mount()
+            .await;
 
         room_directory_search.next_page().await.unwrap();
 
@@ -363,9 +320,12 @@ mod tests {
         let (server, client) = new_server_and_client().await;
 
         let mut room_directory_search = RoomDirectorySearch::new(client);
-        Mock::given(RoomDirectorySearchMatcher { next_token: None, filter_term: None, limit: 1 })
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(0))
+            .error_unrecognized()
+            .expect(1)
+            .mount()
             .await;
 
         assert!(room_directory_search.next_page().await.is_err());
@@ -382,9 +342,12 @@ mod tests {
         let (server, client) = new_server_and_client().await;
 
         let mut room_directory_search = RoomDirectorySearch::new(client);
-        Mock::given(RoomDirectorySearchMatcher { next_token: None, filter_term: None, limit: 1 })
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS))
-            .mount(&server)
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1))
+            .ok_default()
+            .expect(1)
+            .mount()
             .await;
 
         room_directory_search.search(None, 1, None).await.unwrap();
@@ -395,14 +358,13 @@ mod tests {
         assert_eq!(room_directory_search.loaded_pages(), 1);
         assert_pending!(stream);
 
-        Mock::given(RoomDirectorySearchMatcher {
-            next_token: Some("p190q".into()),
-            filter_term: None,
-            limit: 1,
-        })
-        .respond_with(ResponseTemplate::new(404))
-        .mount(&server)
-        .await;
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1).since("p190q"))
+            .error_unrecognized()
+            .expect(1)
+            .mount()
+            .await;
 
         assert!(room_directory_search.next_page().await.is_err());
         assert_eq!(results, vec![get_first_page_description()].into());
@@ -416,14 +378,13 @@ mod tests {
         let (server, client) = new_server_and_client().await;
 
         let mut room_directory_search = RoomDirectorySearch::new(client);
-        Mock::given(RoomDirectorySearchMatcher {
-            next_token: None,
-            filter_term: Some("bleecker.street".into()),
-            limit: 1,
-        })
-        .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS))
-        .mount(&server)
-        .await;
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1).filter_term("bleecker.street"))
+            .ok_default()
+            .expect(1)
+            .mount()
+            .await;
 
         room_directory_search.search(Some("bleecker.street".into()), 1, None).await.unwrap();
         let (initial_results, mut stream) = room_directory_search.results();
@@ -431,16 +392,13 @@ mod tests {
         assert!(!room_directory_search.is_at_last_page());
         assert_eq!(room_directory_search.loaded_pages(), 1);
 
-        Mock::given(RoomDirectorySearchMatcher {
-            next_token: Some("p190q".into()),
-            filter_term: Some("bleecker.street".into()),
-            limit: 1,
-        })
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS_FINAL_PAGE),
-        )
-        .mount(&server)
-        .await;
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1).filter_term("bleecker.street").since("p190q"))
+            .ok_final_page()
+            .expect(1)
+            .mount()
+            .await;
 
         room_directory_search.next_page().await.unwrap();
 
@@ -456,9 +414,12 @@ mod tests {
         let (server, client) = new_server_and_client().await;
 
         let mut room_directory_search = RoomDirectorySearch::new(client);
-        Mock::given(RoomDirectorySearchMatcher { next_token: None, filter_term: None, limit: 1 })
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS))
-            .mount(&server)
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1))
+            .ok_default()
+            .expect(1)
+            .mount()
             .await;
 
         room_directory_search.search(None, 1, None).await.unwrap();
@@ -467,14 +428,13 @@ mod tests {
         assert!(!room_directory_search.is_at_last_page());
         assert_eq!(room_directory_search.loaded_pages(), 1);
 
-        Mock::given(RoomDirectorySearchMatcher {
-            next_token: None,
-            filter_term: Some("bleecker.street".into()),
-            limit: 1,
-        })
-        .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::PUBLIC_ROOMS))
-        .mount(&server)
-        .await;
+        server
+            .mock_get_filtered_public_rooms()
+            .match_body(PublicRoomsBody::new(1).filter_term("bleecker.street"))
+            .ok_default()
+            .expect(1)
+            .mount()
+            .await;
 
         room_directory_search.search(Some("bleecker.street".into()), 1, None).await.unwrap();
 
