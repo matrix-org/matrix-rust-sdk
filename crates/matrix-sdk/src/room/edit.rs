@@ -372,7 +372,7 @@ mod tests {
     use std::{assert_matches, collections::BTreeMap};
 
     use matrix_sdk_base::deserialized_responses::TimelineEvent;
-    use matrix_sdk_test::{async_test, event_factory::EventFactory};
+    use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
     use ruma::{
         EventId, OwnedEventId, event_id,
         events::{
@@ -382,7 +382,7 @@ mod tests {
                 RoomMessageEventContentWithoutRelation,
             },
         },
-        owned_mxc_uri, owned_user_id, user_id,
+        owned_mxc_uri,
     };
     use strass::assert_let;
 
@@ -405,7 +405,7 @@ mod tests {
     #[async_test]
     async fn test_edit_state_event() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -417,8 +417,13 @@ mod tests {
         let new_content = RoomMessageEventContentWithoutRelation::text_plain("the edit");
 
         assert_matches!(
-            make_edit_event(cache, own_user_id, event_id, EditedContent::RoomMessage(new_content),)
-                .await,
+            make_edit_event(
+                cache,
+                own_user_id.into(),
+                event_id,
+                EditedContent::RoomMessage(new_content),
+            )
+            .await,
             Err(EditError::StateEvent)
         );
     }
@@ -432,15 +437,20 @@ mod tests {
 
         cache.events.insert(
             event_id.to_owned(),
-            f.text_msg("hi").event_id(event_id).sender(user_id!("@other:saucisse.bzh")).into(),
+            f.text_msg("hi").event_id(event_id).sender(User::Alice).into(),
         );
 
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
         let new_content = RoomMessageEventContentWithoutRelation::text_plain("the edit");
 
         assert_matches!(
-            make_edit_event(cache, own_user_id, event_id, EditedContent::RoomMessage(new_content),)
-                .await,
+            make_edit_event(
+                cache,
+                own_user_id.into(),
+                event_id,
+                EditedContent::RoomMessage(new_content),
+            )
+            .await,
             Err(EditError::NotAuthor)
         );
     }
@@ -448,7 +458,7 @@ mod tests {
     #[async_test]
     async fn test_make_edit_event_success() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -459,10 +469,14 @@ mod tests {
 
         let new_content = RoomMessageEventContentWithoutRelation::text_plain("the edit");
 
-        let edit_event =
-            make_edit_event(cache, own_user_id, event_id, EditedContent::RoomMessage(new_content))
-                .await
-                .unwrap();
+        let edit_event = make_edit_event(
+            cache,
+            own_user_id.into(),
+            event_id,
+            EditedContent::RoomMessage(new_content),
+        )
+        .await
+        .unwrap();
 
         assert_let!(AnyMessageLikeEventContent::RoomMessage(msg) = &edit_event);
         // This is the fallback text, for clients not supporting edits.
@@ -476,7 +490,7 @@ mod tests {
     #[async_test]
     async fn test_make_edit_caption_for_non_media_room_message() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -487,7 +501,7 @@ mod tests {
 
         let err = make_edit_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             event_id,
             EditedContent::MediaCaption {
                 caption: Some("yo".to_owned()),
@@ -506,7 +520,7 @@ mod tests {
     #[async_test]
     async fn test_add_caption_for_media() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let filename = "rickroll.gif";
 
@@ -522,7 +536,7 @@ mod tests {
 
         let edit_event = make_edit_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             event_id,
             EditedContent::MediaCaption {
                 caption: Some("Best joke ever".to_owned()),
@@ -550,7 +564,7 @@ mod tests {
     #[async_test]
     async fn test_remove_caption_for_media() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let filename = "rickroll.gif";
 
@@ -581,7 +595,7 @@ mod tests {
 
         let edit_event = make_edit_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             event_id,
             // Remove the caption by setting it to None.
             EditedContent::MediaCaption { caption: None, formatted_caption: None, mentions: None },
@@ -606,7 +620,7 @@ mod tests {
     #[async_test]
     async fn test_add_media_caption_mention() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let filename = "rickroll.gif";
 
@@ -633,12 +647,12 @@ mod tests {
         cache.events.insert(event_id.to_owned(), event);
 
         // Add an intentional mention in the caption.
-        let mentioned_user_id = owned_user_id!("@crepe:saucisse.bzh");
+        let mentioned_user_id = User::Alice;
         let edit_event = {
-            let mentions = Mentions::with_user_ids([mentioned_user_id.clone()]);
+            let mentions = Mentions::with_user_ids([mentioned_user_id.into()]);
             make_edit_event(
                 cache,
-                own_user_id,
+                own_user_id.into(),
                 event_id,
                 EditedContent::MediaCaption {
                     caption: None,
@@ -659,10 +673,7 @@ mod tests {
         // The raw event contains the mention.
         assert_let!(Some(mentions) = msg.mentions);
         assert!(!mentions.room);
-        assert_eq!(
-            mentions.user_ids.into_iter().collect::<Vec<_>>(),
-            vec![mentioned_user_id.clone()]
-        );
+        assert_eq!(mentions.user_ids.into_iter().collect::<Vec<_>>(), [mentioned_user_id]);
 
         assert_let!(Some(Relation::Replacement(repl)) = msg.relates_to);
         assert_let!(MessageType::Image(new_image) = repl.new_content.msgtype);
@@ -672,13 +683,13 @@ mod tests {
         // The replacement contains the mention.
         assert_let!(Some(mentions) = repl.new_content.mentions);
         assert!(!mentions.room);
-        assert_eq!(mentions.user_ids.into_iter().collect::<Vec<_>>(), vec![mentioned_user_id]);
+        assert_eq!(mentions.user_ids.into_iter().collect::<Vec<_>>(), [mentioned_user_id]);
     }
 
     #[test]
     fn test_update_media_caption_of_a_replacement() {
-        let crepe = owned_user_id!("@crepe:saucisse.bzh");
-        let galette = owned_user_id!("@galette:saucisse.bzh");
+        let alice = User::Alice;
+        let bob = User::Bob;
 
         // A pending media edit of an event which mentioned crepe already.
         let image = MessageType::Image(ImageMessageEventContent::plain(
@@ -686,17 +697,17 @@ mod tests {
             owned_mxc_uri!("mxc://sdk.rs/rickroll"),
         ));
         let mut content = RoomMessageEventContentWithoutRelation::new(image)
-            .add_mentions(Mentions::with_user_ids([crepe.clone()]))
+            .add_mentions(Mentions::with_user_ids([alice.into()]))
             .make_replacement(ReplacementMetadata::new(
                 event_id!("$1").to_owned(),
-                Some(Mentions::with_user_ids([crepe.clone()])),
+                Some(Mentions::with_user_ids([alice.into()])),
             ));
 
         assert!(update_media_caption(
             &mut content,
             Some("Best joke ever".to_owned()),
             None,
-            Some(Mentions::with_user_ids([crepe, galette.clone()]))
+            Some(Mentions::with_user_ids([alice.into(), bob.into()]))
         ));
 
         // The fallback reads like any other caption edit, and only the newly
@@ -705,7 +716,7 @@ mod tests {
         assert_eq!(image.filename(), "rickroll.gif");
         assert_eq!(image.caption(), Some("* Best joke ever"));
         assert_let!(Some(notified) = &content.mentions);
-        assert_eq!(notified.user_ids.iter().collect::<Vec<_>>(), [&galette]);
+        assert_eq!(notified.user_ids.iter().collect::<Vec<_>>(), [bob]);
 
         // The canonical content has the new caption, and mentions both users.
         assert_let!(Some(Relation::Replacement(repl)) = &content.relates_to);
@@ -721,14 +732,14 @@ mod tests {
     async fn test_make_edit_event_success_with_response() {
         let event_id = event_id!("$1");
         let resp_event_id = event_id!("$resp");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
 
         cache.events.insert(
             event_id.to_owned(),
-            f.text_msg("hi").event_id(event_id).sender(user_id!("@steb:saucisse.bzh")).into(),
+            f.text_msg("hi").event_id(event_id).sender(User::Alice).into(),
         );
 
         cache.events.insert(
@@ -744,7 +755,7 @@ mod tests {
 
         let edit_event = make_edit_event(
             cache,
-            own_user_id,
+            own_user_id.into(),
             resp_event_id,
             EditedContent::RoomMessage(new_content),
         )
@@ -760,7 +771,7 @@ mod tests {
         assert_eq!(repl.new_content.msgtype.body(), "uh i mean hi too");
     }
 
-    fn image_event_cache(event_id: &EventId, sender: &ruma::UserId) -> TestEventCache {
+    fn image_event_cache(event_id: &EventId, sender: User) -> TestEventCache {
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
         cache.events.insert(
@@ -776,17 +787,20 @@ mod tests {
     #[async_test]
     async fn test_validate_attachment_edit() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let cache = image_event_cache(event_id, own_user_id);
 
-        assert_matches!(validate_attachment_edit(cache, own_user_id, event_id).await, Ok(None));
+        assert_matches!(
+            validate_attachment_edit(cache, own_user_id.into(), event_id).await,
+            Ok(None)
+        );
     }
 
     #[async_test]
     async fn test_validate_attachment_edit_of_a_text_message() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -795,13 +809,16 @@ mod tests {
             f.text_msg("this is not a media").event_id(event_id).sender(own_user_id).into(),
         );
 
-        assert_matches!(validate_attachment_edit(cache, own_user_id, event_id).await, Ok(None));
+        assert_matches!(
+            validate_attachment_edit(cache, own_user_id.into(), event_id).await,
+            Ok(None)
+        );
     }
 
     #[async_test]
     async fn test_validate_attachment_edit_state_event() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -811,7 +828,7 @@ mod tests {
         );
 
         assert_matches!(
-            validate_attachment_edit(cache, own_user_id, event_id).await,
+            validate_attachment_edit(cache, own_user_id.into(), event_id).await,
             Err(EditError::StateEvent)
         );
     }
@@ -819,7 +836,7 @@ mod tests {
     #[async_test]
     async fn test_validate_attachment_edit_not_a_room_message() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
         let mut cache = TestEventCache::default();
         let f = EventFactory::new();
@@ -832,7 +849,7 @@ mod tests {
         );
 
         assert_matches!(
-            validate_attachment_edit(cache, own_user_id, event_id).await,
+            validate_attachment_edit(cache, own_user_id.into(), event_id).await,
             Err(EditError::IncompatibleEditType { .. })
         );
     }
@@ -840,12 +857,12 @@ mod tests {
     #[async_test]
     async fn test_validate_attachment_edit_other_user() {
         let event_id = event_id!("$1");
-        let own_user_id = user_id!("@me:saucisse.bzh");
+        let own_user_id = User::Default;
 
-        let cache = image_event_cache(event_id, user_id!("@other:saucisse.bzh"));
+        let cache = image_event_cache(event_id, User::Alice);
 
         assert_matches!(
-            validate_attachment_edit(cache, own_user_id, event_id).await,
+            validate_attachment_edit(cache, own_user_id.into(), event_id).await,
             Err(EditError::NotAuthor)
         );
     }
