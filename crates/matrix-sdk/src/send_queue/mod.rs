@@ -262,8 +262,9 @@ impl SendQueue {
 
                 Ok(SessionChange::UnknownToken(_)) => {}
 
-                // A missed `TokensRefreshed` would leave requests wedged for good, while
-                // a spurious unwedge only costs a retry that gets wedged again.
+                // A missed `TokensRefreshed` would leave requests wedged for
+                // good, while a spurious unwedge only costs a retry that gets
+                // wedged again.
                 Err(broadcast::error::RecvError::Lagged(num)) => {
                     warn!(num, "missed some session changes, unwedging just in case");
                     let Some(client) = client.get() else { break };
@@ -1133,7 +1134,8 @@ impl RoomSendQueue {
                         // we'll get the actual underlying error.
                         crate::Error::ConcurrentRequestFailed => true,
 
-                        // As of 2024-06-27, all other error types are considered unrecoverable.
+                        // As of 2024-06-27, all other error types are
+                        // considered unrecoverable.
                         _ => false,
                     };
 
@@ -3593,13 +3595,12 @@ mod tests {
         ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind,
         SerializableEventContent,
     };
-    use matrix_sdk_test::{JoinedRoomBuilder, SyncResponseBuilder, async_test};
+    use matrix_sdk_test::{JoinedRoomBuilder, SyncResponseBuilder, TestRoom, User, async_test};
     use ruma::{
         MilliSecondsSinceUnixEpoch, TransactionId, UInt,
         api::error::UnknownTokenErrorData,
         event_id,
         events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
-        room_id, user_id,
     };
     use strass::assert_let;
 
@@ -3609,7 +3610,7 @@ mod tests {
     };
     use crate::{
         SessionChange,
-        test_utils::{logged_in_client, mocks::MatrixMockServer},
+        test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
     };
 
     #[test]
@@ -3648,13 +3649,13 @@ mod tests {
     #[async_test]
     async fn test_client_no_cycle_with_send_queue() {
         for enabled in [true, false] {
-            let client = logged_in_client(None).await;
+            let client = MockClientBuilder::new(None).build().await;
             let weak_client = client.downgrade();
 
             {
                 let mut sync_response_builder = SyncResponseBuilder::new();
 
-                let room_id = room_id!("!a:b.c");
+                let room_id = TestRoom::Default;
 
                 // Make sure the client knows about the room.
                 client
@@ -3667,7 +3668,7 @@ mod tests {
                     .await
                     .unwrap();
 
-                let room = client.get_room(room_id).unwrap();
+                let room = client.get_room(room_id.into()).unwrap();
                 let q = room.send_queue();
 
                 let _watcher = q.subscribe().await;
@@ -3891,7 +3892,7 @@ mod tests {
     async fn test_request_wedged_by_a_rejected_token_is_unwedged_on_lag() {
         let mock = MatrixMockServer::new().await;
         let client = mock.client_builder().build().await;
-        let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+        let room = mock.sync_default_joined_room(&client).await;
 
         let q = room.send_queue();
         let (_, mut watch) = q.subscribe().await.unwrap();
@@ -3931,14 +3932,14 @@ mod tests {
         let event = build_timeline_event(
             event_id!("$123"),
             now,
-            user_id!("@bob:matrix.org"),
+            User::Bob.into(),
             "m.room.message",
             content,
         );
 
         assert_eq!(event["event_id"], "$123");
         assert_eq!(event["origin_server_ts"].as_u64(), Some(now.into()));
-        assert_eq!(event["sender"], "@bob:matrix.org");
+        assert_eq!(event["sender"], User::Bob);
         assert_eq!(event["type"], "m.room.message");
         assert_eq!(event["content"]["msgtype"], "m.text");
         assert_eq!(event["content"]["body"], "some text");
@@ -3951,7 +3952,7 @@ mod tests {
         let event = build_redaction_event(
             event_id!("$123"),
             now,
-            user_id!("@alice:matrix.org"),
+            User::Alice.into(),
             event_id!("$1234"),
             Some("reason"),
             false,
@@ -3959,7 +3960,7 @@ mod tests {
 
         assert_eq!(event["event_id"], "$123");
         assert_eq!(event["origin_server_ts"].as_u64(), Some(now.into()));
-        assert_eq!(event["sender"], "@alice:matrix.org");
+        assert_eq!(event["sender"], User::Alice);
         assert_eq!(event["type"], "m.room.redaction");
         assert_eq!(event["redacts"], "$1234");
         assert_eq!(event["content"]["reason"], "reason");
@@ -3972,7 +3973,7 @@ mod tests {
         let event = build_redaction_event(
             event_id!("$123"),
             now,
-            user_id!("@alice:matrix.org"),
+            User::Alice.into(),
             event_id!("$1234"),
             Some("reason"),
             true,
@@ -3980,7 +3981,7 @@ mod tests {
 
         assert_eq!(event["event_id"], "$123");
         assert_eq!(event["origin_server_ts"].as_u64(), Some(now.into()));
-        assert_eq!(event["sender"], "@alice:matrix.org");
+        assert_eq!(event["sender"], User::Alice);
         assert_eq!(event["type"], "m.room.redaction");
         assert_eq!(event["content"]["redacts"], "$1234");
         assert_eq!(event["content"]["reason"], "reason");
