@@ -127,7 +127,8 @@ mod keys {
     /// with SSSS.
     pub const RECOVERY_KEY_V1: &str = "recovery_key_v1";
 
-    /// Indexeddb key for the dehydrated device pickle key.
+    /// Indexeddb key for the dehydrated device pickle key, also known as the
+    /// dehydration key. The value is persisted, so it keeps the old name.
     pub const DEHYDRATION_PICKLE_KEY: &str = "dehydration_pickle_key";
 }
 
@@ -578,7 +579,7 @@ impl IndexeddbCryptoStore {
 
         let decryption_key_pickle = &changes.backup_decryption_key;
         let backup_version = &changes.backup_version;
-        let dehydration_pickle_key = &changes.dehydrated_device_pickle_key;
+        let dehydration_key = &changes.dehydrated_device_pickle_key;
 
         let mut core = indexeddb_changes.get(keys::CORE);
         if let Some(next_batch) = &changes.next_batch_token {
@@ -595,7 +596,7 @@ impl IndexeddbCryptoStore {
             );
         }
 
-        if let Some(i) = &dehydration_pickle_key {
+        if let Some(i) = &dehydration_key {
             core.put(
                 JsValue::from_str(keys::DEHYDRATION_PICKLE_KEY),
                 self.serializer.serialize_value(i)?,
