@@ -256,6 +256,8 @@ impl SqliteEventCacheStore {
 
         run_migrations(&conn, version).await?;
 
+        conn.wal_checkpoint().await;
+
         let cipher = match secret {
             Some(s) => Some(conn.get_or_create_store_cipher(s).await?),
             None => None,

@@ -201,6 +201,8 @@ impl SqliteCryptoStore {
 
         run_migrations(&store, version, None).await?;
 
+        store.write().await?.wal_checkpoint().await;
+
         Ok(store)
     }
 
