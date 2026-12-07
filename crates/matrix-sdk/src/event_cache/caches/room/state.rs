@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::iter::empty;
+use std::{iter::empty, mem};
 
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
@@ -102,6 +102,10 @@ pub struct RoomEventCacheState {
     /// we try to run backward pagination. We reset that upon clearing the
     /// timeline events.
     waited_for_initial_prev_token: bool,
+
+    /// Our sent events that sync hasn't returned yet, and that the last sync
+    /// missed.
+    send_queue_events_missed_by_sync: Vec<OwnedEventId>,
 
     /// A handle for subscribers.
     subscribers_handle: SubscribersHandle,
@@ -197,6 +201,7 @@ impl RoomEventCacheState {
             linked_chunk_update_sender,
             room_version_rules,
             waited_for_initial_prev_token: false,
+            send_queue_events_missed_by_sync: Vec::new(),
             subscribers_handle: Default::default(),
             back_pagination_queue,
         })
@@ -604,6 +609,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         )
         .await?;
 
+        let from_send_queue = events.iter().any(|event| event.from_send_queue);
+
         // Sync was faster than the send response: keep its copy, which is the
         // authoritative one.
         events.retain(|event| {
@@ -640,18 +647,54 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         // Our sent events that sync hasn't returned yet are replaced in place
         // below instead of being removed.
-        let send_queue_events =
+        let mut send_queue_events =
             if has_new_gap { Vec::new() } else { self.send_queue_events_after_last_gap() };
+
+        // A sync built before the send response may miss our sent events, but
+        // the next one can't, since syncs are handled one after the other. Stop
+        // waiting for the ones missed twice: sync won't return them, e.g. they
+        // were skipped by a gappy sync.
+        let mut missed_twice = Vec::new();
+
+        if !from_send_queue {
+            let missed_once = mem::take(&mut self.state.send_queue_events_missed_by_sync);
+
+            send_queue_events.retain(|(position, event_id)| {
+                if events.iter().any(|event| event.event_id() == Some(event_id)) {
+                    true
+                } else if missed_once.contains(event_id) {
+                    missed_twice.push(*position);
+                    false
+                } else {
+                    self.state.send_queue_events_missed_by_sync.push(event_id.clone());
+                    true
+                }
+            });
+
+            for position in &missed_twice {
+                let linked_chunk = &mut self.state.room_linked_chunk;
+                let mut event = linked_chunk
+                    .revents()
+                    .find_map(|(p, event)| (p == *position).then(|| event.clone()))
+                    .expect("a send queue event must exist at its position");
+
+                event.from_send_queue = false;
+                linked_chunk
+                    .replace_event_at(*position, event)
+                    .expect("a send queue event must exist at its position");
+            }
+        }
+
         let in_memory_duplicated_count = in_memory_duplicated_event_ids.len();
         in_memory_duplicated_event_ids
             .retain(|(event_id, _)| !send_queue_events.iter().any(|(_, id)| id == event_id));
         let syncs_send_queue_events =
             in_memory_duplicated_event_ids.len() != in_memory_duplicated_count;
 
-        if all_duplicates && !syncs_send_queue_events {
-            // No new events, none of our sent events returned by sync, and no
-            // gap (per the previous check), thus no need to change the room
-            // state. We're done!
+        if all_duplicates && !syncs_send_queue_events && missed_twice.is_empty() {
+            // No new events, none of our sent events returned or given up on,
+            // and no gap (per the previous check), thus no need to change the
+            // room state. We're done!
             //
             // We might have a new read receipt, though! If that's the case,
             // handle it for unread counts tracking.
