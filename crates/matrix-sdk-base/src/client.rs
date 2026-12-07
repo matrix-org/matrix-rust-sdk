@@ -838,7 +838,8 @@ impl BaseClient {
             room_updates.knocked.insert(room_id, knocked_room_update);
         }
 
-        let members_updates = processors::members_updates::collect(&context.state_changes);
+        let members_updates =
+            processors::members_updates::collect(&context.state_changes, &self.state_store).await;
 
         global_account_data_processor.apply(&mut context, &self.state_store).await;
 
@@ -1227,7 +1228,13 @@ impl BaseClient {
 
         let mut changes = StateChanges::default();
         changes.global_profiles.insert(own_user_id.clone(), update);
+
+        let members_updates =
+            processors::members_updates::collect(&changes, &self.state_store).await;
+
         self.state_store.save_changes_with_guard(&state_store_guard, &changes).await?;
+
+        processors::members_updates::send(members_updates, &self.state_store);
 
         self.notify_global_profile_updates(BTreeSet::from([own_user_id]), &state_store_guard)
     }
@@ -1259,7 +1266,13 @@ impl BaseClient {
             unavailable_global_profiles: unavailable_profiles,
             ..Default::default()
         };
+
+        let members_updates =
+            processors::members_updates::collect(&changes, &self.state_store).await;
+
         self.state_store.save_changes_with_guard(&state_store_guard, &changes).await?;
+
+        processors::members_updates::send(members_updates, &self.state_store);
 
         self.notify_global_profile_updates(user_ids, &state_store_guard)
     }

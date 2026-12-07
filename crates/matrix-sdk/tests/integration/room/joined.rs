@@ -17,8 +17,6 @@ use matrix_sdk_common::executor::spawn;
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory,
 };
-#[cfg(feature = "unstable-msc4536")]
-use ruma::profile::ProfileFieldValue;
 use ruma::{
     OwnedUserId, RoomVersionId, TransactionId,
     api::{
@@ -39,6 +37,8 @@ use ruma::{
     },
     int, mxc_uri, owned_event_id, thirdparty,
 };
+#[cfg(feature = "unstable-msc4536")]
+use ruma::{profile::ProfileFieldValue, room_id};
 use serde_json::json;
 use strass::assert_let;
 use stream_assert::assert_pending;
@@ -1398,6 +1398,64 @@ async fn test_room_member_updates_sender_on_power_levels_event() {
     assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: true } = next);
     assert_eq!(user_ids, BTreeSet::from([User::Bob.into()]));
     assert!(receiver.is_empty());
+}
+
+#[cfg(feature = "unstable-msc4536")]
+#[async_test]
+async fn test_room_member_updates_sender_on_global_profile_update() {
+    let server = MatrixMockServer::new().await;
+    server
+        .mock_versions()
+        .with_versions(vec!["v1.16"])
+        .with_profiles_sliding_sync_extension()
+        .with_query_profiles()
+        .ok()
+        .named("versions")
+        .mount()
+        .await;
+    let client = server.client_builder().no_server_versions().build().await;
+
+    let alice = User::Alice;
+    let bob = User::Bob;
+
+    // Given a room where Alice is joined, and another room where only Bob is,
+    // whose members updates are subscribed to.
+    let f = EventFactory::new().default_room();
+    let room = server
+        .sync_room(&client, JoinedRoomBuilder::default().add_state_event(f.member(alice)))
+        .await;
+
+    let other_room_id = room_id!("!other:example.org");
+    let f = EventFactory::new().room(other_room_id);
+    let other_room = server
+        .sync_room(&client, JoinedRoomBuilder::new(other_room_id).add_state_event(f.member(bob)))
+        .await;
+
+    let mut receiver = room.room_member_updates_sender.subscribe();
+    let other_receiver = other_room.room_member_updates_sender.subscribe();
+
+    server
+        .mock_query_profiles()
+        .expect_users(&[alice.into()])
+        .ok_with_profiles(vec![(
+            alice.into(),
+            vec![ProfileFieldValue::DisplayName("Alice".to_owned())],
+        )])
+        .mock_once()
+        .mount()
+        .await;
+
+    // When Alice's global profile is fetched.
+    room.fetch_missing_global_profiles_in_background().await.unwrap();
+
+    // Then the room she is in gets a partial update with her user ID.
+    let next = assert_recv_with_timeout!(receiver, 1000);
+    assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false } = next);
+    assert_eq!(user_ids, BTreeSet::from([alice.into()]));
+    assert!(receiver.is_empty());
+
+    // But the room she isn't in gets nothing.
+    assert!(other_receiver.is_empty());
 }
 
 #[async_test]
