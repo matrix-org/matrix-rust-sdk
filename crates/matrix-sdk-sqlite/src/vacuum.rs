@@ -295,9 +295,6 @@ fn write_compacted_copy_and_swap(
         .ok_or_else(|| Error::Compaction("the database path isn't valid UTF-8".to_owned()))?;
 
     let conn = rusqlite::Connection::open(db_path)?;
-    // Shorter than the default 5s: if another process holds a lock on the
-    // database, give up the compaction quickly rather than blocking the store
-    // for longer. It is tried again the next time.
     conn.busy_timeout(Duration::from_secs(2))?;
 
     ensure_enough_disk_space(&conn, db_path, available_disk_space)?;
