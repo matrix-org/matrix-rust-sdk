@@ -559,7 +559,7 @@ pub enum DehydratedDeviceEvent {
     Uploaded { device_id: String },
     /// The dehydrated device on the homeserver was deleted.
     Deleted,
-    /// A pickle key was cached in the local crypto store.
+    /// A dehydration key was cached in the local crypto store.
     KeyCached,
     /// Rehydration of a dehydrated device began.
     RehydrationStarted { device_id: String },
@@ -621,15 +621,15 @@ pub trait DehydratedDeviceEventListener: SyncOutsideWasm + SendOutsideWasm {
 /// Settings for [`Encryption::start_dehydrated_devices`].
 #[derive(uniffi::Record)]
 pub struct StartDehydratedDevicesSettings {
-    /// Force generation of a fresh random pickle key on start, replacing any
-    /// existing entry in Secret Storage and the local cache.
+    /// Force generation of a fresh random dehydration key on start, replacing
+    /// any existing entry in Secret Storage and the local cache.
     #[uniffi(default = false)]
     pub create_new_key: bool,
     /// Whether to attempt to rehydrate the existing dehydrated device, if any,
     /// before creating the next one.
     #[uniffi(default = true)]
     pub rehydrate: bool,
-    /// If `true`, the call becomes a no-op when no pickle key is cached
+    /// If `true`, the call becomes a no-op when no dehydration key is cached
     /// locally.
     #[uniffi(default = false)]
     pub only_if_key_cached: bool,
@@ -642,8 +642,8 @@ pub enum DehydratedDeviceError {
     /// The client is not logged in.
     #[error("the client is not logged in")]
     NotLoggedIn,
-    /// The supplied base64-encoded pickle key did not decode to 32 bytes.
-    #[error("the dehydrated-device pickle key must decode to 32 bytes of base64")]
+    /// The supplied base64-encoded dehydration key did not decode to 32 bytes.
+    #[error("the dehydration key must decode to 32 bytes of base64")]
     InvalidPickleKey,
     /// Opening Secret Storage with the supplied recovery key failed.
     #[error("could not open Secret Storage: {0}")]
@@ -662,7 +662,7 @@ impl From<dehydrated_devices::DehydratedDeviceError> for DehydratedDeviceError {
     }
 }
 
-fn decode_pickle_key(base64: &str) -> Result<DehydratedDeviceKey, DehydratedDeviceError> {
+fn decode_dehydration_key(base64: &str) -> Result<DehydratedDeviceKey, DehydratedDeviceError> {
     let bytes =
         vodozemac::base64_decode(base64).map_err(|_| DehydratedDeviceError::InvalidPickleKey)?;
     DehydratedDeviceKey::from_slice(&bytes).map_err(|_| DehydratedDeviceError::InvalidPickleKey)
@@ -1019,18 +1019,19 @@ impl Encryption {
         Ok(self.inner.dehydrated_devices().is_supported().await?)
     }
 
-    /// Build a fresh dehydrated device, encrypt it with the supplied pickle
-    /// key, and upload it to the homeserver. Returns the new device ID.
+    /// Build a fresh dehydrated device, encrypt it with the supplied
+    /// dehydration key, and upload it to the homeserver. Returns the new device
+    /// ID.
     ///
-    /// The pickle key is a 32-byte secret, base64 encoded. Callers are
-    /// responsible for storing the pickle key safely (typically in Secret
+    /// The dehydration key is a 32-byte secret, base64 encoded. Callers are
+    /// responsible for storing the dehydration key safely (typically in Secret
     /// Storage via [`Encryption::start_dehydrated_devices`]).
     pub async fn create_dehydrated_device(
         &self,
         display_name: Option<String>,
         pickle_key: String,
     ) -> Result<String, DehydratedDeviceError> {
-        let key = decode_pickle_key(&pickle_key)?;
+        let key = decode_dehydration_key(&pickle_key)?;
         let id = self.inner.dehydrated_devices().create(display_name.as_deref(), &key).await?;
         Ok(id.to_string())
     }
@@ -1043,7 +1044,7 @@ impl Encryption {
         &self,
         pickle_key: String,
     ) -> Result<bool, DehydratedDeviceError> {
-        let key = decode_pickle_key(&pickle_key)?;
+        let key = decode_dehydration_key(&pickle_key)?;
         Ok(self.inner.dehydrated_devices().rehydrate(&key).await?)
     }
 
@@ -1053,8 +1054,9 @@ impl Encryption {
         Ok(self.inner.dehydrated_devices().delete().await?)
     }
 
-    /// Start using dehydrated devices for this client, resolving the pickle key
-    /// through Secret Storage and scheduling weekly rotation.
+    /// Start using dehydrated devices for this client, resolving the
+    /// dehydration key through Secret Storage and scheduling weekly
+    /// rotation.
     ///
     /// The Rust-side copy of the recovery key is zeroized after Secret Storage
     /// has been unlocked; the caller keeps responsibility for the string it
