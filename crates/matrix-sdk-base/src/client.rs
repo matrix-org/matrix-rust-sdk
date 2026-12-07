@@ -13,12 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "unstable-msc4536")]
+use std::collections::BTreeMap;
 #[cfg(feature = "e2e-encryption")]
 use std::sync::Arc;
 #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
 use std::sync::Mutex as StdMutex;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     fmt,
     ops::Deref,
 };
@@ -745,9 +747,6 @@ impl BaseClient {
         let mut room_updates = RoomUpdates::default();
         let mut notifications = Default::default();
 
-        let mut updated_members_in_room: BTreeMap<OwnedRoomId, BTreeSet<OwnedUserId>> =
-            BTreeMap::new();
-
         #[cfg(feature = "e2e-encryption")]
         let e2ee_context = processors::e2ee::E2EE::new(
             olm_machine.as_ref(),
@@ -765,7 +764,6 @@ impl BaseClient {
                     &mut avatar_cache,
                 ),
                 joined_room,
-                &mut updated_members_in_room,
                 processors::notification::Notification::new(
                     &push_rules,
                     &mut notifications,
@@ -840,6 +838,8 @@ impl BaseClient {
             room_updates.knocked.insert(room_id, knocked_room_update);
         }
 
+        let members_updates = processors::members_updates::collect(&context.state_changes);
+
         global_account_data_processor.apply(&mut context, &self.state_store).await;
 
         context.state_changes.presence = response
@@ -878,12 +878,7 @@ impl BaseClient {
         // Save the new display name updates if any.
         processors::changes::save_only(context, &self.state_store, &state_store_guard).await?;
 
-        for (room_id, member_ids) in updated_members_in_room {
-            if let Some(room) = self.get_room(&room_id) {
-                let _ =
-                    room.room_member_updates_sender.send(RoomMembersUpdate::Partial(member_ids));
-            }
-        }
+        processors::members_updates::send(members_updates, &self.state_store);
 
         // Release the state store lock
         drop(state_store_guard);

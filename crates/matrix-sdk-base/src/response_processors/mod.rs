@@ -17,6 +17,7 @@ pub mod changes;
 #[cfg(feature = "e2e-encryption")]
 pub mod e2ee;
 pub mod ephemeral_events;
+pub mod members_updates;
 pub mod notification;
 pub mod profiles;
 pub mod room;
