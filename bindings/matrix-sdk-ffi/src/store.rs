@@ -243,13 +243,6 @@ mod sqlite {
                 sqlite_store_config = sqlite_store_config.journal_size_limit(limit);
             }
 
-            // Converting existing databases to incremental auto-vacuum rewrites
-            // each database file once, which is too costly for a
-            // memory constrained process, like a push notification
-            // process.
-            sqlite_store_config = sqlite_store_config
-                .convert_to_incremental_auto_vacuum(!self.system_is_memory_constrained);
-
             Ok(StoreBuilderOutcome::Sqlite {
                 config: sqlite_store_config,
                 store_path: data_path.to_owned(),
