@@ -506,8 +506,18 @@ pub(crate) struct MemberRoomInfo<'a> {
 pub enum RoomMembersUpdate {
     /// The whole list room members was reloaded.
     FullReload,
-    /// A few members were updated, their user ids are included.
-    Partial(BTreeSet<OwnedUserId>),
+    /// A subset of members may have changed.
+    Partial {
+        /// The user ids of the updated members.
+        ///
+        /// This is empty if only the power levels changed.
+        user_ids: BTreeSet<OwnedUserId>,
+        /// Whether the power levels of the room changed, which may change the
+        /// power level and role of any member, not only those in `user_ids`.
+        // A future direction may be to compute the members affected by the power
+        // levels change and add them to `user_ids`, but for now this is sufficient.
+        power_levels_changed: bool,
+    },
 }
 
 bitflags! {
