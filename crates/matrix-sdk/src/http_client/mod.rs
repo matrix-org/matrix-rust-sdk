@@ -485,45 +485,35 @@ mod tests {
     };
 
     use matrix_sdk_common::executor::spawn;
-    use matrix_sdk_test::{async_test, test_json};
-    use wiremock::{
-        Mock, Request, ResponseTemplate,
-        matchers::{method, path},
-    };
+    use matrix_sdk_test::async_test;
+    use wiremock::{Request, ResponseTemplate};
 
-    use crate::{
-        http_client::RequestConfig,
-        test_utils::{set_client_session, test_client_builder_with_server},
-    };
+    use crate::{http_client::RequestConfig, test_utils::mocks::MatrixMockServer};
 
     #[async_test]
     async fn test_ensure_concurrent_request_limit_is_observed() {
-        let (client_builder, server) = test_client_builder_with_server().await;
-        let client = client_builder
-            .request_config(RequestConfig::default().max_concurrent_requests(NonZeroUsize::new(5)))
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.request_config(
+                    RequestConfig::default().max_concurrent_requests(NonZeroUsize::new(5)),
+                )
+            })
             .build()
-            .await
-            .unwrap();
-
-        set_client_session(&client).await;
+            .await;
 
         let counter = Arc::new(AtomicU8::new(0));
         let inner_counter = counter.clone();
 
-        Mock::given(method("GET"))
-            .and(path("/_matrix/client/versions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::VERSIONS))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("_matrix/client/r0/account/whoami"))
+        server
+            .mock_who_am_i()
             .respond_with(move |_req: &Request| {
                 inner_counter.fetch_add(1, Ordering::SeqCst);
                 // we stall the requests
                 ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
             })
-            .mount(&server)
+            .mount()
             .await;
 
         let bg_task = spawn(async move {
@@ -543,31 +533,25 @@ mod tests {
 
     #[async_test]
     async fn test_ensure_no_max_concurrent_request_does_not_limit() {
-        let (client_builder, server) = test_client_builder_with_server().await;
-        let client = client_builder
-            .request_config(RequestConfig::default().max_concurrent_requests(None))
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.request_config(RequestConfig::default().max_concurrent_requests(None))
+            })
             .build()
-            .await
-            .unwrap();
-
-        set_client_session(&client).await;
+            .await;
 
         let counter = Arc::new(AtomicU8::new(0));
         let inner_counter = counter.clone();
 
-        Mock::given(method("GET"))
-            .and(path("/_matrix/client/versions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::VERSIONS))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("_matrix/client/r0/account/whoami"))
+        server
+            .mock_who_am_i()
             .respond_with(move |_req: &Request| {
                 inner_counter.fetch_add(1, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
             })
-            .mount(&server)
+            .mount()
             .await;
 
         let bg_task = spawn(async move {

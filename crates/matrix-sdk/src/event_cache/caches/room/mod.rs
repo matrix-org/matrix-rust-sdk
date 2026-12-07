@@ -523,7 +523,7 @@ mod tests {
         events::{relation::RelationType, room::message::RoomMessageEventContentWithoutRelation},
     };
 
-    use crate::test_utils::{client::MockClientBuilder, logged_in_client};
+    use crate::test_utils::client::MockClientBuilder;
 
     #[async_test]
     async fn test_find_event_by_id_with_edit_relation() {
@@ -632,7 +632,7 @@ mod tests {
         let associated_related_event =
             event_factory.reaction(related_id, "🤡").event_id(associated_related_id).into();
 
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
 
@@ -702,7 +702,7 @@ mod tests {
         let associated_related_event =
             event_factory.reaction(related_id, "👍").event_id(associated_related_id).into();
 
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
 

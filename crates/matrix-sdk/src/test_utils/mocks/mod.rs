@@ -71,7 +71,7 @@ use ruma::{
     serde::{JsonObject, Raw},
     time::Duration,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct as _};
 use serde_json::{Value, from_value, json};
 use tokio::sync::oneshot::{self, Receiver};
 use wiremock::{
@@ -2084,6 +2084,12 @@ impl MatrixMockServer {
         )));
         self.mock_endpoint(mock, SetGlobalAccountDataEndpoint).expect_default_access_token()
     }
+
+    /// Creates a prebuilt mock for setting a pusher.
+    pub fn mock_set_pusher(&self) -> MockEndpoint<'_, SetPusherEndpoint> {
+        let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/pushers/set"));
+        self.mock_endpoint(mock, SetPusherEndpoint).expect_default_access_token()
+    }
 }
 
 /// A specification for a push rule ID.
@@ -3848,6 +3854,11 @@ impl<'a> MockEndpoint<'a, RemoveRoomAliasEndpoint> {
 pub struct PublicRoomsEndpoint;
 
 impl<'a> MockEndpoint<'a, PublicRoomsEndpoint> {
+    /// Expect the body to match exactly the given parameters.
+    pub fn match_body(self, body: PublicRoomsBody) -> Self {
+        self.body_json(body)
+    }
+
     /// Returns a data endpoint for paginating the public room list.
     pub fn ok(
         self,
@@ -3894,9 +3905,66 @@ impl<'a> MockEndpoint<'a, PublicRoomsEndpoint> {
         })
     }
 
-    /// Returns an endpoint with a default successful response.
+    /// Returns an endpoint with a default successful response with a next batch
+    /// token.
     pub fn ok_default(self) -> MatrixMock<'a> {
         self.ok_json(&*test_json::PUBLIC_ROOMS)
+    }
+
+    /// Returns an endpoint with a default successful response with no next
+    /// batch token.
+    pub fn ok_final_page(self) -> MatrixMock<'a> {
+        self.ok_json(&*test_json::PUBLIC_ROOMS_FINAL_PAGE)
+    }
+}
+
+/// Simplified structure to match the body of the [`PublicRoomsEndpoint`].
+pub struct PublicRoomsBody {
+    since: Option<String>,
+    filter_term: Option<String>,
+    limit: u32,
+}
+
+impl PublicRoomsBody {
+    /// Construct a `PublicRoomsBody` with the given limit.
+    pub fn new(limit: u32) -> Self {
+        Self { since: None, filter_term: None, limit }
+    }
+
+    /// Set the `since` token of the `PublicRoomsBody`.
+    pub fn since(mut self, since: impl Into<String>) -> Self {
+        self.since = Some(since.into());
+        self
+    }
+
+    /// Set the `filter_term` of the `PublicRoomsBody`.
+    pub fn filter_term(mut self, term: impl Into<String>) -> Self {
+        self.filter_term = Some(term.into());
+        self
+    }
+}
+
+impl Serialize for PublicRoomsBody {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Self { since, filter_term, limit } = self;
+
+        let len = 1 + since.is_some() as usize + filter_term.is_some() as usize;
+        let mut s = serializer.serialize_struct("PublicRoomsBody", len)?;
+
+        if let Some(since) = since {
+            s.serialize_field("since", since)?;
+        }
+
+        if let Some(filter_term) = filter_term {
+            s.serialize_field("filter", &json!({ "generic_search_term": filter_term }))?;
+        }
+
+        s.serialize_field("limit", limit)?;
+
+        s.end()
     }
 }
 
@@ -6173,6 +6241,16 @@ impl<'a> MockEndpoint<'a, SetGlobalAccountDataEndpoint> {
         self.body_json(account_data.into())
     }
 
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for `POST /_matrix/client/v3/pushers/set`.
+pub struct SetPusherEndpoint;
+
+impl<'a> MockEndpoint<'a, SetPusherEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
         self.ok_empty_json()

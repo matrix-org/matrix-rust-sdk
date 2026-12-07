@@ -726,7 +726,7 @@ where
 #[cfg(test)]
 mod tests {
     use matrix_sdk_test::{
-        InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, async_test,
+        InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, User, async_test,
         event_factory::{EventFactory, PreviousMembership},
     };
     use serde::Serialize;
@@ -758,22 +758,16 @@ mod tests {
         },
         mxc_uri,
         room::JoinRule,
-        room_id,
         serde::Raw,
-        user_id,
     };
     use serde_json::json;
     use strass::assert_let;
 
-    use crate::{
-        Client, Room,
-        event_handler::Ctx,
-        test_utils::{logged_in_client, no_retry_test_client},
-    };
+    use crate::{Client, Room, event_handler::Ctx, test_utils::client::MockClientBuilder};
 
     static MEMBER_EVENT: LazyLock<Raw<AnySyncTimelineEvent>> = LazyLock::new(|| {
         EventFactory::new()
-            .member(user_id!("@example:localhost"))
+            .member(User::Default)
             .membership(MembershipState::Join)
             .display_name("example")
             .event_id(event_id!("$151800140517rfvjc:localhost"))
@@ -783,7 +777,7 @@ mod tests {
 
     #[async_test]
     async fn test_add_event_handler() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         let member_count = Arc::new(AtomicU8::new(0));
         let typing_count = Arc::new(AtomicU8::new(0));
@@ -815,32 +809,26 @@ mod tests {
             }
         });
 
-        let f = EventFactory::new().sender(user_id!("@example:localhost"));
+        let f = EventFactory::new().sender(User::Default);
         let response = SyncResponseBuilder::default()
             .add_joined_room(
                 JoinedRoomBuilder::default()
                     .add_timeline_event(MEMBER_EVENT.clone())
-                    .add_typing(
-                        f.typing(vec![user_id!("@alice:matrix.org"), user_id!("@bob:example.com")]),
-                    )
+                    .add_typing(f.typing([User::Alice, User::Bob]))
                     .add_state_event(f.power_levels()),
             )
-            .add_invited_room(
-                InvitedRoomBuilder::new(room_id!("!test_invited:example.org")).add_state_event({
-                    let bob = user_id!("@bob:example.org");
-                    EventFactory::new()
-                        .sender(user_id!("@example:example.org"))
-                        .member(user_id!("@alice:example.org"))
-                        .membership(MembershipState::Invite)
-                        .display_name("Alice")
-                        .avatar_url(mxc_uri!("mxc://example.org/SEsfnsuifSDFSSEF"))
-                        .age(1234_i32)
-                        .invite_room_state(vec![
-                            Raw::from(f.room_name("Example Room").sender(bob)),
-                            Raw::from(f.room_join_rules(JoinRule::Invite).sender(bob)),
-                        ])
-                }),
-            )
+            .add_invited_room(InvitedRoomBuilder::new(TestRoom::Invited).add_state_event({
+                let bob = User::Bob;
+                f.member(User::Alice)
+                    .membership(MembershipState::Invite)
+                    .display_name("Alice")
+                    .avatar_url(mxc_uri!("mxc://example.org/SEsfnsuifSDFSSEF"))
+                    .age(1234_i32)
+                    .invite_room_state([
+                        Raw::from(f.room_name("Example Room").sender(bob)),
+                        Raw::from(f.room_join_rules(JoinRule::Invite).sender(bob)),
+                    ])
+            }))
             .build_sync_response();
         client.process_sync(response).await?;
 
@@ -854,7 +842,7 @@ mod tests {
 
     #[async_test]
     async fn test_add_to_device_event_handler() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         let captured_event: Arc<Mutex<Option<AnyToDeviceEvent>>> = Arc::new(Mutex::new(None));
         let captured_info: Arc<Mutex<Option<EncryptionInfo>>> = Arc::new(Mutex::new(None));
@@ -873,7 +861,7 @@ mod tests {
 
         let response = SyncResponseBuilder::default()
             .add_to_device_event(json!({
-              "sender": "@alice:example.com",
+              "sender": User::Alice,
               "type": "m.custom.to.device.type",
               "content": {
                 "a": "test",
@@ -892,23 +880,23 @@ mod tests {
 
     #[async_test]
     async fn test_add_room_event_handler() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
-        let room_id_a = room_id!("!foo:example.org");
-        let room_id_b = room_id!("!bar:matrix.org");
+        let room_id_a = TestRoom::Default;
+        let room_id_b = TestRoom::Other;
 
         let member_count = Arc::new(AtomicU8::new(0));
         let power_levels_count = Arc::new(AtomicU8::new(0));
 
         // Room event handlers for member events in both rooms
-        client.add_room_event_handler(room_id_a, {
+        client.add_room_event_handler(room_id_a.into(), {
             let member_count = member_count.clone();
             move |_ev: OriginalSyncRoomMemberEvent, _room: Room| {
                 member_count.fetch_add(1, SeqCst);
                 future::ready(())
             }
         });
-        client.add_room_event_handler(room_id_b, {
+        client.add_room_event_handler(room_id_b.into(), {
             let member_count = member_count.clone();
             move |_ev: OriginalSyncRoomMemberEvent, _room: Room| {
                 member_count.fetch_add(1, SeqCst);
@@ -917,7 +905,7 @@ mod tests {
         });
 
         // Power levels event handlers for member events in room A
-        client.add_room_event_handler(room_id_a, {
+        client.add_room_event_handler(room_id_a.into(), {
             let power_levels_count = power_levels_count.clone();
             move |_ev: OriginalSyncRoomPowerLevelsEvent, _client: Client, _room: Room| {
                 power_levels_count.fetch_add(1, SeqCst);
@@ -927,7 +915,7 @@ mod tests {
 
         // Room name event handler for room name events in room B
         client.add_room_event_handler(
-            room_id_b,
+            room_id_b.into(),
             // lint is buggy: rustc wants the explicit conversion from ! to ()
             // here, but clippy thinks it's useless.
             #[allow(clippy::unused_unit)]
@@ -936,7 +924,7 @@ mod tests {
             },
         );
 
-        let f = EventFactory::new().sender(user_id!("@example:localhost"));
+        let f = EventFactory::new().sender(User::Default);
         let response = SyncResponseBuilder::default()
             .add_joined_room(
                 JoinedRoomBuilder::new(room_id_a)
@@ -960,7 +948,7 @@ mod tests {
 
     #[async_test]
     async fn test_add_event_handler_with_tuples() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         client.add_event_handler(
             |_ev: OriginalSyncRoomMemberEvent, (_room, _client): (Room, Client)| future::ready(()),
@@ -973,7 +961,7 @@ mod tests {
 
     #[async_test]
     async fn test_remove_event_handler() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         let member_count = Arc::new(AtomicU8::new(0));
 
@@ -1026,7 +1014,7 @@ mod tests {
 
     #[async_test]
     async fn test_event_handler_drop_guard() {
-        let client = no_retry_test_client(None).await;
+        let client = MockClientBuilder::new(None).unlogged().build().await;
 
         let handle = client.add_event_handler(|_ev: OriginalSyncRoomMemberEvent| async {});
         assert_eq!(client.inner.event_handlers.len(), 1);
@@ -1045,7 +1033,7 @@ mod tests {
         // This used to not work because we were requiring `Send` of event
         // handler futures even on WASM, where practically all futures that do
         // I/O aren't.
-        let client = no_retry_test_client(None).await;
+        let client = MockClientBuilder::new(None).unlogged().build().await;
 
         client.add_event_handler(|_ev: OriginalSyncRoomMemberEvent, client: Client| async move {
             // All of Client's async methods that do network requests (and
@@ -1062,7 +1050,7 @@ mod tests {
 
     #[async_test]
     async fn test_raw_event_handler() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
         let counter = Arc::new(AtomicU8::new(0));
         client.add_event_handler_context(counter.clone());
         client.add_event_handler(
@@ -1082,7 +1070,7 @@ mod tests {
 
     #[async_test]
     async fn test_enum_event_handler() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
         let counter = Arc::new(AtomicU8::new(0));
         client.add_event_handler_context(counter.clone());
         client.add_event_handler(
@@ -1102,10 +1090,10 @@ mod tests {
 
     #[async_test]
     async fn test_observe_events() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
-        let room_id_0 = room_id!("!r0.matrix.org");
-        let room_id_1 = room_id!("!r1.matrix.org");
+        let room_id_0 = TestRoom::Default;
+        let room_id_1 = TestRoom::Other;
 
         let observable = client.observe_events::<OriginalSyncRoomNameEvent, Room>();
 
@@ -1113,7 +1101,7 @@ mod tests {
 
         assert_pending!(subscriber);
 
-        let f = EventFactory::new().sender(user_id!("@mnt_io:matrix.org"));
+        let f = EventFactory::new().sender(User::Alice);
         let mut response_builder = SyncResponseBuilder::new();
         let response = response_builder
             .add_joined_room(
@@ -1125,7 +1113,7 @@ mod tests {
 
         let (room_name, room) = assert_ready!(subscriber);
 
-        assert_eq!(room_name.event_id.as_str(), "$ev0");
+        assert_eq!(room_name.event_id, "$ev0");
         assert_eq!(room.room_id(), room_id_0);
         assert_eq!(room.name().unwrap(), "Name 0");
 
@@ -1141,7 +1129,7 @@ mod tests {
 
         let (room_name, room) = assert_ready!(subscriber);
 
-        assert_eq!(room_name.event_id.as_str(), "$ev1");
+        assert_eq!(room_name.event_id, "$ev1");
         assert_eq!(room.room_id(), room_id_1);
         assert_eq!(room.name().unwrap(), "Name 1");
 
@@ -1155,18 +1143,18 @@ mod tests {
 
     #[async_test]
     async fn test_observe_room_events() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
-        let room_id = room_id!("!r0.matrix.org");
+        let room_id = TestRoom::Default;
 
         let observable_for_room =
-            client.observe_room_events::<OriginalSyncRoomNameEvent, (Room, Client)>(room_id);
+            client.observe_room_events::<OriginalSyncRoomNameEvent, (Room, Client)>(room_id.into());
 
         let mut subscriber_for_room = observable_for_room.subscribe();
 
         assert_pending!(subscriber_for_room);
 
-        let f = EventFactory::new().sender(user_id!("@mnt_io:matrix.org"));
+        let f = EventFactory::new().sender(User::Alice);
         let mut response_builder = SyncResponseBuilder::new();
         let response = response_builder
             .add_joined_room(
@@ -1178,7 +1166,7 @@ mod tests {
 
         let (room_name, (room, _client)) = assert_ready!(subscriber_for_room);
 
-        assert_eq!(room_name.event_id.as_str(), "$ev0");
+        assert_eq!(room_name.event_id, "$ev0");
         assert_eq!(room.name().unwrap(), "Name 0");
 
         assert_pending!(subscriber_for_room);
@@ -1193,7 +1181,7 @@ mod tests {
 
         let (room_name, (room, _client)) = assert_ready!(subscriber_for_room);
 
-        assert_eq!(room_name.event_id.as_str(), "$ev1");
+        assert_eq!(room_name.event_id, "$ev1");
         assert_eq!(room.name().unwrap(), "Name 1");
 
         assert_pending!(subscriber_for_room);
@@ -1206,18 +1194,18 @@ mod tests {
 
     #[async_test]
     async fn test_observe_several_room_events() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
-        let room_id = room_id!("!r0.matrix.org");
+        let room_id = TestRoom::Default;
 
         let observable_for_room =
-            client.observe_room_events::<OriginalSyncRoomNameEvent, (Room, Client)>(room_id);
+            client.observe_room_events::<OriginalSyncRoomNameEvent, (Room, Client)>(room_id.into());
 
         let mut subscriber_for_room = observable_for_room.subscribe();
 
         assert_pending!(subscriber_for_room);
 
-        let f = EventFactory::new().sender(user_id!("@mnt_io:matrix.org"));
+        let f = EventFactory::new().sender(User::Alice);
         let mut response_builder = SyncResponseBuilder::new();
         let response = response_builder
             .add_joined_room(
@@ -1232,7 +1220,7 @@ mod tests {
         let (room_name, (room, _client)) = assert_ready!(subscriber_for_room);
 
         // Check we only get notified about the latest received event
-        assert_eq!(room_name.event_id.as_str(), "$ev2");
+        assert_eq!(room_name.event_id, "$ev2");
         assert_eq!(room.name().unwrap(), "Name 2");
 
         assert_pending!(subscriber_for_room);
@@ -1245,7 +1233,7 @@ mod tests {
 
     #[async_test]
     async fn test_observe_events_with_type_prefix() -> crate::Result<()> {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         let observable = client.observe_events::<SecretStorageKeyEvent, ()>();
 
@@ -1296,10 +1284,11 @@ mod tests {
             key_id: String,
         }
 
-        let room_id = room_id!("!r0.matrix.org");
-        let client = logged_in_client(None).await;
+        let room_id = TestRoom::Default;
+        let client = MockClientBuilder::new(None).build().await;
 
-        let observable = client.observe_room_events::<AccountDataWithPrefixEvent, Room>(room_id);
+        let observable =
+            client.observe_room_events::<AccountDataWithPrefixEvent, Room>(room_id.into());
 
         let mut subscriber = observable.subscribe();
 
