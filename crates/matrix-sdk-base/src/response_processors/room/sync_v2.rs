@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use ruma::{
-    OwnedRoomId, OwnedUserId, RoomId, UserId,
+    RoomId, UserId,
     api::client::sync::sync_events::v3::{
         InvitedRoom, JoinedRoom, KnockedRoom, LeftRoom, State as RumaState,
     },
@@ -39,7 +39,6 @@ pub async fn update_joined_room(
     context: &mut Context,
     room_creation_data: RoomCreationData<'_>,
     joined_room: JoinedRoom,
-    updated_members_in_room: &mut BTreeMap<OwnedRoomId, BTreeSet<OwnedUserId>>,
     notification: notification::Notification<'_>,
     #[cfg(feature = "e2e-encryption")] e2ee: &e2ee::E2EE<'_>,
 ) -> Result<JoinedRoomUpdate> {
@@ -123,8 +122,6 @@ pub async fn update_joined_room(
         state_store,
     )
     .await?;
-
-    updated_members_in_room.insert(room_id.to_owned(), new_user_ids);
 
     let notification_count = joined_room.unread_notifications.into();
     room_info.update_notification_count(notification_count);

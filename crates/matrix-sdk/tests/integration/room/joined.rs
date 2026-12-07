@@ -1299,6 +1299,63 @@ async fn test_room_member_updates_sender_on_partial_members_update() {
 }
 
 #[async_test]
+async fn test_room_member_updates_sender_on_any_member_event() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let f = EventFactory::new().default_room();
+
+    // Given a room where Alice is joined, whose members updates are subscribed
+    // to.
+    let room = server
+        .sync_room(&client, JoinedRoomBuilder::default().add_state_event(f.member(User::Alice)))
+        .await;
+
+    let mut receiver = room.room_member_updates_sender.subscribe();
+    assert!(receiver.is_empty());
+
+    // When Alice changes her display name.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_event(f.member(User::Alice).display_name("Alice")),
+        )
+        .await;
+
+    // Then a partial update with her user ID is sent.
+    let next = assert_recv_with_timeout!(receiver, 100);
+    assert_let!(RoomMembersUpdate::Partial(user_ids) = next);
+    assert_eq!(user_ids, BTreeSet::from([User::Alice.into()]));
+    assert!(receiver.is_empty());
+
+    // When Alice leaves.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_event(f.member(User::Alice).membership(MembershipState::Leave)),
+        )
+        .await;
+
+    // Then a partial update with her user ID is sent.
+    let next = assert_recv_with_timeout!(receiver, 100);
+    assert_let!(RoomMembersUpdate::Partial(user_ids) = next);
+    assert_eq!(user_ids, BTreeSet::from([User::Alice.into()]));
+    assert!(receiver.is_empty());
+
+    // When a sync contains no member events.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_timeline_event(f.text_msg("hi").sender(User::Bob)),
+        )
+        .await;
+
+    // Then nothing is sent.
+    assert!(receiver.is_empty());
+}
+
+#[async_test]
 async fn test_report_room() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().server_versions(vec![MatrixVersion::V1_13]).build().await;

@@ -186,6 +186,8 @@ impl BaseClient {
             }
         }
 
+        let members_updates = processors::members_updates::collect(&context.state_changes);
+
         // Handle read receipts and typing notifications independently of the
         // rooms: these both live in a different subsection of the server's
         // response, so they may exist without any update for the associated
@@ -266,6 +268,8 @@ impl BaseClient {
         // Save the new display name updates if any.
         processors::changes::save_only(context, &self.state_store, state_store_guard).await?;
 
+        processors::members_updates::send(members_updates, &self.state_store);
+
         Ok(SyncResponse {
             rooms: room_updates,
             notifications,
@@ -314,7 +318,7 @@ impl BaseClient {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
 
     use assert_matches::assert_matches;
     use matrix_sdk_test::async_test;
@@ -349,7 +353,7 @@ mod tests {
     use super::http;
     use crate::{
         BaseClient, DmRoomDefinition, EncryptionState, RequestedRequiredStates,
-        RoomInfoNotableUpdate, RoomState, SessionMeta,
+        RoomInfoNotableUpdate, RoomMembersUpdate, RoomState, SessionMeta,
         client::ThreadingSupport,
         room::{RoomHero, RoomInfoNotableUpdateReasons},
         store::{RoomLoadSettings, StoreConfig},
@@ -1131,6 +1135,80 @@ mod tests {
         assert!(sync_resp.rooms.left.contains_key(room_id));
         assert!(!sync_resp.rooms.invited.contains_key(room_id));
         assert!(!sync_resp.rooms.knocked.contains_key(room_id));
+    }
+
+    #[async_test]
+    async fn test_members_updates_from_membership_event() {
+        // Given a logged-in client in a room whose members updates are
+        // subscribed to.
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let user_id = user_id!("@u:e.uk");
+        let other_user_id = user_id!("@o:e.uk");
+        update_room_membership(&client, room_id, user_id, MembershipState::Join).await;
+
+        let mut receiver = client.get_room(room_id).unwrap().room_member_updates_sender.subscribe();
+
+        // When another user joins.
+        update_room_membership(&client, room_id, other_user_id, MembershipState::Join).await;
+
+        // Then a partial update with their user ID is sent.
+        assert_matches!(receiver.try_recv(), Ok(RoomMembersUpdate::Partial(user_ids)) => {
+            assert_eq!(user_ids, BTreeSet::from([other_user_id.to_owned()]));
+        });
+        assert!(receiver.is_empty());
+
+        // When the other user changes their display name.
+        let mut room = http::response::Room::new();
+        room.required_state.push(make_state_event(
+            other_user_id,
+            other_user_id.as_str(),
+            assign!(RoomMemberEventContent::new(MembershipState::Join), {
+                displayname: Some("Other".to_owned()),
+            }),
+            None,
+        ));
+        let response = response_with_room(room_id, room);
+        client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        // Then a partial update with their user ID is sent.
+        assert_matches!(receiver.try_recv(), Ok(RoomMembersUpdate::Partial(user_ids)) => {
+            assert_eq!(user_ids, BTreeSet::from([other_user_id.to_owned()]));
+        });
+        assert!(receiver.is_empty());
+
+        // And the new display name can already be read from the store.
+        let member =
+            client.get_room(room_id).unwrap().get_member(other_user_id).await.unwrap().unwrap();
+        assert_eq!(member.display_name(), Some("Other"));
+
+        // When the room is updated without any member events.
+        let mut room = http::response::Room::new();
+        room.required_state.push(make_state_event(
+            user_id,
+            "",
+            RoomNameEventContent::new("Room".to_owned()),
+            None,
+        ));
+        let response = response_with_room(room_id, room);
+        client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        // Then nothing is sent.
+        assert!(receiver.is_empty());
     }
 
     #[async_test]
