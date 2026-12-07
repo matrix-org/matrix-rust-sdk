@@ -1449,29 +1449,25 @@ mod timed_tests {
         sync_events(&room_event_cache, vec![theirs("$x")]).await;
 
         // The send queue eagerly inserts our sent events.
-        for id in ["$a", "$b", "$d"] {
-            room_event_cache.insert_sent_event_from_send_queue(ours(id)).await.unwrap();
-        }
+        room_event_cache.insert_sent_event_from_send_queue(ours("$a")).await.unwrap();
 
         // A new event sent right before `$a` goes before it.
         sync_events(&room_event_cache, vec![theirs("$m"), ours("$a")]).await;
-        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$b", "$d"]);
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a"]);
+
+        for id in ["$b", "$d"] {
+            room_event_cache.insert_sent_event_from_send_queue(ours(id)).await.unwrap();
+        }
 
         // A new event sent right after `$b` goes before `$d`, not synced yet.
         sync_events(&room_event_cache, vec![ours("$b"), theirs("$c")]).await;
         assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$b", "$c", "$d"]);
 
-        // A new event without any of our sent events goes before `$d` too.
-        sync_events(&room_event_cache, vec![theirs("$n")]).await;
-        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$b", "$c", "$n", "$d"]);
-
-        // `$d` is synced, and new events go to the back again.
-        sync_events(&room_event_cache, vec![ours("$d"), theirs("$o")]).await;
-        sync_events(&room_event_cache, vec![theirs("$p")]).await;
-        assert_eq!(
-            event_ids(&room_event_cache).await,
-            ["$x", "$m", "$a", "$b", "$c", "$n", "$d", "$o", "$p"]
-        );
+        // `$d` is synced along with an event we already had, and new events go
+        // to the back again.
+        sync_events(&room_event_cache, vec![theirs("$c"), ours("$d")]).await;
+        sync_events(&room_event_cache, vec![theirs("$o")]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$b", "$c", "$d", "$o"]);
     }
 
     #[async_test]
@@ -1489,6 +1485,9 @@ mod timed_tests {
         let ev_a = f.text_msg("a").sender(&own_user_id).event_id(event_id!("$a")).into_event();
         let ev_y = f.text_msg("y").sender(User::Alice).event_id(event_id!("$y")).into_event();
         let ev_w = f.text_msg("w").sender(User::Alice).event_id(event_id!("$w")).into_event();
+        let ev_b = f.text_msg("b").sender(&own_user_id).event_id(event_id!("$b")).into_event();
+        let ev_v = f.text_msg("v").sender(User::Alice).event_id(event_id!("$v")).into_event();
+        let ev_u = f.text_msg("u").sender(User::Alice).event_id(event_id!("$u")).into_event();
 
         sync_events(&room_event_cache, vec![ev_x]).await;
         room_event_cache.insert_sent_event_from_send_queue(ev_a).await.unwrap();
@@ -1508,6 +1507,16 @@ mod timed_tests {
         // `$a` is before the gap: new events don't go before it anymore.
         sync_events(&room_event_cache, vec![ev_w]).await;
         assert_eq!(event_ids(&room_event_cache).await, ["$y", "$w"]);
+
+        // The gappy sync skipped `$b` too, but its send response arrives after
+        // it: sync never returns it either.
+        room_event_cache.insert_sent_event_from_send_queue(ev_b).await.unwrap();
+
+        // A sync built before the send response may miss `$b`, but the next one
+        // would have returned it: new events go to the back again.
+        sync_events(&room_event_cache, vec![ev_v]).await;
+        sync_events(&room_event_cache, vec![ev_u]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$y", "$w", "$v", "$b", "$u"]);
     }
 
     #[async_test]
