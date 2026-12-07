@@ -52,6 +52,7 @@ use ruma::{
 };
 use serde::Deserialize;
 use serde_json::value::RawValue as RawJsonValue;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, warn};
 
 use self::{power_levels::RoomPowerLevels, room_info::RoomInfo};
@@ -611,7 +612,7 @@ impl Room {
         })))
     }
 
-    /// Subscribe to changes of this room's members.
+    /// Subscribe to the updates of this room's members.
     ///
     /// The listener is called whenever something happened that may change the
     /// members returned by [`Room::members_no_sync`]:
@@ -619,7 +620,8 @@ impl Room {
     /// - an `m.room.member` state event is received in a sync response,
     /// - an `m.room.power_levels` state event is received in a sync response,
     ///   as it changes the members' power levels and roles,
-    /// - the global profile of one of the members changes.
+    /// - the global profile of one of the members changes,
+    /// - the whole list of members is reloaded from the homeserver.
     ///
     /// The listener carries no payload: the members should be reloaded with
     /// [`Room::members_no_sync`] when it is called. A reload may find that
@@ -629,17 +631,20 @@ impl Room {
     /// API.
     ///
     /// Use the returned [`TaskHandle`] to cancel the subscription.
-    pub fn subscribe_to_members_changes(
+    pub fn subscribe_to_members_updates(
         self: Arc<Self>,
-        listener: Box<dyn RoomMembersChangesListener>,
+        listener: Box<dyn RoomMembersUpdatesListener>,
     ) -> Arc<TaskHandle> {
-        let changes = self.inner.subscribe_to_members_changes();
+        let mut updates = self.inner.room_member_updates_sender.subscribe();
 
         Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            let mut changes = pin!(changes);
-
-            while changes.next().await.is_some() {
-                listener.on_change();
+            loop {
+                match updates.recv().await {
+                    Ok(_) => listener.on_update(),
+                    // Missed updates may have changed the members too.
+                    Err(RecvError::Lagged(_)) => listener.on_update(),
+                    Err(RecvError::Closed) => break,
+                }
             }
         })))
     }
@@ -1683,11 +1688,11 @@ pub trait RoomStateEventsListener: SyncOutsideWasm + SendOutsideWasm {
     fn on_update(&self, events: Vec<RoomStateEvent>);
 }
 
-/// A listener for the changes of a room's members, registered with
-/// [`Room::subscribe_to_members_changes`].
+/// A listener for the updates of a room's members, registered with
+/// [`Room::subscribe_to_members_updates`].
 #[matrix_sdk_ffi_macros::export(callback_interface)]
-pub trait RoomMembersChangesListener: SyncOutsideWasm + SendOutsideWasm {
-    fn on_change(&self);
+pub trait RoomMembersUpdatesListener: SyncOutsideWasm + SendOutsideWasm {
+    fn on_update(&self);
 }
 
 /// A listener for receiving call decline events in a room.

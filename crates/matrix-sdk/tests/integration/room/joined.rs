@@ -1343,6 +1343,20 @@ async fn test_room_member_updates_sender_on_any_member_event() {
     assert_eq!(user_ids, BTreeSet::from([User::Alice.into()]));
     assert!(receiver.is_empty());
 
+    // When Bob joins, reported through `state_after`.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().use_state_after().add_state_event(f.member(User::Bob)),
+        )
+        .await;
+
+    // Then a partial update with his user ID is sent.
+    let next = assert_recv_with_timeout!(receiver, 100);
+    assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false } = next);
+    assert_eq!(user_ids, BTreeSet::from([User::Bob.into()]));
+    assert!(receiver.is_empty());
+
     // When a sync contains no member events.
     server
         .sync_room(
