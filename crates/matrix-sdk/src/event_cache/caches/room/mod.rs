@@ -1394,13 +1394,13 @@ mod timed_tests {
 
     #[async_test]
     async fn test_sync_of_sent_events_keeps_them_in_place() {
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let room_id = TestRoom::Default;
         let client = MockClientBuilder::new(None).build().await;
         let own_user_id = client.user_id().unwrap().to_owned();
 
         let event_cache = client.event_cache().unwrap();
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
         let f = EventFactory::new().room(room_id);
         let ev_x = f.text_msg("x").sender(User::Alice).event_id(event_id!("$x")).into_event();
@@ -1430,13 +1430,13 @@ mod timed_tests {
 
     #[async_test]
     async fn test_sync_inserts_new_events_before_unsynced_sent_events() {
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let room_id = TestRoom::Default;
         let client = MockClientBuilder::new(None).build().await;
         let own_user_id = client.user_id().unwrap().to_owned();
 
         let event_cache = client.event_cache().unwrap();
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
         let f = EventFactory::new().room(room_id);
         let theirs = |id: &str| {
@@ -1476,13 +1476,13 @@ mod timed_tests {
 
     #[async_test]
     async fn test_gappy_sync_ignores_unsynced_sent_events_before_the_gap() {
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let room_id = TestRoom::Default;
         let client = MockClientBuilder::new(None).build().await;
         let own_user_id = client.user_id().unwrap().to_owned();
 
         let event_cache = client.event_cache().unwrap();
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
         let f = EventFactory::new().room(room_id);
         let ev_x = f.text_msg("x").sender(User::Alice).event_id(event_id!("$x")).into_event();
@@ -1512,13 +1512,13 @@ mod timed_tests {
 
     #[async_test]
     async fn test_reload_forgets_unsynced_sent_events() {
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let room_id = TestRoom::Default;
         let client = MockClientBuilder::new(None).build().await;
         let own_user_id = client.user_id().unwrap().to_owned();
 
         let event_cache = client.event_cache().unwrap();
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
         let f = EventFactory::new().room(room_id);
         let ev_x = f.text_msg("x").sender(User::Alice).event_id(event_id!("$x")).into_event();
