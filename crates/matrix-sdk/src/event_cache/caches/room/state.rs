@@ -647,8 +647,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         // Our sent events that sync hasn't returned yet are replaced in place
         // below instead of being removed.
-        let mut send_queue_events =
-            if has_new_gap { Vec::new() } else { self.send_queue_events_after_last_gap() };
+        let mut send_queue_events = if has_new_gap || from_send_queue {
+            Vec::new()
+        } else {
+            self.send_queue_events_after_last_gap()
+        };
 
         // A sync built before the send response may miss our sent events, but
         // the next one can't, since syncs are handled one after the other. Stop
@@ -724,9 +727,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 &events,
             );
         } else {
-            for event in &events {
-                self.insert_live_event_before_send_queue_events(event.clone());
-            }
+            self.insert_live_events_before_send_queue_events(&events);
         }
 
         // Update the store.
@@ -786,32 +787,53 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         send_queue_events
     }
 
-    /// Insert an event from sync while some of our sent events haven't been
+    /// Insert events from sync while some of our sent events haven't been
     /// returned by sync yet.
     ///
-    /// If it's one of them, it replaces it in place. Otherwise, it goes before
-    /// them, so they stay at the back. Our sent events from the send queue go
-    /// at the back.
-    fn insert_live_event_before_send_queue_events(&mut self, event: Event) {
-        let send_queue_events = if event.waiting_on_remote_echo {
-            Vec::new()
-        } else {
-            self.send_queue_events_after_last_gap()
-        };
+    /// The ones sync returns are replaced in place. The others go before the
+    /// first one sync hasn't returned yet, so they stay at the back.
+    fn insert_live_events_before_send_queue_events(&mut self, events: &[Event]) {
+        // Positions may have changed since the duplicated events were removed.
+        let mut send_queue_events = self.send_queue_events_after_last_gap();
+        let mut replacements = Vec::new();
+        let mut insertions: Vec<(Option<Position>, Vec<Event>)> = Vec::new();
+
+        for event in events {
+            if let Some(index) = send_queue_events
+                .iter()
+                .position(|(_, event_id)| event.event_id() == Some(event_id))
+            {
+                let (position, _) = send_queue_events.remove(index);
+                replacements.push((position, event.clone()));
+            } else {
+                let anchor = send_queue_events.first().map(|(position, _)| *position);
+
+                match insertions.last_mut() {
+                    Some((last_anchor, group)) if *last_anchor == anchor => {
+                        group.push(event.clone())
+                    }
+                    _ => insertions.push((anchor, vec![event.clone()])),
+                }
+            }
+        }
+
         let linked_chunk = &mut self.state.room_linked_chunk;
 
-        if let Some((position, _)) =
-            send_queue_events.iter().find(|(_, event_id)| event.event_id() == Some(event_id))
-        {
+        // Replacing doesn't move any event.
+        for (position, event) in replacements {
             linked_chunk
-                .replace_event_at(*position, event)
+                .replace_event_at(position, event)
                 .expect("a send queue event must exist at its position");
-        } else if let Some((position, _)) = send_queue_events.first() {
-            linked_chunk
-                .insert_events_at(*position, vec![event])
-                .expect("a send queue event must exist at its position");
-        } else {
-            linked_chunk.push_live_events(None, &[event]);
+        }
+
+        // Insert from the back, so that the positions before stay valid.
+        for (anchor, group) in insertions.into_iter().rev() {
+            match anchor {
+                Some(position) => linked_chunk
+                    .insert_events_at(position, group)
+                    .expect("a send queue event must exist at its position"),
+                None => linked_chunk.push_live_events(None, &group),
+            }
         }
     }
 

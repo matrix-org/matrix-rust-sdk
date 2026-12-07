@@ -1459,15 +1459,19 @@ mod timed_tests {
             room_event_cache.insert_sent_event_from_send_queue(ours(id)).await.unwrap();
         }
 
-        // A new event sent right after `$b` goes before `$d`, not synced yet.
-        sync_events(&room_event_cache, vec![ours("$b"), theirs("$c")]).await;
-        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$b", "$c", "$d"]);
+        // New events sent right before and after `$b` go before it and before
+        // `$d`, not synced yet.
+        sync_events(&room_event_cache, vec![theirs("$l"), ours("$b"), theirs("$c")]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$l", "$b", "$c", "$d"]);
 
         // `$d` is synced along with an event we already had, and new events go
         // to the back again.
         sync_events(&room_event_cache, vec![theirs("$c"), ours("$d")]).await;
         sync_events(&room_event_cache, vec![theirs("$o")]).await;
-        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$b", "$c", "$d", "$o"]);
+        assert_eq!(
+            event_ids(&room_event_cache).await,
+            ["$x", "$m", "$a", "$l", "$b", "$c", "$d", "$o"]
+        );
     }
 
     #[async_test]
