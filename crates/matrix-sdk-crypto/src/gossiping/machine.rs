@@ -2623,18 +2623,19 @@ mod tests {
         // This should produce exactly 1 outgoing to-device request, since we
         // assume we already have an Olm session established.
         let requests =
-            alice_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
+            device1_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
 
         let event: EncryptedToDeviceEvent =
-            request_to_event(bob_machine.user_id(), alice_machine.user_id(), &requests[0]);
+            request_to_event(device2_machine.user_id(), device1_machine.user_id(), &requests[0]);
         let event = Raw::from_json(to_raw_value(&event).unwrap());
 
-        // Force Bob to accept the event even if Alice is not cross-signed.
+        // Force device 2 to accept the event even if device 1 is not
+        // cross-signed.
         let decryption_settings =
             DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
 
-        bob_machine
+        device2_machine
             .receive_sync_changes(
                 EncryptionSyncChanges {
                     to_device_events: vec![event],
@@ -2647,5 +2648,93 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[async_test]
+    #[cfg(feature = "unstable-msc3814")]
+    async fn test_dehydration_key_push_receive() {
+        use crate::store::types::{DEHYDRATION_KEY_SECRET_NAME, DehydratedDeviceKey};
+
+        let (device1_machine, device1, device2_machine, device2, _) = set_up_secret_push().await;
+
+        // Create a new dehydration key in device 1's machine.
+        let key = DehydratedDeviceKey::new();
+        device1_machine.dehydrated_devices().save_dehydrated_device_pickle_key(&key).await.unwrap();
+
+        // Make both devices trust each other so device 1 will push the key to
+        // device 2, and device 2 receive it.
+        device2.set_trust_state(LocalTrust::Verified);
+        device1_machine.store().save_device_data(&[device2.inner]).await.unwrap();
+        device1.set_trust_state(LocalTrust::Verified);
+        device2_machine.store().save_device_data(&[device1.inner]).await.unwrap();
+
+        push_dehydration_key(&device1_machine, &device2_machine).await;
+
+        // Device 2 stores the key directly, without going through the secrets
+        // inbox (since the key doesn't need checking against the
+        // server, unlike the backup key).
+        let stored = device2_machine.store().load_dehydrated_device_pickle_key().await.unwrap();
+        assert_eq!(stored.map(|k| k.to_base64()), Some(key.to_base64()));
+
+        let secret_name = SecretName::from(DEHYDRATION_KEY_SECRET_NAME);
+        assert!(
+            device2_machine.store().get_secrets_from_inbox(&secret_name).await.unwrap().is_empty()
+        );
+    }
+
+    #[async_test]
+    #[cfg(feature = "unstable-msc3814")]
+    async fn test_dehydration_key_push_untrusted_sender() {
+        use crate::store::types::DehydratedDeviceKey;
+
+        let (device1_machine, _device1, device2_machine, device2, _) = set_up_secret_push().await;
+
+        let key = DehydratedDeviceKey::new();
+        device1_machine.dehydrated_devices().save_dehydrated_device_pickle_key(&key).await.unwrap();
+
+        // Device 1 trusts Device 2, but not the other way around.
+        device2.set_trust_state(LocalTrust::Verified);
+        device1_machine.store().save_device_data(&[device2.inner]).await.unwrap();
+
+        // Device 2 pushes the dehydration key to Bob ...
+        push_dehydration_key(&device1_machine, &device2_machine).await;
+
+        // .. but device 2 has not verified device 1, so the key is dropped.
+        assert!(
+            device2_machine.store().load_dehydrated_device_pickle_key().await.unwrap().is_none()
+        );
+    }
+
+    #[async_test]
+    #[cfg(feature = "unstable-msc3814")]
+    async fn test_dehydration_key_push_untrusted_receiver() {
+        use crate::store::types::{DEHYDRATION_KEY_SECRET_NAME, DehydratedDeviceKey};
+
+        let (device1_machine, device1, device2_machine, _, _) = set_up_secret_push().await;
+
+        let key = DehydratedDeviceKey::new();
+        device1_machine.dehydrated_devices().save_dehydrated_device_pickle_key(&key).await.unwrap();
+
+        // Device 2 trusts device 1, but not the other way around.
+        device1.set_trust_state(LocalTrust::Verified);
+        device2_machine.store().save_device_data(&[device1.inner]).await.unwrap();
+
+        // Ask device 1's gossip machine to push the secret ...
+        device1_machine
+            .inner
+            .key_request_machine
+            .push_secret_to_verified_devices(SecretName::from(DEHYDRATION_KEY_SECRET_NAME))
+            .await
+            .unwrap();
+
+        // ... which should produce 0 to-device requests, since device 2 is
+        // untrusted.
+        let requests =
+            device1_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            0,
+            "device 1 tried to push the dehydration key despite device 2 being untrusted"
+        )
     }
 }
