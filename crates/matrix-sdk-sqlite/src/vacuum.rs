@@ -33,13 +33,12 @@ use std::{
 };
 
 use deadpool::managed::PoolConfig;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     RuntimeConfig,
     connection::{self, Pool, SqliteConnections},
     error::{Error, Result},
-    utils::SqliteAsyncConnExt as _,
 };
 
 /// The value of `PRAGMA auto_vacuum` for `INCREMENTAL`.
@@ -125,10 +124,6 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool) {
 /// their connections. If they don't, e.g. because they wait for another
 /// connection of this store, the compaction is abandoned, so it never
 /// deadlocks.
-///
-/// The connections are rebuilt even if the compaction failed. Rebuilding them
-/// is retried a few times, so that a transient error doesn't leave the store
-/// closed.
 pub(crate) async fn compact_store(
     connections: &SqliteConnections,
     db_path: PathBuf,
@@ -172,52 +167,13 @@ pub(crate) async fn compact_store(
         Err(Error::Compaction("timed out waiting for in-flight reads".to_owned()))
     };
 
-    // Whatever happened, the pool is closed: replace it.
-    *guard = Some(rebuild_connections(db_path, pool_config, runtime_config, label).await?);
+    // Whatever happened, the pool is closed: replace it. If this fails, the
+    // store stays closed, like when reopening it fails.
+    *guard = Some(connection::build_connections(db_path, pool_config, runtime_config).await?);
 
     info!("{label}: connections reopened after compacting the database");
 
     result
-}
-
-/// Build new connections for a store after a compaction, retrying a few times
-/// if it fails.
-///
-/// If it still fails, the store stays closed, like when reopening a closed
-/// store fails.
-async fn rebuild_connections(
-    db_path: PathBuf,
-    pool_config: PoolConfig,
-    runtime_config: RuntimeConfig,
-    label: &str,
-) -> Result<connection::SqliteConnectionsInner> {
-    const MAX_ATTEMPTS: u32 = 3;
-
-    let mut attempt = 1;
-    let connections = loop {
-        match connection::build_connections(db_path.clone(), pool_config, runtime_config).await {
-            Ok(connections) => break connections,
-            Err(error) if attempt < MAX_ATTEMPTS => {
-                warn!(%error, attempt, "{label}: failed to reopen the connections, retrying");
-                tokio::time::sleep(Duration::from_millis(100) * attempt).await;
-                attempt += 1;
-            }
-            Err(error) => {
-                error!(%error, "{label}: failed to reopen the connections, the store is closed");
-                return Err(error);
-            }
-        }
-    };
-
-    // The database-wide part of the runtime config is an optimisation: failing
-    // to apply it must not leave the store closed.
-    if let Err(error) =
-        connections.write_connection.lock().await.apply_runtime_config(runtime_config).await
-    {
-        warn!(%error, "{label}: failed to apply the runtime config after the compaction");
-    }
-
-    Ok(connections)
 }
 
 /// Compact the database file at `db_path`, without holding a copy of the
