@@ -475,16 +475,7 @@ impl MediaStore for SqliteMediaStore {
     }
 
     async fn optimize(&self) -> Result<(), Self::Error> {
-        // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
-        // the database in memory, or doubling the size of the WAL file.
-        Ok(crate::vacuum::compact_store(
-            &self.connections,
-            self.db_path.clone(),
-            self.pool_config,
-            self.runtime_config,
-            "Media store",
-        )
-        .await?)
+        Ok(self.vacuum().await?)
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
