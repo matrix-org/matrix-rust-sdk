@@ -148,8 +148,6 @@ impl SqliteStateStore {
         let db_path = pool.manager().database_path.clone();
         let conn = pool.get().await?;
 
-        conn.enable_incremental_auto_vacuum().await?;
-
         let mut version = conn.db_version().await?;
 
         if version == 0 {
@@ -3004,29 +3002,6 @@ mod encrypted_tests {
                 assert_eq!(value, expected);
             }
         }
-    }
-
-    async fn query_auto_vacuum(store: &SqliteStateStore) -> u8 {
-        // Use the write connection, a read connection might report a stale
-        // value after a `VACUUM` on another connection.
-        store
-            .write()
-            .await
-            .unwrap()
-            .query_row("PRAGMA auto_vacuum", (), |row| row.get::<_, u8>(0))
-            .await
-            .unwrap()
-    }
-
-    #[async_test]
-    async fn test_incremental_auto_vacuum_on_new_database() {
-        let tmpdir_path = new_state_store_workspace();
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
-
-        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
-
-        // `2` is `INCREMENTAL`.
-        assert_eq!(query_auto_vacuum(&store).await, 2);
     }
 
     statestore_integration_tests!();

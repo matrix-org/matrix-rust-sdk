@@ -204,41 +204,6 @@ pub(crate) trait SqliteAsyncConnExt {
         Ok(())
     }
 
-    /// Get the `auto_vacuum` PRAGMA value. This can be:
-    /// - NONE: 0.
-    /// - FULL: 1.
-    /// - INCREMENTAL: 2.
-    async fn query_auto_vacuum(&self) -> Result<u8> {
-        Ok(self.query_row("PRAGMA auto_vacuum", (), |row| row.get::<_, u8>(0)).await?)
-    }
-
-    /// Make sure the database uses [incremental auto-vacuum].
-    ///
-    /// The mode can only be set before any table is created, so this only has
-    /// an effect on a brand new database.
-    ///
-    /// This must not be called inside a transaction.
-    ///
-    /// [incremental auto-vacuum]: https://www.sqlite.org/pragma.html#pragma_auto_vacuum
-    async fn enable_incremental_auto_vacuum(&self) -> Result<()> {
-        /// The value of `PRAGMA auto_vacuum` for `INCREMENTAL`.
-        const INCREMENTAL: u8 = 2;
-
-        if self.query_auto_vacuum().await? == INCREMENTAL {
-            return Ok(());
-        }
-
-        self.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;").await?;
-
-        // The new mode is only applied immediately if the database is empty.
-        // Otherwise, the database file must be rebuilt.
-        if self.query_auto_vacuum().await? == INCREMENTAL {
-            warn!("The database doesn't use incremental auto-vacuum");
-        }
-
-        Ok(())
-    }
-
     /// Adds a manual [WAL checkpoint] to copy back the contents of the WAL
     /// files into the actual database, resetting the write-ahead log.
     ///
