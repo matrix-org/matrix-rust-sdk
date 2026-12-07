@@ -2597,4 +2597,55 @@ mod tests {
 
         assert!(stream.next().now_or_never().flatten().is_none());
     }
+
+    /// Push device 1's dehydration key to device 2, and have device 2 it. This
+    /// method has two preconditions for it to do any pushing:
+    ///
+    /// - Both devices must share a pre-existing Olm session;
+    /// - Device 1 must consider device 2 to be (device) verified.
+    #[cfg(feature = "unstable-msc3814")]
+    async fn push_dehydration_key(
+        device1_machine: &crate::machine::OlmMachine,
+        device2_machine: &crate::machine::OlmMachine,
+    ) {
+        use serde_json::value::to_raw_value;
+
+        use crate::{EncryptionSyncChanges, store::types::DEHYDRATION_KEY_SECRET_NAME};
+
+        // Ask the gossip machine to push the secret.
+        device1_machine
+            .inner
+            .key_request_machine
+            .push_secret_to_verified_devices(SecretName::from(DEHYDRATION_KEY_SECRET_NAME))
+            .await
+            .unwrap();
+
+        // This should produce exactly 1 outgoing to-device request, since we
+        // assume we already have an Olm session established.
+        let requests =
+            alice_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+
+        let event: EncryptedToDeviceEvent =
+            request_to_event(bob_machine.user_id(), alice_machine.user_id(), &requests[0]);
+        let event = Raw::from_json(to_raw_value(&event).unwrap());
+
+        // Force Bob to accept the event even if Alice is not cross-signed.
+        let decryption_settings =
+            DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+
+        bob_machine
+            .receive_sync_changes(
+                EncryptionSyncChanges {
+                    to_device_events: vec![event],
+                    changed_devices: &Default::default(),
+                    one_time_keys_counts: &Default::default(),
+                    unused_fallback_keys: None,
+                    next_batch_token: None,
+                },
+                &decryption_settings,
+            )
+            .await
+            .unwrap();
+    }
 }
