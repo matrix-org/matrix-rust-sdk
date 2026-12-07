@@ -251,8 +251,8 @@ pub(crate) trait SqliteAsyncConnExt {
     /// This only has an effect if the database uses incremental auto-vacuum,
     /// see [`Self::enable_incremental_auto_vacuum`]. Contrary to
     /// [`Self::vacuum`], this doesn't defragment the database, but it is much
-    /// cheaper. If pages were freed, the WAL is checkpointed afterwards so the
-    /// database file is truncated right away.
+    /// cheaper. The WAL is checkpointed afterwards so the database file is
+    /// truncated right away.
     ///
     /// Only returns an error in tests, otherwise the error is only logged.
     async fn incremental_vacuum(&self) -> Result<()> {
@@ -261,32 +261,22 @@ pub(crate) trait SqliteAsyncConnExt {
         let result = self
             .prepare("PRAGMA incremental_vacuum;", |mut stmt| {
                 let mut rows = stmt.query(())?;
-                let mut freed_pages = 0_u64;
-                while rows.next()?.is_some() {
-                    freed_pages += 1;
-                }
-                Ok(freed_pages)
+                while rows.next()?.is_some() {}
+                Ok(())
             })
             .await;
 
-        match result {
-            Ok(0) => trace!("Incremental vacuum complete, no page was freed"),
-            Ok(freed_pages) => {
-                trace!(freed_pages, "Incremental vacuum complete");
-                // In WAL mode, the database file is only truncated when the WAL
-                // is checkpointed, so do it now to give the space back
-                // immediately. This can wait for the readers of other
-                // processes, so only do it when there is something to give
-                // back.
-                self.wal_checkpoint().await;
-            }
-            Err(error) => {
-                #[cfg(not(any(test, debug_assertions)))]
-                tracing::warn!("Failed to run incremental vacuum on database: {error}");
+        if let Err(error) = result {
+            #[cfg(not(any(test, debug_assertions)))]
+            tracing::warn!("Failed to run incremental vacuum on database: {error}");
 
-                #[cfg(any(test, debug_assertions))]
-                return Err(error.into());
-            }
+            #[cfg(any(test, debug_assertions))]
+            return Err(error.into());
+        } else {
+            trace!("Incremental vacuum complete");
+            // In WAL mode, the database file is only truncated when the WAL is
+            // checkpointed, so do it now to give the space back immediately.
+            self.wal_checkpoint().await;
         }
 
         Ok(())

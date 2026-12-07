@@ -3151,29 +3151,6 @@ mod encrypted_tests {
     }
 
     #[async_test]
-    async fn test_incremental_vacuum_only_checkpoints_if_pages_were_freed() {
-        let tmpdir_path = new_state_store_workspace();
-        let db_path = tmpdir_path.join(super::DATABASE_NAME);
-        let wal_path = tmpdir_path.join(format!("{}-wal", super::DATABASE_NAME));
-        let store =
-            SqliteStateStore::open_with_config(&SqliteStoreConfig::new(tmpdir_path)).await.unwrap();
-        assert!(db_path.exists());
-
-        let wal_size = || std::fs::metadata(&wal_path).unwrap().len();
-
-        // Without any free page, the WAL isn't checkpointed.
-        store.set_custom_value(b"key", vec![42; 100_000]).await.unwrap();
-        assert!(wal_size() > 0);
-        store.write().await.unwrap().incremental_vacuum().await.unwrap();
-        assert!(wal_size() > 0, "the WAL shouldn't have been checkpointed");
-
-        // With free pages, it is.
-        store.remove_custom_value(b"key").await.unwrap();
-        store.write().await.unwrap().incremental_vacuum().await.unwrap();
-        assert_eq!(wal_size(), 0, "the WAL should have been checkpointed");
-    }
-
-    #[async_test]
     async fn test_optimize_compacts_database() {
         let tmpdir_path = new_state_store_workspace();
         let db_path = tmpdir_path.join(super::DATABASE_NAME);
