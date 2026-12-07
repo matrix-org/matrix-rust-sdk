@@ -842,13 +842,13 @@ pub struct DehydratedDeviceKey {
 }
 
 impl DehydratedDeviceKey {
-    /// Generates a new random pickle key.
+    /// Generates a new random dehydration key.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         InnerDehydratedDeviceKey::new().into()
     }
 
-    /// Creates a new dehydration pickle key from the given slice.
+    /// Creates a new dehydration key from the given slice.
     ///
     /// Fail if the slice length is not 32.
     pub fn from_slice(slice: &[u8]) -> Result<Self, DehydrationError> {
@@ -863,8 +863,8 @@ impl DehydratedDeviceKey {
     }
 }
 impl From<InnerDehydratedDeviceKey> for DehydratedDeviceKey {
-    fn from(pickle_key: InnerDehydratedDeviceKey) -> Self {
-        DehydratedDeviceKey { inner: pickle_key.into() }
+    fn from(dehydration_key: InnerDehydratedDeviceKey) -> Self {
+        DehydratedDeviceKey { inner: dehydration_key.into() }
     }
 }
 
