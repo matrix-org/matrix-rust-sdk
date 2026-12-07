@@ -290,29 +290,6 @@ impl SqliteStoreConfig {
         self
     }
 
-    /// Convert existing databases to [incremental auto-vacuum] when the stores
-    /// are opened.
-    ///
-    /// New databases always use incremental auto-vacuum, which lets the stores
-    /// give the space of deleted data back to the filesystem. Databases created
-    /// before that can only be converted by rewriting the whole database file,
-    /// which takes a while for a large database, and needs about as much free
-    /// disk space as the database. When this is enabled, this is done when a
-    /// store is opened, until it succeeds.
-    ///
-    /// Only enable this in a process that can afford to wait, e.g. the main
-    /// process of an app, not a push notification process, which could be
-    /// killed during the conversion, and would then do it again on its next
-    /// launch.
-    ///
-    /// The default value is `false`.
-    ///
-    /// [incremental auto-vacuum]: https://www.sqlite.org/pragma.html#pragma_auto_vacuum
-    pub fn convert_to_incremental_auto_vacuum(mut self, convert: bool) -> Self {
-        self.runtime_config.convert_to_incremental_auto_vacuum = convert;
-        self
-    }
-
     /// Returns the pool configuration.
     pub(crate) fn pool_config(&self) -> PoolConfig {
         self.pool_config
@@ -396,10 +373,6 @@ pub(crate) struct RuntimeConfig {
     /// Regardless of the value, `PRAGMA synchronous` will always be set to this
     /// value.
     synchronous: Synchronous,
-
-    /// If `true`, [`vacuum::convert_to_incremental_auto_vacuum`] converts
-    /// existing databases when a store is opened.
-    convert_to_incremental_auto_vacuum: bool,
 }
 
 impl RuntimeConfig {
@@ -430,8 +403,6 @@ impl Default for RuntimeConfig {
             // A limit of 10Mib.
             journal_size_limit: 10_000_000,
             synchronous: Synchronous::default(),
-            // Converting existing databases is costly, it is opt-in.
-            convert_to_incremental_auto_vacuum: false,
         }
     }
 }
@@ -456,10 +427,6 @@ mod tests {
         assert_eq!(store_config.runtime_config.cache_size, 2_000_000);
         assert_eq!(store_config.runtime_config.journal_size_limit, 10_000_000);
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Full);
-        assert!(store_config.runtime_config.convert_to_incremental_auto_vacuum.not());
-
-        let store_config = store_config.convert_to_incremental_auto_vacuum(true);
-        assert!(store_config.runtime_config.convert_to_incremental_auto_vacuum);
     }
 
     #[test]

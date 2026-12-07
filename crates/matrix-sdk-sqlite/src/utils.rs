@@ -30,7 +30,7 @@ use rusqlite::{
     OptionalExtension, Params, Row, Statement, Transaction, TransactionBehavior, limits::Limit,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tracing::{debug, error, trace, warn};
+use tracing::{error, trace, warn};
 use vodozemac::base64_encode;
 use zeroize::Zeroize;
 
@@ -235,11 +235,10 @@ pub(crate) trait SqliteAsyncConnExt {
         // The new mode is only applied immediately if the database is empty.
         // Otherwise, the database file must be rebuilt, which is done by
         // `crate::vacuum::convert_to_incremental_auto_vacuum` before any
-        // connection is opened, if it is enabled. If it failed, it will be
-        // tried again the next time the store is opened, and it logged a
-        // warning already.
+        // connection is opened. If it failed, it will be tried again the next
+        // time the store is opened.
         if self.query_auto_vacuum().await? != INCREMENTAL {
-            debug!("The database doesn't use incremental auto-vacuum");
+            warn!("The database doesn't use incremental auto-vacuum");
         }
 
         Ok(())
