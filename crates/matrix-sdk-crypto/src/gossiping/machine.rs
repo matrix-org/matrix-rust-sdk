@@ -382,6 +382,21 @@ impl GossipMachine {
             warn!(?sender, device_id = ?device.device_id(), "Received secret push from unverified device");
             return Ok(());
         }
+
+        // Import the key directly as we do in `Store::import_secret`, since the
+        // key doesn't need checking against the server, unlike the
+        // backup decryption key.
+        #[cfg(feature = "unstable-msc3814")]
+        if event.content.name.as_str() == crate::store::types::DEHYDRATION_KEY_SECRET_NAME {
+            use crate::store::types::DehydratedDeviceKey;
+
+            match DehydratedDeviceKey::from_base64(&event.content.secret) {
+                Ok(key) => changes.dehydrated_device_pickle_key = Some(key),
+                Err(error) => warn!(?error, "Received an invalid dehydration key"),
+            }
+            return Ok(());
+        }
+
         changes.secrets.push(event.content.clone().into());
         Ok(())
     }
