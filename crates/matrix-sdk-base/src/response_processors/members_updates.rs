@@ -15,12 +15,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ruma::{OwnedRoomId, OwnedUserId, UserId, events::StateEventType};
+use tracing::warn;
 
-use crate::{RoomMembersUpdate, StateChanges, store::BaseStateStore};
+use crate::{
+    RoomMembersUpdate, StateChanges,
+    store::{BaseStateStore, StateStoreExt as _},
+};
 
-/// Collect the [`RoomMembersUpdate`] of every room from the state events in
-/// the given [`StateChanges`].
-pub fn collect(state_changes: &StateChanges) -> BTreeMap<OwnedRoomId, RoomMembersUpdate> {
+/// Collect the [`RoomMembersUpdate`] of every room from the state events and
+/// the global profiles in the given [`StateChanges`].
+pub async fn collect(
+    state_changes: &StateChanges,
+    state_store: &BaseStateStore,
+) -> BTreeMap<OwnedRoomId, RoomMembersUpdate> {
     let mut updates = BTreeMap::new();
 
     for (room_id, state) in &state_changes.state {
@@ -38,6 +45,35 @@ pub fn collect(state_changes: &StateChanges) -> BTreeMap<OwnedRoomId, RoomMember
                 room_id.clone(),
                 RoomMembersUpdate::Partial { user_ids, power_levels_changed },
             );
+        }
+    }
+
+    if !state_changes.global_profiles.is_empty() {
+        // Only look at the rooms someone is listening to, to avoid reading the
+        // member events of every room.
+        for room in state_store.rooms() {
+            if room.room_member_updates_sender.receiver_count() == 0 {
+                continue;
+            }
+
+            for user_id in state_changes.global_profiles.keys() {
+                match state_store.get_member_event(room.room_id(), user_id).await {
+                    Ok(Some(_)) => {
+                        let update =
+                            updates.entry(room.room_id().to_owned()).or_insert_with(|| {
+                                RoomMembersUpdate::Partial {
+                                    user_ids: BTreeSet::new(),
+                                    power_levels_changed: false,
+                                }
+                            });
+                        if let RoomMembersUpdate::Partial { user_ids, .. } = update {
+                            user_ids.insert(user_id.clone());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => warn!(%user_id, "Failed to read the member event: {error}"),
+                }
+            }
         }
     }
 

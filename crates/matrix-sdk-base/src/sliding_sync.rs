@@ -186,7 +186,12 @@ impl BaseClient {
             }
         }
 
-        let members_updates = processors::members_updates::collect(&context.state_changes);
+        // Persist any global profile updates received through the profiles
+        // extension.
+        context.state_changes.global_profiles = extensions.profiles.users.clone();
+
+        let members_updates =
+            processors::members_updates::collect(&context.state_changes, &self.state_store).await;
 
         // Handle read receipts and typing notifications independently of the
         // rooms: these both live in a different subsection of the server's
@@ -208,10 +213,6 @@ impl BaseClient {
         global_account_data_processor.apply(&mut context, &state_store).await;
 
         context.state_changes.ambiguity_maps = ambiguity_cache.cache;
-
-        // Persist any global profile updates received through the profiles
-        // extension.
-        context.state_changes.global_profiles = extensions.profiles.users.clone();
 
         // Save the changes and apply them.
         processors::changes::save_and_apply(
@@ -1283,6 +1284,96 @@ mod tests {
             receiver.try_recv(),
             Ok(RoomMembersUpdate::Partial { user_ids, power_levels_changed: true }) => {
                 assert_eq!(user_ids, BTreeSet::from([other_user_id.to_owned()]));
+            }
+        );
+        assert!(receiver.is_empty());
+    }
+
+    #[async_test]
+    async fn test_members_updates_from_global_profiles() {
+        // Given a logged-in client in a room with another member, whose members
+        // updates are subscribed to.
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let user_id = user_id!("@u:e.uk");
+        let other_user_id = user_id!("@o:e.uk");
+        let new_user_id = user_id!("@n:e.uk");
+        let stranger_id = user_id!("@s:e.uk");
+        update_room_membership(&client, room_id, user_id, MembershipState::Join).await;
+        update_room_membership(&client, room_id, other_user_id, MembershipState::Join).await;
+
+        let mut receiver = client.get_room(room_id).unwrap().room_member_updates_sender.subscribe();
+
+        // When the global profiles of the other member and of a user who isn't
+        // in the room change.
+        let mut response = http::Response::new("0".to_owned());
+        response.extensions.profiles.users.insert(
+            other_user_id.to_owned(),
+            make_profile_update(ProfileFieldName::DisplayName, json!("Other")),
+        );
+        response.extensions.profiles.users.insert(
+            stranger_id.to_owned(),
+            make_profile_update(ProfileFieldName::DisplayName, json!("Stranger")),
+        );
+        client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        // Then a partial update with only the member's user ID is sent.
+        assert_matches!(
+            receiver.try_recv(),
+            Ok(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false }) => {
+                assert_eq!(user_ids, BTreeSet::from([other_user_id.to_owned()]));
+            }
+        );
+        assert!(receiver.is_empty());
+
+        // When a new user joins and the other member's global profile changes
+        // in the same response.
+        let mut room = http::response::Room::new();
+        room.required_state.push(make_membership_event(new_user_id, MembershipState::Join));
+        let mut response = response_with_room(room_id, room);
+        response.extensions.profiles.users.insert(
+            other_user_id.to_owned(),
+            make_profile_update(ProfileFieldName::DisplayName, json!("Other Updated")),
+        );
+        client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        // Then a single partial update is sent to cover both changes.
+        assert_matches!(
+            receiver.try_recv(),
+            Ok(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false }) => {
+                assert_eq!(
+                    user_ids,
+                    BTreeSet::from([new_user_id.to_owned(), other_user_id.to_owned()])
+                );
+            }
+        );
+        assert!(receiver.is_empty());
+
+        // When the current user's own global profile is updated.
+        client
+            .own_profile_updated(make_profile_update(ProfileFieldName::DisplayName, json!("Me")))
+            .await
+            .expect("Failed to update the own profile");
+
+        // Then a partial update with their user ID is sent.
+        assert_matches!(
+            receiver.try_recv(),
+            Ok(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false }) => {
+                assert_eq!(user_ids, BTreeSet::from([user_id.to_owned()]));
             }
         );
         assert!(receiver.is_empty());
