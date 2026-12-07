@@ -17,13 +17,13 @@
 //! Validates that the [`DehydratedDevices`] manager can:
 //!
 //!  1. Probe support.
-//!  2. Create and upload a dehydrated device with a locally generated pickle
-//!     key.
+//!  2. Create and upload a dehydrated device with a locally generated
+//!     dehydration key.
 //!  3. Rehydrate the very same device and observe that the server-side device
 //!     is gone afterwards.
 //!  4. Drive the same lifecycle from `start` after bootstrapping Recovery,
-//!     proving that the Secret Storage pickle-key round trip works against a
-//!     real account-data backend.
+//!     proving that the Secret Storage dehydration-key round trip works against
+//!     a real account-data backend.
 //!
 //! The test points at `HOMESERVER_URL` and registers a fresh user, so it
 //! works against Synapse and Tuwunel without code changes.
@@ -65,8 +65,8 @@ async fn test_dehydrated_device_direct_round_trip() -> Result<()> {
 
     let mut events = Box::pin(dehydrated.state_stream());
 
-    let pickle_key = DehydratedDeviceKey::new();
-    let device_id = dehydrated.create(Some("Direct round trip"), &pickle_key).await?;
+    let dehydration_key = DehydratedDeviceKey::new();
+    let device_id = dehydrated.create(Some("Direct round trip"), &dehydration_key).await?;
     info!(?device_id, "Alice uploaded a dehydrated device");
 
     let mut saw_created = false;
@@ -77,7 +77,7 @@ async fn test_dehydrated_device_direct_round_trip() -> Result<()> {
 
     // Rehydrate first to emit the matching events; observe both lifecycles
     // off the same stream in one drain.
-    assert!(dehydrated.rehydrate(&pickle_key).await?);
+    assert!(dehydrated.rehydrate(&dehydration_key).await?);
 
     timeout(
         async {
@@ -116,12 +116,12 @@ async fn test_dehydrated_device_direct_round_trip() -> Result<()> {
     .await??;
 
     // The server-side device is gone; rehydrate now returns false.
-    assert_let!(Ok(false) = dehydrated.rehydrate(&pickle_key).await);
+    assert_let!(Ok(false) = dehydrated.rehydrate(&dehydration_key).await);
 
     Ok(())
 }
 
-/// Full `start` lifecycle with Recovery wired up: the pickle key is
+/// Full `start` lifecycle with Recovery wired up: the dehydration key is
 /// resolved out of Secret Storage rather than supplied by the caller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_dehydrated_device_start_via_recovery() -> Result<()> {
@@ -141,7 +141,7 @@ async fn test_dehydrated_device_start_via_recovery() -> Result<()> {
 
     let recovery = alice.encryption().recovery();
     let recovery_key = recovery.enable().await?;
-    info!("Alice has enabled recovery; the pickle key lives in Secret Storage");
+    info!("Alice has enabled recovery; the dehydration key lives in Secret Storage");
 
     let dehydrated = alice.encryption().dehydrated_devices();
     if !dehydrated.is_supported().await? {
