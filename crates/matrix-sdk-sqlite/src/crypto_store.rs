@@ -268,7 +268,8 @@ impl SqliteCryptoStore {
 
 const DATABASE_VERSION: u8 = 19;
 
-/// key for the dehydrated device pickle key in the key/value table.
+/// Key for the dehydrated device pickle key, also known as the dehydration key,
+/// in the key/value table. The value is persisted, so it keeps the old name.
 const DEHYDRATED_DEVICE_PICKLE_KEY: &str = "dehydrated_device_pickle_key";
 
 /// Initialize the database to version 1
@@ -1262,9 +1263,9 @@ impl CryptoStore for SqliteCryptoStore {
                     txn.set_kv("backup_version_v1", &serialized_backup_version)?;
                 }
 
-                if let Some(pickle_key) = &changes.dehydrated_device_pickle_key {
-                    let serialized_pickle_key = this.serialize_value(pickle_key)?;
-                    txn.set_kv(DEHYDRATED_DEVICE_PICKLE_KEY, &serialized_pickle_key)?;
+                if let Some(dehydration_key) = &changes.dehydrated_device_pickle_key {
+                    let serialized_dehydration_key = this.serialize_value(dehydration_key)?;
+                    txn.set_kv(DEHYDRATED_DEVICE_PICKLE_KEY, &serialized_dehydration_key)?;
                 }
 
                 for device in changes.devices.new.iter().chain(&changes.devices.changed) {
