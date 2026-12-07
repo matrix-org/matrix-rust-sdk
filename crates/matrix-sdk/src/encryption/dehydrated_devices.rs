@@ -551,7 +551,42 @@ impl DehydratedDevices {
         let key = DehydratedDeviceKey::new();
         secret_store.put_secret(dehydration_key_secret_name(), &key.to_base64()).await?;
         self.cache_key(&key).await?;
+
+        // The key is already saved, so a failed push must not fail the reset.
+        // Other devices can still fetch the key from Secret Storage.
+        if let Err(error) = self.push_key().await {
+            warn!(%error, "Failed to push the new pickle key to our other devices");
+        }
+
         Ok(key)
+    }
+
+    /// Queue a push of the cached dehydration key to our other verified
+    /// devices.
+    ///
+    /// This method claims one-time keys for devices we do not have Olm sessions
+    /// with, and the resulting to-device requests go out with the next batch of
+    /// outgoing requests.
+    async fn push_key(&self) -> Result<(), DehydratedDeviceError> {
+        let olm = self.client.olm_machine().await;
+        let machine = olm.as_ref().ok_or(DehydratedDeviceError::NotLoggedIn)?;
+
+        // The push only reaches devices we share an Olm session with, so
+        // claim one-time keys for any of our devices that lack one.
+        if let Some((txn_id, request)) =
+            machine.get_missing_sessions(std::iter::once(machine.user_id())).await?
+        {
+            let response = self.client.send(request).await?;
+            machine.mark_request_as_sent(&txn_id, &response).await?;
+        }
+
+        if let Err(error) =
+            machine.push_secret_to_verified_devices(dehydration_key_secret_name()).await
+        {
+            warn!(%error, "Failed to push the dehydration key");
+        }
+
+        Ok(())
     }
 
     /// Resolve the dehydration key.
