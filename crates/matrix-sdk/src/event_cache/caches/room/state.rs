@@ -636,9 +636,22 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             prev_batch_token = None;
         }
 
-        if all_duplicates {
-            // No new events and no gap (per the previous check), thus no need
-            // to change the room state. We're done!
+        let has_new_gap = prev_batch_token.is_some();
+
+        // Our sent events that sync hasn't returned yet are replaced in place
+        // below instead of being removed.
+        let send_queue_events =
+            if has_new_gap { Vec::new() } else { self.send_queue_events_after_last_gap() };
+        let in_memory_duplicated_count = in_memory_duplicated_event_ids.len();
+        in_memory_duplicated_event_ids
+            .retain(|(event_id, _)| !send_queue_events.iter().any(|(_, id)| id == event_id));
+        let syncs_send_queue_events =
+            in_memory_duplicated_event_ids.len() != in_memory_duplicated_count;
+
+        if all_duplicates && !syncs_send_queue_events {
+            // No new events, none of our sent events returned by sync, and no
+            // gap (per the previous check), thus no need to change the room
+            // state. We're done!
             //
             // We might have a new read receipt, though! If that's the case,
             // handle it for unread counts tracking.
@@ -649,20 +662,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             return Ok((false, Vec::new()));
         }
 
-        let has_new_gap = prev_batch_token.is_some();
-
         // If we've never waited for an initial previous-batch token, and we've
         // now inserted a gap, no need to wait for a previous-batch token later.
         if !self.state.waited_for_initial_prev_token && has_new_gap {
             self.state.waited_for_initial_prev_token = true;
         }
-
-        // Our sent events that sync hasn't returned yet are replaced in place
-        // below instead of being removed.
-        let send_queue_events =
-            if has_new_gap { Vec::new() } else { self.send_queue_events_after_last_gap() };
-        in_memory_duplicated_event_ids
-            .retain(|(event_id, _)| !send_queue_events.iter().any(|(_, id)| id == event_id));
 
         // Remove the old duplicated events.
         //
