@@ -223,12 +223,12 @@ pub trait CryptoStore: AsyncTraitDeps {
     /// Get the backup keys we have stored.
     async fn load_backup_keys(&self) -> Result<BackupKeys, Self::Error>;
 
-    /// Get the dehydrated device pickle key we have stored.
+    /// Get the dehydration key we have stored.
     async fn load_dehydrated_device_pickle_key(
         &self,
     ) -> Result<Option<DehydratedDeviceKey>, Self::Error>;
 
-    /// Deletes the previously stored dehydrated device pickle key.
+    /// Deletes the previously stored dehydration key.
     async fn delete_dehydrated_device_pickle_key(&self) -> Result<(), Self::Error>;
 
     /// Get the outbound group session we have stored that is used for the given

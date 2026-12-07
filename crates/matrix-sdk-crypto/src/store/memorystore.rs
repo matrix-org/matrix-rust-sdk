@@ -318,9 +318,9 @@ impl CryptoStore for MemoryStore {
             self.backup_keys.write().await.backup_version = Some(version);
         }
 
-        if let Some(pickle_key) = changes.dehydrated_device_pickle_key {
+        if let Some(dehydration_key) = changes.dehydrated_device_pickle_key {
             let mut lock = self.dehydrated_device_pickle_key.write().await;
-            *lock = Some(pickle_key);
+            *lock = Some(dehydration_key);
         }
 
         {
