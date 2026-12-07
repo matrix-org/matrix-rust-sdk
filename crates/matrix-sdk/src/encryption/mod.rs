@@ -815,8 +815,7 @@ impl Client {
             }
         }
 
-        if let Err(error) = olm_machine.push_secret_to_verified_devices(secret_name.clone()).await
-        {
+        if let Err(error) = olm_machine.push_secret_to_verified_devices(secret_name.clone()).await {
             warn!(?secret_name, %error, "Failed to push a secret to our other devices");
         }
 
