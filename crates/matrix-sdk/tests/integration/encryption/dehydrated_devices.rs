@@ -185,11 +185,11 @@ async fn test_create_with_explicit_display_name() {
     server.mock_put_dehydrated_device().ok_echo().mock_once().mount().await;
 
     let mut events = client.encryption().dehydrated_devices().state_stream();
-    let pickle_key = DehydratedDeviceKey::new();
+    let dehydration_key = DehydratedDeviceKey::new();
     let device_id = client
         .encryption()
         .dehydrated_devices()
-        .create(Some("Bespoke offline catcher"), &pickle_key)
+        .create(Some("Bespoke offline catcher"), &dehydration_key)
         .await
         .unwrap();
 
@@ -228,8 +228,8 @@ async fn test_create_uses_default_display_name() {
         .mount(server.server())
         .await;
 
-    let pickle_key = DehydratedDeviceKey::new();
-    client.encryption().dehydrated_devices().create(None, &pickle_key).await.unwrap();
+    let dehydration_key = DehydratedDeviceKey::new();
+    client.encryption().dehydrated_devices().create(None, &dehydration_key).await.unwrap();
 }
 
 #[async_test]
@@ -282,13 +282,13 @@ async fn test_rehydrate_round_trip() {
     let server = MatrixMockServer::new().await;
     let client = alice_client(&server).await;
     bootstrap_cross_signing(&client).await;
-    let pickle_key = DehydratedDeviceKey::new();
+    let dehydration_key = DehydratedDeviceKey::new();
 
     // First create a real dehydrated device, capturing its payload so the
     // subsequent GET can hand the same bytes back.
     let captured = capture_uploaded_device(&server).await;
     let device_id =
-        client.encryption().dehydrated_devices().create(None, &pickle_key).await.unwrap();
+        client.encryption().dehydrated_devices().create(None, &dehydration_key).await.unwrap();
 
     let (uploaded_id, uploaded_data) =
         captured.lock().unwrap().clone().expect("PUT mock recorded the upload");
@@ -305,7 +305,8 @@ async fn test_rehydrate_round_trip() {
     server.mock_delete_dehydrated_device().ok(&uploaded_id).mock_once().mount().await;
 
     let mut events = client.encryption().dehydrated_devices().state_stream();
-    let outcome = client.encryption().dehydrated_devices().rehydrate(&pickle_key).await.unwrap();
+    let outcome =
+        client.encryption().dehydrated_devices().rehydrate(&dehydration_key).await.unwrap();
     assert!(outcome);
 
     assert_let!(
@@ -326,10 +327,10 @@ async fn test_rehydrate_paginated() {
     let server = MatrixMockServer::new().await;
     let client = alice_client(&server).await;
     bootstrap_cross_signing(&client).await;
-    let pickle_key = DehydratedDeviceKey::new();
+    let dehydration_key = DehydratedDeviceKey::new();
 
     let captured = capture_uploaded_device(&server).await;
-    client.encryption().dehydrated_devices().create(None, &pickle_key).await.unwrap();
+    client.encryption().dehydrated_devices().create(None, &dehydration_key).await.unwrap();
     let (uploaded_id, uploaded_data) =
         captured.lock().unwrap().clone().expect("PUT mock recorded the upload");
 
@@ -359,7 +360,8 @@ async fn test_rehydrate_paginated() {
         .await;
     server.mock_delete_dehydrated_device().ok(&uploaded_id).mock_once().mount().await;
 
-    let outcome = client.encryption().dehydrated_devices().rehydrate(&pickle_key).await.unwrap();
+    let outcome =
+        client.encryption().dehydrated_devices().rehydrate(&dehydration_key).await.unwrap();
     assert!(outcome);
 }
 
@@ -368,10 +370,10 @@ async fn test_rehydrate_absent_cursor_ends_the_drain() {
     let server = MatrixMockServer::new().await;
     let client = alice_client(&server).await;
     bootstrap_cross_signing(&client).await;
-    let pickle_key = DehydratedDeviceKey::new();
+    let dehydration_key = DehydratedDeviceKey::new();
 
     let captured = capture_uploaded_device(&server).await;
-    client.encryption().dehydrated_devices().create(None, &pickle_key).await.unwrap();
+    client.encryption().dehydrated_devices().create(None, &dehydration_key).await.unwrap();
     let (uploaded_id, uploaded_data) =
         captured.lock().unwrap().clone().expect("PUT mock recorded the upload");
 
@@ -393,7 +395,8 @@ async fn test_rehydrate_absent_cursor_ends_the_drain() {
         .await;
     server.mock_delete_dehydrated_device().ok(&uploaded_id).mock_once().mount().await;
 
-    let outcome = client.encryption().dehydrated_devices().rehydrate(&pickle_key).await.unwrap();
+    let outcome =
+        client.encryption().dehydrated_devices().rehydrate(&dehydration_key).await.unwrap();
     assert!(outcome);
 }
 
@@ -402,10 +405,10 @@ async fn test_rehydrate_repeated_cursor_keeps_the_device() {
     let server = MatrixMockServer::new().await;
     let client = alice_client(&server).await;
     bootstrap_cross_signing(&client).await;
-    let pickle_key = DehydratedDeviceKey::new();
+    let dehydration_key = DehydratedDeviceKey::new();
 
     let captured = capture_uploaded_device(&server).await;
-    client.encryption().dehydrated_devices().create(None, &pickle_key).await.unwrap();
+    client.encryption().dehydrated_devices().create(None, &dehydration_key).await.unwrap();
     let (uploaded_id, uploaded_data) =
         captured.lock().unwrap().clone().expect("PUT mock recorded the upload");
 
@@ -437,7 +440,7 @@ async fn test_rehydrate_repeated_cursor_keeps_the_device() {
     let error = client
         .encryption()
         .dehydrated_devices()
-        .rehydrate(&pickle_key)
+        .rehydrate(&dehydration_key)
         .await
         .expect_err("a truncated drain must surface as an error");
     assert_let!(DehydratedDeviceError::DrainTruncated { to_device_events: 2 } = error);
@@ -457,15 +460,16 @@ async fn test_rehydrate_empty_server() {
     server.mock_get_dehydrated_device().not_found().mock_once().mount().await;
 
     let mut events = client.encryption().dehydrated_devices().state_stream();
-    let pickle_key = DehydratedDeviceKey::new();
-    let outcome = client.encryption().dehydrated_devices().rehydrate(&pickle_key).await.unwrap();
+    let dehydration_key = DehydratedDeviceKey::new();
+    let outcome =
+        client.encryption().dehydrated_devices().rehydrate(&dehydration_key).await.unwrap();
     assert!(!outcome);
 
     assert!(events.next().now_or_never().is_none());
 }
 
 #[async_test]
-async fn test_rehydrate_wrong_pickle_key() {
+async fn test_rehydrate_wrong_dehydration_key() {
     let server = MatrixMockServer::new().await;
     let client = alice_client(&server).await;
     bootstrap_cross_signing(&client).await;
@@ -487,11 +491,11 @@ async fn test_rehydrate_wrong_pickle_key() {
         .dehydrated_devices()
         .rehydrate(&wrong_key)
         .await
-        .expect_err("a mismatched pickle key must fail rehydration");
+        .expect_err("a mismatched dehydration key must fail rehydration");
 }
 
 #[async_test]
-async fn test_start_round_trips_the_pickle_key_through_secret_storage() {
+async fn test_start_round_trips_the_dehydration_key_through_secret_storage() {
     let server = MatrixMockServer::new().await;
     let client = alice_client(&server).await;
     bootstrap_cross_signing(&client).await;
@@ -506,8 +510,8 @@ async fn test_start_round_trips_the_pickle_key_through_secret_storage() {
     dehydrated.start(&secret_store).await.unwrap();
     let first_id = next_uploaded_device_id(&mut events).await;
 
-    // The generated pickle key must have landed in Secret Storage, not only in
-    // the local cache.
+    // The generated dehydration key must have landed in Secret Storage, not
+    // only in the local cache.
     assert!(dehydrated.is_key_stored(&secret_store).await.unwrap());
 
     // The second start rehydrates the first device and uploads a fresh one.
