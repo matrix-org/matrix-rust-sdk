@@ -751,11 +751,10 @@ impl MediaStoreInner for SqliteMediaStore {
             })
             .await?;
 
-        // If we removed media, free space on the filesystem. An incremental
-        // vacuum avoids the temporary doubling of the storage used by a full
-        // `VACUUM`.
+        // If we removed media, defragment the database and free space on the
+        // filesystem.
         if removed {
-            conn.incremental_vacuum().await?;
+            conn.vacuum().await?;
         }
 
         Ok(())
