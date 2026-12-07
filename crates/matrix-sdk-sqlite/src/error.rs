@@ -131,12 +131,6 @@ pub enum Error {
 
     #[error("Failed to compact the database: {0}")]
     Compaction(String),
-
-    #[error(
-        "Not enough free disk space to compact the database: \
-         {required} bytes are required, {available} are available"
-    )]
-    InsufficientDiskSpace { required: u64, available: u64 },
 }
 
 macro_rules! impl_from {

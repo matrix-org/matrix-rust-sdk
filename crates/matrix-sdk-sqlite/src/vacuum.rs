@@ -45,11 +45,6 @@ pub(crate) const INCREMENTAL_AUTO_VACUUM: u8 = 2;
 /// Suffix of the file the compacted copy of a database is written to.
 const COMPACTED_COPY_SUFFIX: &str = "-vacuum";
 
-/// The free disk space to leave once the compacted copy of a database is
-/// written, so the compaction doesn't fill the disk for the rest of the app and
-/// for the system.
-const MIN_REMAINING_DISK_SPACE: u64 = 50 * 1024 * 1024;
-
 /// Convert an existing database to incremental auto-vacuum.
 ///
 /// The auto-vacuum mode of a database that already has tables can only be
@@ -126,29 +121,14 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool) {
 ///   connection opened by another process in the very short window between this
 ///   last check and the swap can't be detected though.
 ///
-/// The compacted copy needs about as much disk space as the data of the
-/// database. If there isn't enough free disk space for it, plus a margin of
-/// [`MIN_REMAINING_DISK_SPACE`], [`Error::InsufficientDiskSpace`] is returned
-/// without writing anything. The same happens if the free disk space can't be
-/// known.
-///
 /// This blocks, so it must be called from a blocking thread.
 pub(crate) fn vacuum_into_and_swap(db_path: &Path) -> Result<()> {
-    vacuum_into_and_swap_with(db_path, |path| fs4::available_space(path))
-}
-
-/// Same as [`vacuum_into_and_swap`], with a custom way to get the free disk
-/// space available to the process, for testing purposes.
-fn vacuum_into_and_swap_with(
-    db_path: &Path,
-    available_disk_space: impl FnOnce(&Path) -> io::Result<u64>,
-) -> Result<()> {
     let compacted_path = with_suffix(db_path, COMPACTED_COPY_SUFFIX);
 
     // `VACUUM INTO` fails if the file already exists and isn't empty.
     remove_file_if_exists(&compacted_path)?;
 
-    let result = write_compacted_copy_and_swap(db_path, &compacted_path, available_disk_space);
+    let result = write_compacted_copy_and_swap(db_path, &compacted_path);
 
     if result.is_err() {
         // Don't leave a copy behind, it is as big as the database.
@@ -160,19 +140,13 @@ fn vacuum_into_and_swap_with(
     result
 }
 
-fn write_compacted_copy_and_swap(
-    db_path: &Path,
-    compacted_path: &Path,
-    available_disk_space: impl FnOnce(&Path) -> io::Result<u64>,
-) -> Result<()> {
+fn write_compacted_copy_and_swap(db_path: &Path, compacted_path: &Path) -> Result<()> {
     let compacted_path_str = compacted_path
         .to_str()
         .ok_or_else(|| Error::Compaction("the database path isn't valid UTF-8".to_owned()))?;
 
     let conn = rusqlite::Connection::open(db_path)?;
     conn.busy_timeout(Duration::from_secs(2))?;
-
-    ensure_enough_disk_space(&conn, db_path, available_disk_space)?;
 
     // `VACUUM INTO` uses the auto-vacuum mode of this connection for the copy.
     conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
@@ -215,39 +189,6 @@ fn write_compacted_copy_and_swap(
     Ok(())
 }
 
-/// Make sure there is enough free disk space to write a compacted copy of the
-/// database, see [`vacuum_into_and_swap`].
-fn ensure_enough_disk_space(
-    conn: &rusqlite::Connection,
-    db_path: &Path,
-    available_disk_space: impl FnOnce(&Path) -> io::Result<u64>,
-) -> Result<()> {
-    let pragma =
-        |name: &str| conn.query_row(&format!("PRAGMA {name}"), (), |row| row.get::<_, u64>(0));
-
-    // The compacted copy contains all the pages of the database, except the
-    // free ones. Add 5% for the pointer-map pages that incremental
-    // auto-vacuum adds, and for any approximation.
-    let used_pages = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
-    let copy_size = used_pages.saturating_mul(pragma("page_size")?);
-    let required =
-        copy_size.saturating_add(copy_size / 20).saturating_add(MIN_REMAINING_DISK_SPACE);
-
-    let available = match available_disk_space(db_path) {
-        Ok(available) => available,
-        Err(error) => {
-            warn!(%error, "Failed to get the free disk space");
-            0
-        }
-    };
-
-    if available < required {
-        return Err(Error::InsufficientDiskSpace { required, available });
-    }
-
-    Ok(())
-}
-
 /// Sync the directory containing `path`, so a rename in it is persisted.
 #[cfg(unix)]
 fn sync_parent_dir(path: &Path) -> io::Result<()> {
@@ -279,7 +220,6 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use assert_matches::assert_matches;
     use rusqlite::Connection;
     use tempfile::tempdir;
 
@@ -354,33 +294,5 @@ mod tests {
         assert_eq!(fs::metadata(&db_path).unwrap().len(), size_before);
         assert!(!with_suffix(&db_path, COMPACTED_COPY_SUFFIX).exists());
         assert_eq!(pragma(&other_conn, "auto_vacuum"), "0");
-    }
-
-    #[test]
-    fn test_vacuum_into_and_swap_aborts_if_not_enough_disk_space() {
-        let dir = tempdir().unwrap();
-        let db_path = dir.path().join("db.sqlite3");
-        create_database(&db_path);
-        let size_before = fs::metadata(&db_path).unwrap().len();
-
-        // There is only the margin, not the space for the copy.
-        let error =
-            vacuum_into_and_swap_with(&db_path, |_| Ok(MIN_REMAINING_DISK_SPACE)).unwrap_err();
-        assert_matches!(error, Error::InsufficientDiskSpace { required, available } => {
-            // The copy holds the 10 remaining rows of 50kB.
-            assert!(required > MIN_REMAINING_DISK_SPACE + 10 * 50_000);
-            assert_eq!(available, MIN_REMAINING_DISK_SPACE);
-        });
-
-        // The free disk space can't be known.
-        let error = vacuum_into_and_swap_with(&db_path, |_| Err(io::Error::other("unsupported")))
-            .unwrap_err();
-        assert_matches!(error, Error::InsufficientDiskSpace { available: 0, .. });
-
-        // The original database is untouched, and no copy was written.
-        assert_eq!(fs::metadata(&db_path).unwrap().len(), size_before);
-        assert!(!with_suffix(&db_path, COMPACTED_COPY_SUFFIX).exists());
-        let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(pragma(&conn, "auto_vacuum"), "0");
     }
 }
