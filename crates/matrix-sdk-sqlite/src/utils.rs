@@ -162,8 +162,6 @@ pub(crate) trait SqliteAsyncConnExt {
             self.optimize().await?;
         }
 
-        self.incremental_vacuum().await?;
-
         Ok(())
     }
 
@@ -236,43 +234,6 @@ pub(crate) trait SqliteAsyncConnExt {
         // Otherwise, the database file must be rebuilt.
         if self.query_auto_vacuum().await? == INCREMENTAL {
             warn!("The database doesn't use incremental auto-vacuum");
-        }
-
-        Ok(())
-    }
-
-    /// Reclaim the free pages of the database and give the space back to the
-    /// filesystem.
-    ///
-    /// This only has an effect if the database uses incremental auto-vacuum,
-    /// see [`Self::enable_incremental_auto_vacuum`]. Contrary to
-    /// [`Self::vacuum`], this doesn't defragment the database, but it is much
-    /// cheaper. The WAL is checkpointed afterwards so the database file is
-    /// truncated right away.
-    ///
-    /// Only returns an error in tests, otherwise the error is only logged.
-    async fn incremental_vacuum(&self) -> Result<()> {
-        // `PRAGMA incremental_vacuum` returns one row per freed page, so all
-        // the rows must be stepped through for the pages to be freed.
-        let result = self
-            .prepare("PRAGMA incremental_vacuum;", |mut stmt| {
-                let mut rows = stmt.query(())?;
-                while rows.next()?.is_some() {}
-                Ok(())
-            })
-            .await;
-
-        if let Err(error) = result {
-            #[cfg(not(any(test, debug_assertions)))]
-            tracing::warn!("Failed to run incremental vacuum on database: {error}");
-
-            #[cfg(any(test, debug_assertions))]
-            return Err(error.into());
-        } else {
-            trace!("Incremental vacuum complete");
-            // In WAL mode, the database file is only truncated when the WAL is
-            // checkpointed, so do it now to give the space back immediately.
-            self.wal_checkpoint().await;
         }
 
         Ok(())

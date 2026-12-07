@@ -3029,54 +3029,6 @@ mod encrypted_tests {
         assert_eq!(query_auto_vacuum(&store).await, 2);
     }
 
-    #[async_test]
-    async fn test_incremental_vacuum_shrinks_database_file_on_open() {
-        let tmpdir_path = new_state_store_workspace();
-        let db_path = tmpdir_path.join(super::DATABASE_NAME);
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
-
-        let freelist_count = async |store: &SqliteStateStore| {
-            store
-                .write()
-                .await
-                .unwrap()
-                .query_row("PRAGMA freelist_count", (), |row| row.get::<_, u32>(0))
-                .await
-                .unwrap()
-        };
-
-        // Write a lot of data, then remove it, so the database has a lot of
-        // free pages.
-        let size_with_free_pages = {
-            let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
-
-            for i in 0..10 {
-                store
-                    .set_custom_value(format!("key{i}").as_bytes(), vec![42; 100_000])
-                    .await
-                    .unwrap();
-            }
-            for i in 0..10 {
-                store.remove_custom_value(format!("key{i}").as_bytes()).await.unwrap();
-            }
-
-            assert!(freelist_count(&store).await > 0);
-
-            store.close().await.unwrap();
-            std::fs::metadata(&db_path).unwrap().len()
-        };
-
-        // Opening the store again gives the free pages back to the filesystem.
-        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
-        assert_eq!(freelist_count(&store).await, 0);
-
-        let size_after_open = std::fs::metadata(&db_path).unwrap().len();
-        assert!(
-            size_after_open < size_with_free_pages,
-            "{size_after_open} should be smaller than {size_with_free_pages}"
-        );
-    }
-
     statestore_integration_tests!();
 }
 
