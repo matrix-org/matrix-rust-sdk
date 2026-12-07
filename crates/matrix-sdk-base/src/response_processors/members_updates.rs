@@ -24,17 +24,20 @@ pub fn collect(state_changes: &StateChanges) -> BTreeMap<OwnedRoomId, RoomMember
     let mut updates = BTreeMap::new();
 
     for (room_id, state) in &state_changes.state {
-        if let Some(member_events) = state.get(&StateEventType::RoomMember) {
-            // The state keys of the member events are the user IDs of the
-            // members.
-            let user_ids: BTreeSet<OwnedUserId> = member_events
-                .keys()
-                .filter_map(|state_key| UserId::parse(state_key).ok())
-                .collect();
+        // The state keys of the member events are the user IDs of the members.
+        let user_ids: BTreeSet<OwnedUserId> = state
+            .get(&StateEventType::RoomMember)
+            .into_iter()
+            .flat_map(|member_events| member_events.keys())
+            .filter_map(|state_key| UserId::parse(state_key).ok())
+            .collect();
+        let power_levels_changed = state.contains_key(&StateEventType::RoomPowerLevels);
 
-            if !user_ids.is_empty() {
-                updates.insert(room_id.clone(), RoomMembersUpdate::Partial(user_ids));
-            }
+        if !user_ids.is_empty() || power_levels_changed {
+            updates.insert(
+                room_id.clone(),
+                RoomMembersUpdate::Partial { user_ids, power_levels_changed },
+            );
         }
     }
 

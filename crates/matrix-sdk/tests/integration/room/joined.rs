@@ -1294,7 +1294,7 @@ async fn test_room_member_updates_sender_on_partial_members_update() {
     // The member updates sender emits a partial update with the user ids of the
     // members
     let next = assert_recv_with_timeout!(receiver, 100);
-    assert_let!(RoomMembersUpdate::Partial(user_ids) = next);
+    assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false } = next);
     assert_eq!(user_ids, BTreeSet::from([user_id.into()]));
 }
 
@@ -1324,7 +1324,7 @@ async fn test_room_member_updates_sender_on_any_member_event() {
 
     // Then a partial update with her user ID is sent.
     let next = assert_recv_with_timeout!(receiver, 100);
-    assert_let!(RoomMembersUpdate::Partial(user_ids) = next);
+    assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false } = next);
     assert_eq!(user_ids, BTreeSet::from([User::Alice.into()]));
     assert!(receiver.is_empty());
 
@@ -1339,7 +1339,7 @@ async fn test_room_member_updates_sender_on_any_member_event() {
 
     // Then a partial update with her user ID is sent.
     let next = assert_recv_with_timeout!(receiver, 100);
-    assert_let!(RoomMembersUpdate::Partial(user_ids) = next);
+    assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: false } = next);
     assert_eq!(user_ids, BTreeSet::from([User::Alice.into()]));
     assert!(receiver.is_empty());
 
@@ -1352,6 +1352,51 @@ async fn test_room_member_updates_sender_on_any_member_event() {
         .await;
 
     // Then nothing is sent.
+    assert!(receiver.is_empty());
+}
+
+#[async_test]
+async fn test_room_member_updates_sender_on_power_levels_event() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let f = EventFactory::new().default_room();
+
+    // Given a room whose members updates are subscribed to.
+    let room = server.sync_default_joined_room(&client).await;
+
+    let mut receiver = room.room_member_updates_sender.subscribe();
+    assert!(receiver.is_empty());
+
+    // When the power levels change.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_state_event(
+                f.power_levels().set_users([(User::Alice, 100)]).sender(User::Alice),
+            ),
+        )
+        .await;
+
+    // Then a partial update with the power levels flag is sent.
+    let next = assert_recv_with_timeout!(receiver, 100);
+    assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: true } = next);
+    assert!(user_ids.is_empty());
+    assert!(receiver.is_empty());
+
+    // When Bob joins and the power levels change in the same sync.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_event(f.member(User::Bob))
+                .add_state_event(f.power_levels().set_users([(User::Bob, 50)]).sender(User::Alice)),
+        )
+        .await;
+
+    // Then a single partial update is sent to cover both changes.
+    let next = assert_recv_with_timeout!(receiver, 100);
+    assert_let!(RoomMembersUpdate::Partial { user_ids, power_levels_changed: true } = next);
+    assert_eq!(user_ids, BTreeSet::from([User::Bob.into()]));
     assert!(receiver.is_empty());
 }
 
