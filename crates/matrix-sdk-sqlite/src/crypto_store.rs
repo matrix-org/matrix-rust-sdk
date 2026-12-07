@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     fmt,
     ops::Deref,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -113,6 +113,7 @@ impl SqliteCryptoStore {
         conn: Connection,
         pool_config: &PoolConfig,
         runtime_config: RuntimeConfig,
+        full_database_path: PathBuf,
     ) -> Result<Self, OpenStoreError> {
         let store_cipher = match secret {
             Some(s) => Some(Arc::new(conn.get_or_create_store_cipher(s).await?)),
@@ -122,10 +123,10 @@ impl SqliteCryptoStore {
         Ok(Self {
             store_cipher,
             connections: Arc::new(
-                MaybeConnections::new(Connections {
-                    pool,
-                    write_connection: Arc::new(Mutex::new(conn)),
-                })
+                MaybeConnections::new(
+                    Connections { pool, write_connection: Arc::new(Mutex::new(conn)) },
+                    full_database_path,
+                )
                 .await,
             ),
             pool_config: pool_config.clone(),
@@ -141,7 +142,10 @@ impl SqliteCryptoStore {
         path: impl AsRef<Path>,
         passphrase: Option<&str>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).passphrase(passphrase)).await
+        Self::open_with_config(
+            &SqliteStoreConfig::new(path).name(DATABASE_NAME).passphrase(passphrase),
+        )
+        .await
     }
 
     /// Open the SQLite-based crypto store at the given path using the given key
@@ -150,19 +154,26 @@ impl SqliteCryptoStore {
         path: impl AsRef<Path>,
         key: Option<&[u8]>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).key(key)).await
+        Self::open_with_config(&SqliteStoreConfig::new(path).name(DATABASE_NAME).key(key)).await
     }
 
     /// Open the SQLite-based crypto store with the config open config.
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir)?;
 
-        let pool = config.build_pool_of_connections(DATABASE_NAME);
+        let pool = config.build_pool_of_connections();
         let pool_config = config.pool_config();
         let runtime_config = config.runtime_config();
+        let full_database_path = config.full_database_path();
 
-        let this =
-            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
+        let this = Self::open_with_pool(
+            pool,
+            config.secret.clone(),
+            pool_config,
+            runtime_config,
+            full_database_path,
+        )
+        .await?;
 
         this.write().await?.apply_runtime_config(runtime_config).await?;
 
@@ -176,6 +187,7 @@ impl SqliteCryptoStore {
         secret: Option<Secret>,
         pool_config: &PoolConfig,
         runtime_config: RuntimeConfig,
+        full_database_path: PathBuf,
     ) -> Result<Self, OpenStoreError> {
         crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
 
@@ -188,7 +200,9 @@ impl SqliteCryptoStore {
 
         let version = initialize_store(&conn, version).await?;
 
-        let store = Self::create_raw(secret, pool, conn, pool_config, runtime_config).await?;
+        let store =
+            Self::create_raw(secret, pool, conn, pool_config, runtime_config, full_database_path)
+                .await?;
 
         run_migrations(&store, version, None).await?;
 
@@ -1980,8 +1994,9 @@ mod tests {
 
     #[async_test]
     async fn test_pool_size() {
-        let store_open_config =
-            SqliteStoreConfig::new(TMP_DIR.path().join("test_pool_size")).pool_desired_size(42);
+        let store_open_config = SqliteStoreConfig::new(TMP_DIR.path().join("test_pool_size"))
+            .name("test")
+            .pool_desired_size(42);
 
         let store = SqliteCryptoStore::open_with_config(&store_open_config).await.unwrap();
 
@@ -2351,8 +2366,8 @@ mod tests {
 
         // Create a database with version 16
         let tmpdir = tempdir().unwrap();
-        let config = SqliteStoreConfig::new(tmpdir.path());
-        let pool = config.build_pool_of_connections(super::DATABASE_NAME);
+        let config = SqliteStoreConfig::new(tmpdir.path()).name(super::DATABASE_NAME);
+        let pool = config.build_pool_of_connections();
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
         let old_data_store = SqliteCryptoStore::create_raw(
@@ -2361,6 +2376,7 @@ mod tests {
             conn,
             config.pool_config(),
             config.runtime_config(),
+            config.full_database_path(),
         )
         .await
         .unwrap();
@@ -2424,8 +2440,8 @@ mod tests {
 
         // Create a database with version 16
         let tmpdir = tempdir().unwrap();
-        let config = SqliteStoreConfig::new(tmpdir.path());
-        let pool = config.build_pool_of_connections(super::DATABASE_NAME);
+        let config = SqliteStoreConfig::new(tmpdir.path()).name(super::DATABASE_NAME);
+        let pool = config.build_pool_of_connections();
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
         let old_data_store = SqliteCryptoStore::create_raw(
@@ -2434,6 +2450,7 @@ mod tests {
             conn,
             config.pool_config(),
             config.runtime_config(),
+            config.full_database_path(),
         )
         .await
         .unwrap();
@@ -2628,7 +2645,7 @@ mod close_reopen_tests {
     async fn test_close_completes_without_timeout() {
         let store = new_store("close_no_timeout").await;
 
-        // Close should complete quickly without hitting the 5s timeout.
+        // Close should complete quickly.
         let start = std::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();

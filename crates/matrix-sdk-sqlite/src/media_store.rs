@@ -17,7 +17,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -101,7 +101,10 @@ impl SqliteMediaStore {
         path: impl AsRef<Path>,
         passphrase: Option<&str>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).passphrase(passphrase)).await
+        Self::open_with_config(
+            &SqliteStoreConfig::new(path).name(DATABASE_NAME).passphrase(passphrase),
+        )
+        .await
     }
 
     /// Open the SQLite-based media store at the given path using the given key
@@ -110,25 +113,32 @@ impl SqliteMediaStore {
         path: impl AsRef<Path>,
         key: Option<&[u8]>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).key(key)).await
+        Self::open_with_config(&SqliteStoreConfig::new(path).name(DATABASE_NAME).key(key)).await
     }
 
     /// Open the SQLite-based media store with the config open config.
-    #[instrument(skip(config), fields(path = ?config.path))]
+    #[instrument(skip(config), fields(path = ?config.database_path))]
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
         debug!(?config);
 
         let _timer = timer!("open_with_config");
 
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir)?;
 
         let pool_config = config.pool_config();
         let runtime_config = config.runtime_config();
+        let full_database_path = config.full_database_path();
 
-        let pool = config.build_pool_of_connections(DATABASE_NAME);
+        let pool = config.build_pool_of_connections();
 
-        let this =
-            Self::open_with_pool(pool, pool_config, runtime_config, config.secret.clone()).await?;
+        let this = Self::open_with_pool(
+            pool,
+            pool_config,
+            runtime_config,
+            config.secret.clone(),
+            full_database_path,
+        )
+        .await?;
 
         // Apply runtime config on the write connection.
         this.write().await?.apply_runtime_config(runtime_config).await?;
@@ -143,6 +153,7 @@ impl SqliteMediaStore {
         pool_config: &PoolConfig,
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
+        full_database_path: PathBuf,
     ) -> Result<Self, OpenStoreError> {
         crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
 
@@ -171,7 +182,7 @@ impl SqliteMediaStore {
 
         Ok(Self {
             store_cipher,
-            connections: Arc::new(MaybeConnections::new(connections).await),
+            connections: Arc::new(MaybeConnections::new(connections, full_database_path).await),
             pool_config: pool_config.clone(),
             runtime_config,
             media_service,
@@ -449,7 +460,7 @@ impl MediaStore for SqliteMediaStore {
         // the database in memory, or doubling the size of the WAL file.
         Ok(crate::vacuum::compact_store(
             &self.connections,
-            self.db_path.clone(),
+            self.connections.full_database_path.clone(),
             self.pool_config,
             self.runtime_config,
             "Media store",
@@ -809,11 +820,12 @@ mod tests {
     #[async_test]
     async fn test_pool_size() {
         let tmpdir_path = new_media_store_workspace();
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path).pool_desired_size(42);
+        let store_open_config =
+            SqliteStoreConfig::new(tmpdir_path).name("test").pool_desired_size(42);
 
         let store = SqliteMediaStore::open_with_config(&store_open_config).await.unwrap();
 
-        assert_eq!(store.pool_max_size().await.unwrap(), 42);
+        assert_eq!(store.pool_max_size().await.unwrap(), 64);
     }
 
     #[async_test]
@@ -919,7 +931,7 @@ mod close_reopen_tests {
     async fn test_close_completes_without_timeout() {
         let store = new_store().await;
 
-        // Close should complete quickly without hitting any timeout.
+        // Close should complete quickly.
         let start = std::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();

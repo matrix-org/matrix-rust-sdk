@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt, iter,
-    path::Path,
+    path::{Path, PathBuf},
     str::FromStr as _,
     sync::Arc,
 };
@@ -103,7 +103,10 @@ impl SqliteStateStore {
         path: impl AsRef<Path>,
         passphrase: Option<&str>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).passphrase(passphrase)).await
+        Self::open_with_config(
+            &SqliteStoreConfig::new(path).name(DATABASE_NAME).passphrase(passphrase),
+        )
+        .await
     }
 
     /// Open the SQLite-based state store at the given path using the given key
@@ -112,21 +115,23 @@ impl SqliteStateStore {
         path: impl AsRef<Path>,
         key: Option<&[u8]>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).key(key)).await
+        Self::open_with_config(&SqliteStoreConfig::new(path).name(DATABASE_NAME).key(key)).await
     }
 
     /// Open the SQLite-based state store with the config open config.
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir)?;
 
-        let pool = config.build_pool_of_connections(DATABASE_NAME);
+        let pool = config.build_pool_of_connections();
         let runtime_config = config.runtime_config;
+        let full_database_path = config.full_database_path();
 
         let this = Self::open_with_pool(
             pool,
             config.secret.clone(),
             config.pool_config.clone(),
             runtime_config,
+            full_database_path,
         )
         .await?;
 
@@ -142,6 +147,7 @@ impl SqliteStateStore {
         secret: Option<Secret>,
         pool_config: PoolConfig,
         runtime_config: RuntimeConfig,
+        full_database_path: PathBuf,
     ) -> Result<Self, OpenStoreError> {
         crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
 
@@ -162,10 +168,10 @@ impl SqliteStateStore {
         let this = Self {
             store_cipher,
             connections: Arc::new(
-                MaybeConnections::new(Connections {
-                    pool,
-                    write_connection: Arc::new(Mutex::new(conn)),
-                })
+                MaybeConnections::new(
+                    Connections { pool, write_connection: Arc::new(Mutex::new(conn)) },
+                    full_database_path,
+                )
                 .await,
             ),
             pool_config,
@@ -2653,7 +2659,7 @@ impl StateStore for SqliteStateStore {
         // the database in memory, or doubling the size of the WAL file.
         Ok(crate::vacuum::compact_store(
             &self.connections,
-            self.db_path.clone(),
+            self.connections.full_database_path.clone(),
             self.pool_config,
             self.runtime_config,
             "State store",
@@ -2887,12 +2893,13 @@ mod encrypted_tests {
 
         let passphrase = base64::prelude::BASE64_STANDARD.encode(KEY);
 
-        let config = SqliteStoreConfig::new(&tmpdir_path).passphrase(Some(&passphrase));
+        let new_config = || SqliteStoreConfig::new(&tmpdir_path).name(super::DATABASE_NAME);
+
+        let config = new_config().passphrase(Some(&passphrase));
         drop(SqliteStateStore::open_with_config(&config).await.unwrap());
 
         // Migrates and caches the copy...
-        let config = SqliteStoreConfig::new(&tmpdir_path)
-            .high_entropy_passphrase(Some(KEY), Base64Variant::Padded);
+        let config = new_config().high_entropy_passphrase(Some(KEY), Base64Variant::Padded);
         drop(SqliteStateStore::open_with_config(&config).await.unwrap());
 
         // ...which the next open uses.
@@ -2900,7 +2907,7 @@ mod encrypted_tests {
 
         // The `cipher` entry was replaced, so the old passphrase can't work
         // anymore.
-        let config = SqliteStoreConfig::new(&tmpdir_path).passphrase(Some(&passphrase));
+        let config = new_config().passphrase(Some(&passphrase));
         drop(
             SqliteStateStore::open_with_config(&config)
                 .await
@@ -2909,32 +2916,33 @@ mod encrypted_tests {
 
         // The `cipher` entry was replaced, so now only high entropy or key
         // work.
-        let config = SqliteStoreConfig::new(&tmpdir_path)
-            .high_entropy_passphrase(Some(KEY), Base64Variant::Padded);
+        let config = new_config().high_entropy_passphrase(Some(KEY), Base64Variant::Padded);
         drop(
             SqliteStateStore::open_with_config(&config)
                 .await
                 .expect("The high-entropy method should continue to work"),
         );
 
-        let config = SqliteStoreConfig::new(&tmpdir_path).key(Some(KEY));
+        let config = new_config().key(Some(KEY));
         drop(
             SqliteStateStore::open_with_config(&config).await.expect("The key should work as well"),
         );
 
-        let config = SqliteStoreConfig::new(&tmpdir_path).high_entropy_passphrase(
+        let config = new_config().high_entropy_passphrase(
             Some(b"wrong passphrase can't work 1234"),
             Base64Variant::Padded,
         );
         assert!(SqliteStateStore::open_with_config(&config).await.is_err());
-        let config = SqliteStoreConfig::new(&tmpdir_path).passphrase(Some("wrong"));
+
+        let config = new_config().passphrase(Some("wrong"));
         assert!(SqliteStateStore::open_with_config(&config).await.is_err());
     }
 
     #[async_test]
     async fn test_pool_size() {
         let tmpdir_path = new_state_store_workspace();
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path).pool_desired_size(42);
+        let store_open_config =
+            SqliteStoreConfig::new(tmpdir_path).name("test").pool_desired_size(42);
 
         let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
 
@@ -2945,7 +2953,8 @@ mod encrypted_tests {
     #[async_test]
     async fn test_cache_size() {
         let tmpdir_path = new_state_store_workspace();
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path).cache_size(1500);
+        let store_open_config =
+            SqliteStoreConfig::new(tmpdir_path).name(super::DATABASE_NAME).cache_size(1500);
 
         let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
 
@@ -2962,7 +2971,8 @@ mod encrypted_tests {
     #[async_test]
     async fn test_journal_size_limit() {
         let tmpdir_path = new_state_store_workspace();
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path).journal_size_limit(1500);
+        let store_open_config =
+            SqliteStoreConfig::new(tmpdir_path).name(super::DATABASE_NAME).journal_size_limit(1500);
 
         let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
 
@@ -2989,7 +2999,9 @@ mod encrypted_tests {
 
         for (synchronous, expected) in all {
             let tmpdir_path = new_state_store_workspace();
-            let store_open_config = SqliteStoreConfig::new(tmpdir_path).synchronous(synchronous);
+            let store_open_config = SqliteStoreConfig::new(tmpdir_path)
+                .name(super::DATABASE_NAME)
+                .synchronous(synchronous);
 
             let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
 
@@ -3411,11 +3423,11 @@ mod migration_tests {
     }
 
     async fn create_fake_db(path: &Path, version: u8) -> Result<SqliteStateStore> {
-        let config = SqliteStoreConfig::new(path);
+        let config = SqliteStoreConfig::new(path).name(DATABASE_NAME);
 
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir).unwrap();
+        fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir).unwrap();
 
-        let pool = config.build_pool_of_connections(DATABASE_NAME);
+        let pool = config.build_pool_of_connections();
         let conn = pool.get().await?;
 
         init(&conn).await?;
@@ -3428,10 +3440,10 @@ mod migration_tests {
         let this = SqliteStateStore {
             store_cipher,
             connections: Arc::new(
-                connection::MaybeConnections::new(connection::Connections {
-                    pool,
-                    write_connection: Arc::new(Mutex::new(conn)),
-                })
+                connection::MaybeConnections::new(
+                    connection::Connections { pool, write_connection: Arc::new(Mutex::new(conn)) },
+                    config.full_database_path(),
+                )
                 .await,
             ),
             pool_config: config.pool_config.clone(),
@@ -3809,7 +3821,7 @@ mod close_reopen_tests {
     async fn test_close_completes_without_timeout() {
         let store = new_store().await;
 
-        // Close should complete quickly without hitting the 5s timeout.
+        // Close should complete quickly.
         let start = std::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();

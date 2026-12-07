@@ -27,21 +27,20 @@ pub type Pool = flaque::Pool<LockedSqliteConnection, flaque::Sync<SqliteConnecti
 
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
-    pub database_path: PathBuf,
     pub desired_size: usize,
 }
 
 #[derive(Debug)]
 pub struct SqliteConnectionBuilder {
-    pub(crate) database_path: PathBuf,
+    pub(crate) full_database_path: PathBuf,
     runtime_config: crate::RuntimeConfig,
 }
 
 impl SqliteConnectionBuilder {
     /// Creates a new [`ObjectBuilder`] for a database.
     #[must_use]
-    pub(crate) fn new(database_path: PathBuf, runtime_config: crate::RuntimeConfig) -> Self {
-        Self { database_path, runtime_config }
+    pub(crate) fn new(full_database_path: PathBuf, runtime_config: crate::RuntimeConfig) -> Self {
+        Self { full_database_path, runtime_config }
     }
 }
 
@@ -49,10 +48,10 @@ impl flaque::SyncBuilder<LockedSqliteConnection> for SqliteConnectionBuilder {
     type Error = rusqlite::Error;
 
     fn build_object(&self) -> Result<LockedSqliteConnection, Self::Error> {
-        let path = self.database_path.clone();
+        let full_database_path = self.full_database_path.clone();
         let pragmas = self.runtime_config.connection_pragmas();
 
-        let conn = rusqlite::Connection::open(path)?;
+        let conn = rusqlite::Connection::open(full_database_path)?;
         conn.execute_batch(&pragmas)?;
 
         Ok(Mutex::new(conn))
@@ -73,14 +72,23 @@ pub(crate) struct Connections {
 /// It derefs to `Mutex<Option<ConnectionsInner>>`, where `Some` means the
 /// store is active and `None` means it is closed.
 pub(crate) struct MaybeConnections {
+    /// The connections.
+    ///
+    /// `Some(_)` if the pool is opened, `None` if closed.
     inner: Mutex<Option<Connections>>,
+
+    /// The full database path.
+    ///
+    /// Copy of [`super::SqliteStoreConfig::database_path`] and
+    /// [`super::SqliteStoreConfig::database_name`].
+    pub full_database_path: PathBuf,
 }
 
 impl MaybeConnections {
     /// Create a new wrapper for an active store.
     #[allow(clippy::unused_async)]
-    pub async fn new(connections: Connections) -> Self {
-        Self { inner: Mutex::new(Some(connections)) }
+    pub async fn new(connections: Connections, full_database_path: PathBuf) -> Self {
+        Self { inner: Mutex::new(Some(connections)), full_database_path }
     }
 }
 
@@ -136,11 +144,11 @@ pub(crate) async fn close_connections(connections: &MaybeConnections) {
 ///
 /// Idempotent: if the store is already active this is a no-op.
 pub(crate) async fn reopen_connections(
-    connections: &MaybeConnections,
+    maybe_connections: &MaybeConnections,
     pool_config: PoolConfig,
     runtime_config: crate::RuntimeConfig,
 ) -> crate::error::Result<()> {
-    let mut connections = connections.lock().await;
+    let mut connections = maybe_connections.lock().await;
 
     if connections.is_some() {
         // Not closed — idempotent.
@@ -150,7 +158,7 @@ pub(crate) async fn reopen_connections(
     // Rebuild the pool.
     let pool = flaque::Pool::new(
         pool_config.desired_size,
-        SqliteConnectionBuilder::new(pool_config.database_path, runtime_config),
+        SqliteConnectionBuilder::new(maybe_connections.full_database_path.clone(), runtime_config),
     );
 
     let write_connection = pool.get().await?;

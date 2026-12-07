@@ -36,6 +36,7 @@ mod utils;
 mod vacuum;
 use std::{
     cmp::max,
+    ffi::{OsStr, OsString},
     fmt,
     path::{Path, PathBuf},
 };
@@ -95,7 +96,9 @@ pub enum Base64Variant {
 #[derive(Clone)]
 pub struct SqliteStoreConfig {
     /// Path to the database, without the file name.
-    path: PathBuf,
+    database_path: PathBuf,
+    /// Filename of the database.
+    database_name: Option<OsString>,
     /// Secret to open the store, if any
     secret: Option<Secret>,
     /// The pool configuration for [`flaque`].
@@ -108,7 +111,8 @@ impl fmt::Debug for SqliteStoreConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SqliteStoreConfig")
-            .field("path", &self.path)
+            .field("database_path", &self.database_path)
+            .field("database_name", &self.database_name)
             .field("pool_config", &self.pool_config)
             .field("runtime_config", &self.runtime_config)
             .finish_non_exhaustive()
@@ -124,16 +128,16 @@ const POOL_MINIMUM_SIZE: usize = 2;
 impl SqliteStoreConfig {
     /// Create a new [`SqliteStoreConfig`] with a path representing the
     /// directory containing the store database.
-    pub fn new<P>(path: P) -> Self
+    pub fn new<P>(database_path: P) -> Self
     where
         P: AsRef<Path>,
     {
-        let path = path.as_ref().to_path_buf();
+        let database_path = database_path.as_ref().to_path_buf();
 
         Self {
-            path: path.clone(),
+            database_path: database_path.clone(),
+            database_name: None,
             pool_config: PoolConfig {
-                database_path: path,
                 desired_size: max(POOL_MINIMUM_SIZE, num_cpus::get_physical() * 4),
             },
             runtime_config: RuntimeConfig::default(),
@@ -163,12 +167,23 @@ impl SqliteStoreConfig {
             .journal_size_limit(2_000_000)
     }
 
-    /// Override the path.
+    /// Override the database path.
     pub fn path<P>(mut self, path: P) -> Self
     where
         P: AsRef<Path>,
     {
-        self.path = path.as_ref().to_path_buf();
+        self.database_path = path.as_ref().to_path_buf();
+        self
+    }
+
+    /// Override the database name.
+    ///
+    /// This is an internal API, to use by the stores themselves.
+    fn name<N>(mut self, name: N) -> Self
+    where
+        N: AsRef<OsStr>,
+    {
+        self.database_name = Some(name.as_ref().to_owned());
         self
     }
 
@@ -326,13 +341,24 @@ impl SqliteStoreConfig {
         self.runtime_config
     }
 
-    /// Build a pool of active connections to a particular database.
-    pub fn build_pool_of_connections(&self, database_name: &str) -> connection::Pool {
-        let path = self.path.join(database_name);
+    /// Calculates the full database path.
+    ///
+    /// # Panics
+    ///
+    /// It panics if [`Self::name`] has not been called to set a database name.
+    fn full_database_path(&self) -> PathBuf {
+        self.database_path
+            .join(self.database_name.as_ref().expect("`database_name` must be set at this point"))
+    }
 
+    /// Build a pool of active connections to a particular database.
+    fn build_pool_of_connections(&self) -> connection::Pool {
         flaque::Pool::new(
             self.pool_config().desired_size,
-            connection::SqliteConnectionBuilder::new(path, self.runtime_config),
+            connection::SqliteConnectionBuilder::new(
+                self.full_database_path(),
+                self.runtime_config,
+            ),
         )
     }
 }
@@ -481,7 +507,7 @@ mod tests {
             .journal_size_limit(44)
             .synchronous(Synchronous::Off);
 
-        assert_eq!(store_config.path, PathBuf::from("foo"));
+        assert_eq!(store_config.database_path, PathBuf::from("foo"));
         assert_eq!(store_config.secret, Some(Secret::PassPhrase("bar".to_owned().into())));
         assert_eq!(store_config.pool_config.desired_size, 42);
         assert!(store_config.runtime_config.optimize.not());
@@ -503,7 +529,7 @@ mod tests {
             .journal_size_limit(44)
             .synchronous(Synchronous::Extra);
 
-        assert_eq!(store_config.path, PathBuf::from("foo"));
+        assert_eq!(store_config.database_path, PathBuf::from("foo"));
         assert_eq!(
             store_config.secret,
             Some(Secret::Key(Zeroizing::new(vec![
@@ -522,7 +548,7 @@ mod tests {
     fn test_store_config_path() {
         let store_config = SqliteStoreConfig::new(Path::new("foo")).path(Path::new("bar"));
 
-        assert_eq!(store_config.path, PathBuf::from("bar"));
+        assert_eq!(store_config.database_path, PathBuf::from("bar"));
     }
 
     #[test]
