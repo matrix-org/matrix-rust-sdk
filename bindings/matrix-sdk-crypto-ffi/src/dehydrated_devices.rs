@@ -102,7 +102,7 @@ impl DehydratedDevices {
         Ok(ret)
     }
 
-    /// Get the cached dehydrated device pickle key if any.
+    /// Get the cached dehydration key if any.
     ///
     /// None if the key was not previously cached (via
     /// [`Self::save_dehydrated_device_pickle_key`]).
@@ -118,7 +118,7 @@ impl DehydratedDevices {
             .map(crate::DehydratedDeviceKey::from))
     }
 
-    /// Store the dehydrated device pickle key in the crypto store.
+    /// Store the dehydration key in the crypto store.
     ///
     /// This is useful if the client wants to periodically rotate dehydrated
     /// devices to avoid OTK exhaustion and accumulated to_device problems.
@@ -126,11 +126,11 @@ impl DehydratedDevices {
         &self,
         pickle_key: &crate::DehydratedDeviceKey,
     ) -> Result<(), CryptoStoreError> {
-        let pickle_key = InnerDehydratedDeviceKey::from_slice(&pickle_key.inner)?;
-        Ok(self.runtime.block_on(self.inner.save_dehydrated_device_pickle_key(&pickle_key))?)
+        let dehydration_key = InnerDehydratedDeviceKey::from_slice(&pickle_key.inner)?;
+        Ok(self.runtime.block_on(self.inner.save_dehydrated_device_pickle_key(&dehydration_key))?)
     }
 
-    /// Deletes the previously stored dehydrated device pickle key.
+    /// Deletes the previously stored dehydration key.
     pub fn delete_dehydrated_device_key(&self) -> Result<(), CryptoStoreError> {
         Ok(self.runtime.block_on(self.inner.delete_dehydrated_device_pickle_key())?)
     }
@@ -247,11 +247,11 @@ mod tests {
     fn test_creating_dehydrated_key_failure() {
         let bytes = [0u8; 24];
 
-        let pickle_key = DehydratedDeviceKey::from_slice(&bytes);
+        let dehydration_key = DehydratedDeviceKey::from_slice(&bytes);
 
-        assert!(pickle_key.is_err());
+        assert!(dehydration_key.is_err());
 
-        match pickle_key {
+        match dehydration_key {
             Err(DehydrationError::PickleKey(KeyError::InvalidKeyLength { length, .. })) => {
                 assert_eq!(bytes.len(), length);
             }
