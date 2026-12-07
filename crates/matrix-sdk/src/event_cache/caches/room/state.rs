@@ -609,12 +609,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         )
         .await?;
 
-        let from_send_queue = events.iter().any(|event| event.from_send_queue);
+        let from_send_queue = events.iter().any(|event| event.waiting_on_remote_echo);
 
         // Sync was faster than the send response: keep its copy, which is the
         // authoritative one.
         events.retain(|event| {
-            !event.from_send_queue
+            !event.waiting_on_remote_echo
                 || !in_memory_duplicated_event_ids
                     .iter()
                     .chain(&in_store_duplicated_event_ids)
@@ -678,7 +678,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                     .find_map(|(p, event)| (p == *position).then(|| event.clone()))
                     .expect("a send queue event must exist at its position");
 
-                event.from_send_queue = false;
+                event.waiting_on_remote_echo = false;
                 linked_chunk
                     .replace_event_at(*position, event)
                     .expect("a send queue event must exist at its position");
@@ -778,7 +778,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                     .map(move |(index, event)| (Position::new(chunk_identifier, index), event))
             })
             .take_while(|(_, event)| event.sender().as_ref() == Some(own_user_id))
-            .filter(|(_, event)| event.from_send_queue)
+            .filter(|(_, event)| event.waiting_on_remote_echo)
             .filter_map(|(position, event)| Some((position, event.event_id()?.to_owned())))
             .collect::<Vec<_>>();
 
@@ -793,7 +793,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// them, so they stay at the back. Our sent events from the send queue go
     /// at the back.
     fn insert_live_event_before_send_queue_events(&mut self, event: Event) {
-        let send_queue_events = if event.from_send_queue {
+        let send_queue_events = if event.waiting_on_remote_echo {
             Vec::new()
         } else {
             self.send_queue_events_after_last_gap()

@@ -437,7 +437,7 @@ impl RoomEventCacheInner {
     ///
     /// The event is inserted if and only if the cache is not empty.
     async fn insert_sent_event_from_send_queue(&self, mut event: Event) -> Result<()> {
-        event.from_send_queue = true;
+        event.waiting_on_remote_echo = true;
 
         let state = self.state.write().await?;
 
