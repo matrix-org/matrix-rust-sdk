@@ -735,10 +735,10 @@ impl Account {
     }
 
     #[cfg(feature = "unstable-msc3814")]
-    pub(crate) fn dehydrate(&self, pickle_key: &[u8; 32]) -> Raw<DehydratedDeviceData> {
+    pub(crate) fn dehydrate(&self, dehydration_key: &[u8; 32]) -> Raw<DehydratedDeviceData> {
         let dehydration_result = self
             .inner
-            .to_dehydrated_device(pickle_key)
+            .to_dehydrated_device(dehydration_key)
             .expect("We should be able to convert a freshly created Account into a libolm pickle");
 
         let data = DehydratedDeviceData::V2(DehydratedDeviceV2::new(
@@ -750,7 +750,7 @@ impl Account {
 
     #[cfg(feature = "unstable-msc3814")]
     pub(crate) fn rehydrate(
-        pickle_key: &[u8; 32],
+        dehydration_key: &[u8; 32],
         user_id: &UserId,
         device_id: &DeviceId,
         device_data: Raw<DehydratedDeviceData>,
@@ -759,14 +759,17 @@ impl Account {
 
         match data {
             DehydratedDeviceData::V1(d) => {
-                let pickle_key = expand_legacy_pickle_key(pickle_key, device_id);
+                let pickle_key = expand_legacy_pickle_key(dehydration_key, device_id);
                 let account =
                     InnerAccount::from_libolm_pickle(&d.device_pickle, pickle_key.as_ref())?;
                 Ok(Self::new_helper(account, user_id, device_id))
             }
             DehydratedDeviceData::V2(d) => {
-                let account =
-                    InnerAccount::from_dehydrated_device(&d.device_pickle, &d.nonce, pickle_key)?;
+                let account = InnerAccount::from_dehydrated_device(
+                    &d.device_pickle,
+                    &d.nonce,
+                    dehydration_key,
+                )?;
                 Ok(Self::new_helper(account, user_id, device_id))
             }
             _ => Err(DehydrationError::Json(serde_json::Error::custom(format!(
@@ -779,10 +782,10 @@ impl Account {
     /// Produce a dehydrated device using a format described in an older version
     /// of MSC3814.
     #[cfg(all(test, feature = "unstable-msc3814"))]
-    pub(crate) fn legacy_dehydrate(&self, pickle_key: &[u8; 32]) -> Raw<DehydratedDeviceData> {
+    pub(crate) fn legacy_dehydrate(&self, dehydration_key: &[u8; 32]) -> Raw<DehydratedDeviceData> {
         use ruma::api::client::dehydrated_device::DehydratedDeviceV1;
 
-        let pickle_key = expand_legacy_pickle_key(pickle_key, &self.device_id);
+        let pickle_key = expand_legacy_pickle_key(dehydration_key, &self.device_id);
         let device_pickle = self
             .inner
             .to_libolm_pickle(pickle_key.as_ref())

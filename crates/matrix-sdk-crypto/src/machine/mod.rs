@@ -305,11 +305,11 @@ impl OlmMachine {
     #[cfg(feature = "unstable-msc3814")]
     pub(crate) async fn rehydrate(
         &self,
-        pickle_key: &[u8; 32],
+        dehydration_key: &[u8; 32],
         device_id: &DeviceId,
         device_data: Raw<ruma::api::client::dehydrated_device::DehydratedDeviceData>,
     ) -> Result<OlmMachine, DehydrationError> {
-        let account = Account::rehydrate(pickle_key, self.user_id(), device_id, device_data)?;
+        let account = Account::rehydrate(dehydration_key, self.user_id(), device_id, device_data)?;
         let static_account = account.static_data().clone();
 
         let store =

@@ -323,7 +323,7 @@ impl std::fmt::Debug for BackupDecryptionKey {
     }
 }
 
-/// The name used to store the dehydrated-device pickle key in Secret Storage.
+/// The name used to store the dehydration key in Secret Storage.
 ///
 /// MSC3814 reserves `m.dehydrated_device` for the stable name; this is the
 /// unstable equivalent the implementation will publish until the MSC
@@ -333,7 +333,7 @@ impl std::fmt::Debug for BackupDecryptionKey {
 #[cfg(feature = "unstable-msc3814")]
 pub const DEHYDRATION_KEY_SECRET_NAME: &str = "org.matrix.msc3814";
 
-/// The pickle key used to safely store the dehydrated device pickle.
+/// The dehydration key used to safely store the dehydrated device pickle.
 ///
 /// This input key material will be expanded using HKDF into an AES key, MAC
 /// key, and an initialization vector (IV).
@@ -347,7 +347,7 @@ impl DehydratedDeviceKey {
     /// The number of bytes the encryption key will hold.
     pub const KEY_SIZE: usize = 32;
 
-    /// Generates a new random pickle key.
+    /// Generates a new random dehydration key.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let mut rng = rand::rng();
@@ -358,7 +358,7 @@ impl DehydratedDeviceKey {
         Self { inner: key }
     }
 
-    /// Creates a new dehydration pickle key from the given slice.
+    /// Creates a new dehydration key from the given slice.
     ///
     /// Fail if the slice length is not 32.
     #[cfg(feature = "unstable-msc3814")]
@@ -376,7 +376,7 @@ impl DehydratedDeviceKey {
         }
     }
 
-    /// Creates a dehydration pickle key from the given bytes.
+    /// Creates a dehydration key from the given bytes.
     pub fn from_bytes(raw_key: &[u8; 32]) -> Self {
         let mut inner = Box::new([0u8; Self::KEY_SIZE]);
         inner.copy_from_slice(raw_key);

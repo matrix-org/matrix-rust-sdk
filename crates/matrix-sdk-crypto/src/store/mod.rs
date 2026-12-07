@@ -2331,27 +2331,27 @@ mod tests {
     #[cfg(feature = "unstable-msc3814")]
     #[async_test]
     async fn test_create_dehydrated_device_key() {
-        let pickle_key = DehydratedDeviceKey::new();
+        let dehydration_key = DehydratedDeviceKey::new();
 
-        let to_vec = pickle_key.inner.to_vec();
-        let pickle_key_from_slice = DehydratedDeviceKey::from_slice(to_vec.as_slice())
+        let to_vec = dehydration_key.inner.to_vec();
+        let dehydration_key_from_slice = DehydratedDeviceKey::from_slice(to_vec.as_slice())
             .expect("Should be able to create a dehydrated device key from slice");
 
-        assert_eq!(pickle_key_from_slice.to_base64(), pickle_key.to_base64());
+        assert_eq!(dehydration_key_from_slice.to_base64(), dehydration_key.to_base64());
     }
 
     #[cfg(feature = "unstable-msc3814")]
     #[async_test]
     async fn test_create_dehydrated_errors() {
         let too_small = [0u8; 22];
-        let pickle_key = DehydratedDeviceKey::from_slice(&too_small);
+        let dehydration_key = DehydratedDeviceKey::from_slice(&too_small);
 
-        assert!(pickle_key.is_err());
+        assert!(dehydration_key.is_err());
 
         let too_big = [0u8; 40];
-        let pickle_key = DehydratedDeviceKey::from_slice(&too_big);
+        let dehydration_key = DehydratedDeviceKey::from_slice(&too_big);
 
-        assert!(pickle_key.is_err());
+        assert!(dehydration_key.is_err());
     }
 
     #[async_test]
