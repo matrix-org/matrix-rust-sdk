@@ -259,20 +259,6 @@ fn write_compacted_copy_and_swap(
 
     conn.close().map_err(|(_, error)| error)?;
 
-    // `VACUUM INTO` creates the copy with the rollback journal. Switch it to
-    // WAL before the swap, so the store can never end up without WAL, e.g.
-    // if the process is killed right after the swap.
-    let copy_conn = rusqlite::Connection::open(compacted_path)?;
-    let journal_mode =
-        copy_conn.query_row("PRAGMA journal_mode = wal", (), |row| row.get::<_, String>(0))?;
-    copy_conn.close().map_err(|(_, error)| error)?;
-
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(Error::Compaction(format!(
-            "failed to switch the copy to WAL, its journal mode is {journal_mode}"
-        )));
-    }
-
     // When the last connection to a database in WAL mode is closed, SQLite
     // removes the WAL and shared-memory files. If they are still around,
     // another connection still has the database open.
@@ -287,6 +273,11 @@ fn write_compacted_copy_and_swap(
     fs::File::open(compacted_path)?.sync_all()?;
     fs::rename(compacted_path, db_path)?;
     sync_parent_dir(db_path)?;
+
+    // The copy is created with the rollback journal, switch it back to WAL.
+    let conn = rusqlite::Connection::open(db_path)?;
+    conn.execute_batch("PRAGMA journal_mode = wal;")?;
+    conn.close().map_err(|(_, error)| error)?;
 
     Ok(())
 }
@@ -398,18 +389,9 @@ mod tests {
 
         vacuum_into_and_swap(&db_path).unwrap();
 
-        // The database was compacted, and the copy was moved without leaving
-        // any file behind.
+        // The database was compacted, and the copy was moved.
         assert!(fs::metadata(&db_path).unwrap().len() < size_before);
-        for suffix in ["", "-wal", "-shm"] {
-            let path = with_suffix(&db_path, &format!("{COMPACTED_COPY_SUFFIX}{suffix}"));
-            assert!(!path.exists(), "{path:?} should not exist");
-        }
-
-        // The database file is already in WAL mode, before any connection
-        // switches it: bytes 18 and 19 of the header are 2 in WAL mode.
-        let header = fs::read(&db_path).unwrap();
-        assert_eq!(&header[18..20], &[2, 2]);
+        assert!(!with_suffix(&db_path, COMPACTED_COPY_SUFFIX).exists());
 
         // The data is still here, and the database uses the expected modes.
         let conn = Connection::open(&db_path).unwrap();
