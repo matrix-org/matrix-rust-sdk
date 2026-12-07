@@ -246,8 +246,6 @@ impl SqliteEventCacheStore {
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
     ) -> Result<Self, OpenStoreError> {
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool).await;
-
         let conn = pool.get().await?;
 
         conn.enable_incremental_auto_vacuum().await?;

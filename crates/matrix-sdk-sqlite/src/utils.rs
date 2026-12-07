@@ -216,15 +216,15 @@ pub(crate) trait SqliteAsyncConnExt {
 
     /// Make sure the database uses [incremental auto-vacuum].
     ///
-    /// For a brand new database, this sets the pragma, which must happen
-    /// before any table is created. An existing database must be converted
-    /// beforehand with [`crate::vacuum::convert_to_incremental_auto_vacuum`].
+    /// The mode can only be set before any table is created, so this only has
+    /// an effect on a brand new database.
     ///
     /// This must not be called inside a transaction.
     ///
     /// [incremental auto-vacuum]: https://www.sqlite.org/pragma.html#pragma_auto_vacuum
     async fn enable_incremental_auto_vacuum(&self) -> Result<()> {
-        use crate::vacuum::INCREMENTAL_AUTO_VACUUM as INCREMENTAL;
+        /// The value of `PRAGMA auto_vacuum` for `INCREMENTAL`.
+        const INCREMENTAL: u8 = 2;
 
         if self.query_auto_vacuum().await? == INCREMENTAL {
             return Ok(());
@@ -233,10 +233,7 @@ pub(crate) trait SqliteAsyncConnExt {
         self.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;").await?;
 
         // The new mode is only applied immediately if the database is empty.
-        // Otherwise, the database file must be rebuilt, which is done by
-        // `crate::vacuum::convert_to_incremental_auto_vacuum` before any
-        // connection is opened. If it failed, it will be tried again the next
-        // time the store is opened.
+        // Otherwise, the database file must be rebuilt.
         if self.query_auto_vacuum().await? == INCREMENTAL {
             warn!("The database doesn't use incremental auto-vacuum");
         }

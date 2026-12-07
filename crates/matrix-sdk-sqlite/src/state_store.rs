@@ -146,8 +146,6 @@ impl SqliteStateStore {
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
         let db_path = pool.manager().database_path.clone();
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool).await;
-
         let conn = pool.get().await?;
 
         conn.enable_incremental_auto_vacuum().await?;
@@ -2854,12 +2852,8 @@ mod encrypted_tests {
         },
     };
 
-    use assert_matches::assert_matches;
     use base64::Engine as _;
-    use matrix_sdk_base::{
-        StateStore, StoreError, statestore_integration_tests,
-        store::{StateStoreDataKey, StateStoreDataValue},
-    };
+    use matrix_sdk_base::{StateStore, StoreError, statestore_integration_tests};
     use matrix_sdk_test::async_test;
     use tempfile::{TempDir, tempdir};
 
@@ -3035,47 +3029,6 @@ mod encrypted_tests {
 
         // `2` is `INCREMENTAL`.
         assert_eq!(query_auto_vacuum(&store).await, 2);
-    }
-
-    #[async_test]
-    async fn test_incremental_auto_vacuum_on_existing_database() {
-        let tmpdir_path = new_state_store_workspace();
-        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
-
-        // Simulate a database created before incremental auto-vacuum was
-        // enabled.
-        {
-            let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
-            store
-                .write()
-                .await
-                .unwrap()
-                .execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
-                .await
-                .unwrap();
-            // `0` is `NONE`.
-            assert_eq!(query_auto_vacuum(&store).await, 0);
-
-            store
-                .set_kv_data(
-                    StateStoreDataKey::SyncToken,
-                    StateStoreDataValue::SyncToken("foo".to_owned()),
-                )
-                .await
-                .unwrap();
-            store.close().await.unwrap();
-        }
-
-        // Opening it again converts it to incremental auto-vacuum, and keeps
-        // the data.
-        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
-        assert_eq!(query_auto_vacuum(&store).await, 2);
-        assert_matches!(
-            store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap(),
-            Some(StateStoreDataValue::SyncToken(token)) => {
-                assert_eq!(token, "foo");
-            }
-        );
     }
 
     #[async_test]
