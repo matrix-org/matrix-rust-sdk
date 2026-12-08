@@ -591,24 +591,17 @@ mod tests {
 
     use assert_matches::assert_matches;
     use matrix_sdk_test::{
-        TestResult, async_test,
+        TestResult, TestRoom, async_test,
         event_factory::EventFactory,
         notification_settings::{build_ruleset, get_server_default_ruleset},
     };
-    use ruma::{
-        OwnedRoomId, RoomId, owned_room_id,
-        push::{
-            Action, AnyPushRuleRef, EventMatchConditionData, NewPatternedPushRule, NewPushRule,
-            PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedUnderrideRuleId,
-            PushCondition, RuleKind, Ruleset,
-        },
+    use ruma::push::{
+        Action, AnyPushRuleRef, EventMatchConditionData, NewPatternedPushRule, NewPushRule,
+        PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedUnderrideRuleId,
+        PushCondition, RuleKind, Ruleset,
     };
     use stream_assert::{assert_next_eq, assert_pending};
     use tokio_stream::wrappers::BroadcastStream;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path, path_regex},
-    };
 
     use crate::{
         Client,
@@ -616,16 +609,15 @@ mod tests {
         notification_settings::{
             IsEncrypted, IsOneToOne, NotificationSettings, RoomNotificationMode,
         },
-        test_utils::{logged_in_client, mocks::MatrixMockServer},
+        test_utils::{
+            client::MockClientBuilder,
+            mocks::{MatrixMockServer, PushRuleIdSpec, PushRuleKindSpec},
+        },
     };
-
-    fn get_test_room_id() -> OwnedRoomId {
-        owned_room_id!("!AAAaAAAAAaaAAaaaaa:matrix.org")
-    }
 
     fn from_insert_rules(
         client: &Client,
-        rules: Vec<(RuleKind, &RoomId, bool)>,
+        rules: Vec<(RuleKind, TestRoom, bool)>,
     ) -> NotificationSettings {
         let ruleset = build_ruleset(rules);
         NotificationSettings::new(client.to_owned(), ruleset)
@@ -633,9 +625,9 @@ mod tests {
 
     async fn get_custom_rules_for_room(
         settings: &NotificationSettings,
-        room_id: &RoomId,
+        room_id: TestRoom,
     ) -> Vec<(RuleKind, String)> {
-        settings.rules.read().await.get_custom_rules_for_room(room_id)
+        settings.rules.read().await.get_custom_rules_for_room(room_id.into())
     }
 
     #[async_test]
@@ -667,84 +659,78 @@ mod tests {
 
     #[async_test]
     async fn test_get_custom_rules_for_room() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
-        let settings = from_insert_rules(&client, vec![(RuleKind::Room, &room_id, true)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Room, room_id, true)]);
 
-        let custom_rules = get_custom_rules_for_room(&settings, &room_id).await;
-        assert_eq!(custom_rules.len(), 1);
-        assert_eq!(custom_rules[0], (RuleKind::Room, room_id.to_string()));
+        let custom_rules = get_custom_rules_for_room(&settings, room_id).await;
+        assert_eq!(custom_rules, [(RuleKind::Room, room_id.into())]);
 
         let settings = from_insert_rules(
             &client,
-            vec![(RuleKind::Room, &room_id, true), (RuleKind::Override, &room_id, true)],
+            vec![(RuleKind::Room, room_id, true), (RuleKind::Override, room_id, true)],
         );
-        let custom_rules = get_custom_rules_for_room(&settings, &room_id).await;
-        assert_eq!(custom_rules.len(), 2);
-        assert_eq!(custom_rules[0], (RuleKind::Override, room_id.to_string()));
-        assert_eq!(custom_rules[1], (RuleKind::Room, room_id.to_string()));
+        let custom_rules = get_custom_rules_for_room(&settings, room_id).await;
+        assert_eq!(
+            custom_rules,
+            [(RuleKind::Override, room_id.into()), (RuleKind::Room, room_id.into())]
+        );
     }
 
     #[async_test]
     async fn test_get_user_defined_room_notification_mode_none() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
         let settings = client.notification_settings().await;
-        assert!(settings.get_user_defined_room_notification_mode(&room_id).await.is_none());
+        assert!(settings.get_user_defined_room_notification_mode(room_id.into()).await.is_none());
     }
 
     #[async_test]
     async fn test_get_user_defined_room_notification_mode_all_messages() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
         // Initialize with a notifying `Room` rule to be in `AllMessages`
-        let settings = from_insert_rules(&client, vec![(RuleKind::Room, &room_id, true)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Room, room_id, true)]);
 
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::AllMessages
         );
     }
 
     #[async_test]
     async fn test_get_user_defined_room_notification_mode_mentions_and_keywords() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
         // Initialize with a muted `Room` rule to be in
         // `MentionsAndKeywordsOnly`
-        let settings = from_insert_rules(&client, vec![(RuleKind::Room, &room_id, false)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Room, room_id, false)]);
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::MentionsAndKeywordsOnly
         );
     }
 
     #[async_test]
     async fn test_get_user_defined_room_notification_mode_mute() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
         // Initialize with a muted `Override` rule to be in `Mute`
-        let settings = from_insert_rules(&client, vec![(RuleKind::Override, &room_id, false)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Override, room_id, false)]);
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::Mute
         );
     }
 
     #[async_test]
     async fn test_get_default_room_notification_mode_all_messages() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         let mut ruleset = get_server_default_ruleset();
         ruleset.set_actions(
@@ -764,8 +750,7 @@ mod tests {
 
     #[async_test]
     async fn test_get_default_room_notification_mode_mentions_and_keywords() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         // The default mode must be `MentionsAndKeywords` if the corresponding
         // Underride rule doesn't notify
@@ -797,8 +782,7 @@ mod tests {
 
     #[async_test]
     async fn test_contains_keyword_rules() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         let mut ruleset = get_server_default_ruleset();
         let settings = NotificationSettings::new(client.to_owned(), ruleset.to_owned());
@@ -824,8 +808,7 @@ mod tests {
 
     #[async_test]
     async fn test_is_push_rule_enabled() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         // Initial state: Reaction disabled
         let mut ruleset = get_server_default_ruleset();
@@ -855,19 +838,19 @@ mod tests {
 
     #[async_test]
     async fn test_set_push_rule_enabled() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
         let mut ruleset = client.account().push_rules().await?;
         // Initial state
         ruleset.set_enabled(RuleKind::Override, PredefinedOverrideRuleId::Reaction, false)?;
 
         let settings = NotificationSettings::new(client, ruleset);
 
-        Mock::given(method("PUT"))
-            .and(path("/_matrix/client/r0/pushrules/global/override/.m.rule.reaction/enabled"))
-            .respond_with(ResponseTemplate::new(200))
+        server
+            .mock_enable_push_rule(RuleKind::Override, PredefinedOverrideRuleId::Reaction)
+            .ok()
             .expect(1)
-            .mount(&server)
+            .mount()
             .await;
 
         settings
@@ -880,14 +863,13 @@ mod tests {
             rules.ruleset.get(RuleKind::Override, PredefinedOverrideRuleId::Reaction).unwrap();
         assert!(rule.enabled());
 
-        server.verify().await;
         Ok(())
     }
 
     #[async_test]
     async fn test_set_push_rule_enabled_api_error() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
         let mut ruleset = client.account().push_rules().await?;
         // Initial state
         ruleset.set_enabled(RuleKind::Override, PredefinedOverrideRuleId::IsUserMention, false)?;
@@ -895,7 +877,12 @@ mod tests {
         let settings = NotificationSettings::new(client, ruleset);
 
         // If the server returns an error
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+        server
+            .mock_enable_push_rule(RuleKind::Override, PredefinedOverrideRuleId::IsUserMention)
+            .error500()
+            .expect(1..)
+            .mount()
+            .await;
 
         // When enabling the push rule
         assert_eq!(
@@ -920,16 +907,26 @@ mod tests {
 
     #[async_test]
     async fn test_set_room_notification_mode() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
 
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        server
+            .mock_set_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(3)
+            .mount()
+            .await;
+        server
+            .mock_delete_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(1)
+            .mount()
+            .await;
 
         let settings = client.notification_settings().await;
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
 
-        let mode = settings.get_user_defined_room_notification_mode(&room_id).await;
+        let mode = settings.get_user_defined_room_notification_mode(room_id.into()).await;
         assert!(mode.is_none());
 
         let new_modes = [
@@ -938,10 +935,10 @@ mod tests {
             RoomNotificationMode::Mute,
         ];
         for new_mode in new_modes {
-            settings.set_room_notification_mode(&room_id, new_mode).await?;
+            settings.set_room_notification_mode(room_id.into(), new_mode).await?;
             assert_eq!(
                 new_mode,
-                settings.get_user_defined_room_notification_mode(&room_id).await.unwrap()
+                settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap()
             );
         }
 
@@ -950,29 +947,28 @@ mod tests {
 
     #[async_test]
     async fn test_set_room_notification_mode_requests_order() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
 
         let put_was_called = Arc::new(AtomicBool::default());
+        let room_id = TestRoom::Default;
 
-        Mock::given(method("PUT"))
-            .and(path_regex(r"_matrix/client/r0/pushrules/global/override/.*"))
-            .and({
+        server
+            .mock_set_push_rules(RuleKind::Override, PushRuleIdSpec::Any)
+            .inspect({
                 let put_was_called = put_was_called.clone();
-                move |_: &wiremock::Request| {
+                move |_| {
                     put_was_called.store(true, Ordering::SeqCst);
-
-                    true
                 }
             })
-            .respond_with(ResponseTemplate::new(200))
+            .ok()
             .expect(1)
-            .mount(&server)
+            .mount()
             .await;
 
-        Mock::given(method("DELETE"))
-            .and(path_regex(r"_matrix/client/r0/pushrules/global/room/.*"))
-            .and(move |_: &wiremock::Request| {
+        server
+            .mock_delete_push_rules(RuleKind::Room, PushRuleIdSpec::Any)
+            .inspect(move |_: &wiremock::Request| {
                 // Make sure that the PUT is executed before the DELETE, so that
                 // the following sync results will give the following
                 // transitions: `AllMessages` -> `AllMessages` -> `Mute` by
@@ -985,153 +981,173 @@ mod tests {
                     "The PUT /pushrules/global/override/ method should have been called before the \
                      DELETE method"
                 );
-
-                true
             })
-            .respond_with(ResponseTemplate::new(200))
+            .ok()
             .expect(1)
-            .mount(&server)
+            .mount()
             .await;
-
-        let room_id = get_test_room_id();
 
         // Set the initial state to `AllMessages` by setting a `Room` rule that
         // notifies
-        let settings = from_insert_rules(&client, vec![(RuleKind::Room, &room_id, true)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Room, room_id, true)]);
 
         // Set the new mode to `Mute`, this will add a new `Override` rule
         // without action and remove the `Room` rule.
-        settings.set_room_notification_mode(&room_id, RoomNotificationMode::Mute).await?;
+        settings.set_room_notification_mode(room_id.into(), RoomNotificationMode::Mute).await?;
 
         assert_eq!(
             RoomNotificationMode::Mute,
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap()
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap()
         );
 
-        server.verify().await;
         Ok(())
     }
 
     #[async_test]
     async fn test_set_room_notification_mode_put_api_error() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
 
         // If the server returns an error
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
-        Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        server
+            .mock_set_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .error500()
+            .expect(1..)
+            .mount()
+            .await;
+        server
+            .mock_delete_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(0)
+            .mount()
+            .await;
 
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
 
         // Set the initial state to `AllMessages` by setting a `Room` rule that
         // notifies
-        let settings = from_insert_rules(&client, vec![(RuleKind::Room, &room_id, true)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Room, room_id, true)]);
 
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::AllMessages
         );
 
         // Setting the new mode should fail
         assert_eq!(
-            settings.set_room_notification_mode(&room_id, RoomNotificationMode::Mute).await,
+            settings.set_room_notification_mode(room_id.into(), RoomNotificationMode::Mute).await,
             Err(NotificationSettingsError::UnableToAddPushRule)
         );
 
         // The ruleset must not have been updated
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::AllMessages
         );
     }
 
     #[async_test]
     async fn test_set_room_notification_mode_delete_api_error() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
 
         // If the server returns an error
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+        server
+            .mock_set_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(1..)
+            .mount()
+            .await;
+        server
+            .mock_delete_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .error500()
+            .expect(1..)
+            .mount()
+            .await;
 
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
 
         // Set the initial state to `AllMessages` by setting a `Room` rule that
         // notifies
-        let settings = from_insert_rules(&client, vec![(RuleKind::Room, &room_id, true)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Room, room_id, true)]);
 
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::AllMessages
         );
 
         // Setting the new mode should fail
         assert_eq!(
-            settings.set_room_notification_mode(&room_id, RoomNotificationMode::Mute).await,
+            settings.set_room_notification_mode(room_id.into(), RoomNotificationMode::Mute).await,
             Err(NotificationSettingsError::UnableToRemovePushRule)
         );
 
         // The ruleset must not have been updated
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::AllMessages
         );
     }
 
     #[async_test]
     async fn test_delete_user_defined_room_rules() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id_a = owned_room_id!("!AAAaAAAAAaaAAaaaaa:matrix.org");
-        let room_id_b = owned_room_id!("!BBBbBBBBBbbBBbbbbb:matrix.org");
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id_a = TestRoom::Default;
+        let room_id_b = TestRoom::Other;
 
-        Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        server
+            .mock_delete_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(1)
+            .mount()
+            .await;
 
         // Initialize with some of custom rules
         let settings = from_insert_rules(
             &client,
             vec![
-                (RuleKind::Room, &room_id_a, true),
-                (RuleKind::Room, &room_id_b, true),
-                (RuleKind::Override, &room_id_b, true),
+                (RuleKind::Room, room_id_a, true),
+                (RuleKind::Room, room_id_b, true),
+                (RuleKind::Override, room_id_b, true),
             ],
         );
 
         // Delete all user defined rules for room_id_a
-        settings.delete_user_defined_room_rules(&room_id_a).await?;
+        settings.delete_user_defined_room_rules(room_id_a.into()).await?;
 
         // Only the rules for room_id_b should remain
         let updated_rules = settings.rules.read().await;
-        assert_eq!(updated_rules.get_custom_rules_for_room(&room_id_b).len(), 2);
-        assert!(updated_rules.get_custom_rules_for_room(&room_id_a).is_empty());
+        assert_eq!(updated_rules.get_custom_rules_for_room(room_id_b.into()).len(), 2);
+        assert!(updated_rules.get_custom_rules_for_room(room_id_a.into()).is_empty());
         Ok(())
     }
 
     #[async_test]
     async fn test_unmute_room_not_muted() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = TestRoom::Default;
 
         // Initialize with a `MentionsAndKeywordsOnly` mode
-        let settings = from_insert_rules(&client, vec![(RuleKind::Room, &room_id, false)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Room, room_id, false)]);
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::MentionsAndKeywordsOnly
         );
 
         // Unmute the room
-        settings.unmute_room(&room_id, IsEncrypted::Yes, IsOneToOne::Yes).await?;
+        settings.unmute_room(room_id.into(), IsEncrypted::Yes, IsOneToOne::Yes).await?;
 
         // The ruleset must not be modified
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await.unwrap(),
+            settings.get_user_defined_room_notification_mode(room_id.into()).await.unwrap(),
             RoomNotificationMode::MentionsAndKeywordsOnly
         );
 
-        let room_rules = get_custom_rules_for_room(&settings, &room_id).await;
+        let room_rules = get_custom_rules_for_room(&settings, room_id).await;
         assert_eq!(room_rules.len(), 1);
-        assert_matches!(settings.rules.read().await.ruleset.get(RuleKind::Room, &room_id),
+        assert_matches!(settings.rules.read().await.ruleset.get(RuleKind::Room, room_id.as_str()),
             Some(AnyPushRuleRef::Room(rule)) => {
                 assert_eq!(rule.rule_id, room_id);
                 assert!(rule.actions.is_empty());
@@ -1143,48 +1159,66 @@ mod tests {
 
     #[async_test]
     async fn test_unmute_room() -> TestResult {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        Mock::given(method("DELETE")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = TestRoom::Default;
+
+        server
+            .mock_set_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(0)
+            .mount()
+            .await;
+        server
+            .mock_delete_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(1)
+            .mount()
+            .await;
 
         // Start with the room muted
-        let settings = from_insert_rules(&client, vec![(RuleKind::Override, &room_id, false)]);
+        let settings = from_insert_rules(&client, vec![(RuleKind::Override, room_id, false)]);
         assert_eq!(
-            settings.get_user_defined_room_notification_mode(&room_id).await,
+            settings.get_user_defined_room_notification_mode(room_id.into()).await,
             Some(RoomNotificationMode::Mute)
         );
 
         // Unmute the room
-        settings.unmute_room(&room_id, IsEncrypted::No, IsOneToOne::Yes).await?;
+        settings.unmute_room(room_id.into(), IsEncrypted::No, IsOneToOne::Yes).await?;
 
         // The user defined mode must have been removed
-        assert!(settings.get_user_defined_room_notification_mode(&room_id).await.is_none());
+        assert!(settings.get_user_defined_room_notification_mode(room_id.into()).await.is_none());
 
         Ok(())
     }
 
     #[async_test]
     async fn test_unmute_room_default_mode() -> TestResult {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        let client = logged_in_client(Some(server.uri())).await;
-        let room_id = get_test_room_id();
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = TestRoom::Default;
+
+        server
+            .mock_set_push_rules(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(1)
+            .mount()
+            .await;
+
         let settings = client.notification_settings().await;
 
         // Unmute the room
-        settings.unmute_room(&room_id, IsEncrypted::No, IsOneToOne::Yes).await?;
+        settings.unmute_room(room_id.into(), IsEncrypted::No, IsOneToOne::Yes).await?;
 
         // The new mode must be `AllMessages`
         assert_eq!(
             Some(RoomNotificationMode::AllMessages),
-            settings.get_user_defined_room_notification_mode(&room_id).await
+            settings.get_user_defined_room_notification_mode(room_id.into()).await
         );
 
-        let room_rules = get_custom_rules_for_room(&settings, &room_id).await;
+        let room_rules = get_custom_rules_for_room(&settings, room_id).await;
         assert_eq!(room_rules.len(), 1);
-        assert_matches!(settings.rules.read().await.ruleset.get(RuleKind::Room, &room_id),
+        assert_matches!(settings.rules.read().await.ruleset.get(RuleKind::Room, room_id.as_str()),
             Some(AnyPushRuleRef::Room(rule)) => {
                 assert_eq!(rule.rule_id, room_id);
                 assert!(!rule.actions.is_empty());
@@ -1196,9 +1230,15 @@ mod tests {
 
     #[async_test]
     async fn test_set_default_room_notification_mode() -> TestResult {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        server
+            .mock_set_push_rules_actions(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(2)
+            .mount()
+            .await;
 
         // If the initial mode is `AllMessages`
         let mut ruleset = get_server_default_ruleset();
@@ -1254,9 +1294,15 @@ mod tests {
 
     #[async_test]
     async fn test_set_default_room_notification_mode_one_to_one() -> TestResult {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        server
+            .mock_set_push_rules_actions(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(2)
+            .mount()
+            .await;
 
         // If the initial mode is `AllMessages`
         let mut ruleset = get_server_default_ruleset();
@@ -1312,9 +1358,21 @@ mod tests {
 
     #[async_test]
     async fn test_set_default_room_notification_mode_enables_rules() -> TestResult {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        server
+            .mock_set_push_rules_actions(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(2)
+            .mount()
+            .await;
+        server
+            .mock_enable_push_rule(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(1)
+            .mount()
+            .await;
 
         // If the initial mode is `MentionsAndKeywordsOnly`
         let mut ruleset = get_server_default_ruleset();
@@ -1356,8 +1414,8 @@ mod tests {
 
     #[async_test]
     async fn test_list_keywords() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
 
         // Initial state: No keywords
         let ruleset = get_server_default_ruleset();
@@ -1402,26 +1460,22 @@ mod tests {
 
     #[async_test]
     async fn test_add_keyword_missing() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
         let settings = client.notification_settings().await;
+        let keyword = "banana";
 
-        Mock::given(method("PUT"))
-            .and(path("/_matrix/client/r0/pushrules/global/content/banana"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
+        server.mock_set_push_rules(RuleKind::Content, keyword).ok().expect(1).mount().await;
 
-        settings.add_keyword("banana".to_owned()).await?;
+        settings.add_keyword(keyword.to_owned()).await?;
 
         // The ruleset must have been updated.
         let keywords = settings.enabled_keywords().await;
         assert_eq!(keywords.len(), 1);
-        assert!(keywords.get("banana").is_some());
+        assert!(keywords.get(keyword).is_some());
 
         // Rule exists.
-        let rule_enabled = settings.is_push_rule_enabled(RuleKind::Content, "banana").await?;
+        let rule_enabled = settings.is_push_rule_enabled(RuleKind::Content, keyword).await?;
         assert!(rule_enabled);
 
         Ok(())
@@ -1429,53 +1483,51 @@ mod tests {
 
     #[async_test]
     async fn test_add_keyword_disabled() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let keyword = "banana";
+        let rule_id_1 = "banana_one";
+        let rule_id_2 = "banana_two";
 
         let mut ruleset = get_server_default_ruleset();
         ruleset.insert(
             NewPushRule::Content(NewPatternedPushRule::new(
-                "banana_two".to_owned(),
-                "banana".to_owned(),
+                rule_id_2.to_owned(),
+                keyword.to_owned(),
                 vec![],
             )),
             None,
             None,
         )?;
-        ruleset.set_enabled(RuleKind::Content, "banana_two", false)?;
+        ruleset.set_enabled(RuleKind::Content, rule_id_2, false)?;
         ruleset.insert(
             NewPushRule::Content(NewPatternedPushRule::new(
-                "banana_one".to_owned(),
-                "banana".to_owned(),
+                rule_id_1.to_owned(),
+                keyword.to_owned(),
                 vec![],
             )),
             None,
             None,
         )?;
-        ruleset.set_enabled(RuleKind::Content, "banana_one", false)?;
+        ruleset.set_enabled(RuleKind::Content, rule_id_1, false)?;
 
         let settings = NotificationSettings::new(client, ruleset);
-        Mock::given(method("PUT"))
-            .and(path("/_matrix/client/r0/pushrules/global/content/banana_one/enabled"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
+        server.mock_enable_push_rule(RuleKind::Content, rule_id_1).ok().expect(1).mount().await;
 
-        settings.add_keyword("banana".to_owned()).await?;
+        settings.add_keyword(keyword.to_owned()).await?;
 
         // The ruleset must have been updated.
         let keywords = settings.enabled_keywords().await;
 
         assert_eq!(keywords.len(), 1);
-        assert!(keywords.get("banana").is_some());
+        assert!(keywords.get(keyword).is_some());
 
         // The first rule was enabled.
         let first_rule_enabled =
-            settings.is_push_rule_enabled(RuleKind::Content, "banana_one").await?;
+            settings.is_push_rule_enabled(RuleKind::Content, rule_id_1).await?;
         assert!(first_rule_enabled);
         let second_rule_enabled =
-            settings.is_push_rule_enabled(RuleKind::Content, "banana_two").await?;
+            settings.is_push_rule_enabled(RuleKind::Content, rule_id_2).await?;
         assert!(!second_rule_enabled);
 
         Ok(())
@@ -1483,14 +1535,17 @@ mod tests {
 
     #[async_test]
     async fn test_add_keyword_noop() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let keyword = "banana";
+        let rule_id_1 = "banana_one";
+        let rule_id_2 = "banana_two";
 
         let mut ruleset = get_server_default_ruleset();
         ruleset.insert(
             NewPushRule::Content(NewPatternedPushRule::new(
-                "banana_two".to_owned(),
-                "banana".to_owned(),
+                rule_id_2.to_owned(),
+                keyword.to_owned(),
                 vec![],
             )),
             None,
@@ -1498,29 +1553,29 @@ mod tests {
         )?;
         ruleset.insert(
             NewPushRule::Content(NewPatternedPushRule::new(
-                "banana_one".to_owned(),
-                "banana".to_owned(),
+                rule_id_1.to_owned(),
+                keyword.to_owned(),
                 vec![],
             )),
             None,
             None,
         )?;
-        ruleset.set_enabled(RuleKind::Content, "banana_one", false)?;
+        ruleset.set_enabled(RuleKind::Content, rule_id_1, false)?;
 
         let settings = NotificationSettings::new(client, ruleset);
-        settings.add_keyword("banana".to_owned()).await?;
+        settings.add_keyword(keyword.to_owned()).await?;
 
         // Nothing changed.
         let keywords = settings.enabled_keywords().await;
 
         assert_eq!(keywords.len(), 1);
-        assert!(keywords.get("banana").is_some());
+        assert!(keywords.get(keyword).is_some());
 
         let first_rule_enabled =
-            settings.is_push_rule_enabled(RuleKind::Content, "banana_one").await?;
+            settings.is_push_rule_enabled(RuleKind::Content, rule_id_1).await?;
         assert!(!first_rule_enabled);
         let second_rule_enabled =
-            settings.is_push_rule_enabled(RuleKind::Content, "banana_two").await?;
+            settings.is_push_rule_enabled(RuleKind::Content, rule_id_2).await?;
         assert!(second_rule_enabled);
 
         Ok(())
@@ -1528,14 +1583,17 @@ mod tests {
 
     #[async_test]
     async fn test_remove_keyword_all() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let keyword = "banana";
+        let rule_id_1 = "banana_one";
+        let rule_id_2 = "banana_two";
 
         let mut ruleset = get_server_default_ruleset();
         ruleset.insert(
             NewPushRule::Content(NewPatternedPushRule::new(
-                "banana_two".to_owned(),
-                "banana".to_owned(),
+                rule_id_2.to_owned(),
+                keyword.to_owned(),
                 vec![],
             )),
             None,
@@ -1543,31 +1601,21 @@ mod tests {
         )?;
         ruleset.insert(
             NewPushRule::Content(NewPatternedPushRule::new(
-                "banana_one".to_owned(),
-                "banana".to_owned(),
+                rule_id_1.to_owned(),
+                keyword.to_owned(),
                 vec![],
             )),
             None,
             None,
         )?;
-        ruleset.set_enabled(RuleKind::Content, "banana_one", false)?;
+        ruleset.set_enabled(RuleKind::Content, rule_id_1, false)?;
 
         let settings = NotificationSettings::new(client, ruleset);
 
-        Mock::given(method("DELETE"))
-            .and(path("/_matrix/client/r0/pushrules/global/content/banana_one"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("DELETE"))
-            .and(path("/_matrix/client/r0/pushrules/global/content/banana_two"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
+        server.mock_delete_push_rules(RuleKind::Content, rule_id_1).ok().expect(1).mount().await;
+        server.mock_delete_push_rules(RuleKind::Content, rule_id_2).ok().expect(1).mount().await;
 
-        settings.remove_keyword("banana").await?;
+        settings.remove_keyword(keyword).await?;
 
         // The ruleset must have been updated.
         let keywords = settings.enabled_keywords().await;
@@ -1575,10 +1623,10 @@ mod tests {
 
         // Rules we removed.
         let first_rule_error =
-            settings.is_push_rule_enabled(RuleKind::Content, "banana_one").await.unwrap_err();
+            settings.is_push_rule_enabled(RuleKind::Content, rule_id_1).await.unwrap_err();
         assert_matches!(first_rule_error, NotificationSettingsError::RuleNotFound(_));
         let second_rule_error =
-            settings.is_push_rule_enabled(RuleKind::Content, "banana_two").await.unwrap_err();
+            settings.is_push_rule_enabled(RuleKind::Content, rule_id_2).await.unwrap_err();
         assert_matches!(second_rule_error, NotificationSettingsError::RuleNotFound(_));
 
         Ok(())
@@ -1586,8 +1634,8 @@ mod tests {
 
     #[async_test]
     async fn test_remove_keyword_noop() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
         let settings = client.notification_settings().await;
 
         settings.remove_keyword("banana").await?;
@@ -1596,9 +1644,15 @@ mod tests {
 
     #[async_test]
     async fn test_set_default_room_notification_mode_missing_poll_start() -> TestResult {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        server
+            .mock_set_push_rules_actions(PushRuleKindSpec::Any, PushRuleIdSpec::Any)
+            .ok()
+            .expect(1)
+            .mount()
+            .await;
 
         // If the initial mode is `AllMessages`
         let mut ruleset = get_server_default_ruleset();
@@ -1630,16 +1684,12 @@ mod tests {
 
     #[async_test]
     async fn test_create_custom_conditional_push_rule() -> TestResult {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
         let settings = client.notification_settings().await;
+        let custom_rule_id = "custom_rule";
 
-        Mock::given(method("PUT"))
-            .and(path("/_matrix/client/r0/pushrules/global/override/custom_rule"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
+        server.mock_set_push_rules(RuleKind::Override, custom_rule_id).ok().expect(1).mount().await;
 
         let actions = vec![Action::Notify];
         let conditions = vec![PushCondition::EventMatch(EventMatchConditionData::new(
@@ -1649,7 +1699,7 @@ mod tests {
 
         settings
             .create_custom_conditional_push_rule(
-                "custom_rule".to_owned(),
+                custom_rule_id.to_owned(),
                 RuleKind::Override,
                 actions.clone(),
                 conditions.clone(),
@@ -1657,9 +1707,9 @@ mod tests {
             .await?;
 
         let rules = settings.rules.read().await;
-        let rule = rules.ruleset.get(RuleKind::Override, "custom_rule").unwrap();
+        let rule = rules.ruleset.get(RuleKind::Override, custom_rule_id).unwrap();
 
-        assert_eq!(rule.rule_id(), "custom_rule");
+        assert_eq!(rule.rule_id(), custom_rule_id);
         assert!(rule.enabled());
 
         Ok(())
@@ -1667,8 +1717,8 @@ mod tests {
 
     #[async_test]
     async fn test_create_custom_conditional_push_rule_invalid_kind() {
-        let server = MockServer::start().await;
-        let client = logged_in_client(Some(server.uri())).await;
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
         let settings = client.notification_settings().await;
 
         let actions = vec![Action::Notify];

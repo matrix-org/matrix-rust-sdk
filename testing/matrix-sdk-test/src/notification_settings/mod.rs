@@ -1,5 +1,5 @@
 use ruma::{
-    RoomId, UserId,
+    UserId,
     power_levels::NotificationPowerLevelsKey,
     push::{
         Action, ConditionalPushRule, ConditionalPushRuleInit, EventMatchConditionData,
@@ -7,22 +7,19 @@ use ruma::{
         PatternedPushRuleInit, PredefinedContentRuleId, PredefinedOverrideRuleId, PushCondition,
         RuleKind, Ruleset, SenderNotificationPermissionConditionData, SoundTweakValue, Tweak,
     },
-    user_id,
 };
 
-fn user_id() -> &'static UserId {
-    user_id!("@user:matrix.org")
-}
+use crate::{TestRoom, User};
 
 /// The ruleset containing the default spec push rules for the user
 /// `@user:matrix.org`.
 pub fn get_server_default_ruleset() -> Ruleset {
-    Ruleset::server_default(user_id())
+    Ruleset::server_default(User::Default.into())
 }
 
 /// Build a new ruleset based on the server's default ruleset, by inserting a
 /// list of rules
-pub fn build_ruleset(rule_list: Vec<(RuleKind, &RoomId, bool)>) -> Ruleset {
+pub fn build_ruleset(rule_list: Vec<(RuleKind, TestRoom, bool)>) -> Ruleset {
     let mut ruleset = get_server_default_ruleset();
     for (kind, room_id, notify) in rule_list {
         let actions = if notify {
@@ -32,7 +29,7 @@ pub fn build_ruleset(rule_list: Vec<(RuleKind, &RoomId, bool)>) -> Ruleset {
         };
         match kind {
             RuleKind::Room => {
-                let new_rule = NewSimplePushRule::new(room_id.to_owned(), actions);
+                let new_rule = NewSimplePushRule::new(room_id.into(), actions);
                 ruleset.insert(NewPushRule::Room(new_rule), None, None).unwrap();
             }
             RuleKind::Override | RuleKind::Underride => {
@@ -99,7 +96,7 @@ fn contains_user_name_push_rule() -> PatternedPushRule {
         rule_id: PredefinedContentRuleId::ContainsUserName.to_string(),
         default: true,
         enabled: true,
-        pattern: user_id().localpart().into(),
+        pattern: <&UserId>::from(User::Default).localpart().into(),
         actions: vec![Action::Notify],
     }
     .into()
