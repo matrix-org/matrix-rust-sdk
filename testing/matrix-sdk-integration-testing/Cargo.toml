@@ -23,7 +23,7 @@ experimental-encrypted-state-events = [
 [dev-dependencies]
 anyhow.workspace = true
 assert_matches.workspace = true
-assign = "1"
+assign = "1.1.1"
 eyeball.workspace = true
 eyeball-im.workspace = true
 futures = { version = "0.3.34", features = ["executor"] }
