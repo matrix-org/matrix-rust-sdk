@@ -427,7 +427,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             );
         }
 
-        Ok(Some(BackPaginationOutcome { reached_start, events }))
+        Ok(Some(BackPaginationOutcome { reached_start, events, from_network: true }))
     }
 }
 

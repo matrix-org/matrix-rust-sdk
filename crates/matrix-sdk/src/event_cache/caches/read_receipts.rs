@@ -842,6 +842,7 @@ mod tests {
                 f.text_msg("a").event_id(event_id!("$1")).into_event(),
                 f.text_msg("b").event_id(event_id!("$2")).into_event(),
             ],
+            from_network: false,
         };
 
         // A target present in the batch → stop.
