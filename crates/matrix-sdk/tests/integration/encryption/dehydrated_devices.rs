@@ -27,7 +27,7 @@ use matrix_sdk::{
 };
 use matrix_sdk_base::crypto::{LocalTrust, store::types::DehydratedDeviceKey};
 use matrix_sdk_test::{async_test, test_json};
-use ruma::{DeviceId, OwnedDeviceId, device_id, owned_device_id, owned_user_id};
+use ruma::{DeviceId, OwnedDeviceId, UserId, device_id, owned_device_id, owned_user_id};
 use serde_json::{Value, json};
 use strass::assert_let;
 use wiremock::{
@@ -45,10 +45,13 @@ async fn make_client(server: &MatrixMockServer, user_id: &UserId, device_id: &De
 /// Build a client logged in as Alice with all the standard crypto endpoints
 /// preset.
 async fn alice_client(server: &MatrixMockServer) -> Client {
-    server.mock_crypto_endpoints_preset().await;
-    let user_id = owned_user_id!("@alice:example.org");
-    let device_id = owned_device_id!("4L1C3");
-    server.client_builder_for_crypto_end_to_end(&user_id, &device_id).build().await
+    make_client(server, &owned_user_id!("@alice:example.org"), &owned_device_id!("4L1C3")).await
+}
+
+/// Build a client logged in as Bob with all the standard crypto endpoints
+/// preset.
+async fn bob_client(server: &MatrixMockServer) -> Client {
+    make_client(server, &owned_user_id!("@bob:example.org"), &owned_device_id!("B0BB")).await
 }
 
 /// Bootstrap cross-signing on the client; required before `create` can sign the
@@ -504,10 +507,11 @@ async fn test_rehydrate_wrong_dehydration_key() {
 
 /// Apply `trust` to the user's device with ID `device_id`. Panics if the device
 /// is not found (or a crypto store error occurs).
-async fn apply_local_trust(client: &Client, device_id: &DeviceId, trust: LocalTrust) {
+async fn apply_local_trust(client: &Client, other: &Client, trust: LocalTrust) {
+    let device_id = other.device_id().unwrap();
     client
         .encryption()
-        .get_device(client.user_id().unwrap(), device_id)
+        .get_device(other.user_id().unwrap(), device_id)
         .await
         .unwrap()
         .unwrap_or_else(|| panic!("device with ID `{device_id}` not found"))
@@ -531,8 +535,8 @@ async fn test_reset_dehydration_key_pushes_to_verified_devices() {
         server.set_up_new_device_for_encryption(&device_a, device_id!("OTHER"), vec![]).await;
 
     // Both devices must trust each other in order to push secrets.
-    apply_local_trust(&device_a, device_b.device_id().unwrap(), LocalTrust::Verified).await;
-    apply_local_trust(&device_b, device_a.device_id().unwrap(), LocalTrust::Verified).await;
+    apply_local_trust(&device_a, &device_b, LocalTrust::Verified).await;
+    apply_local_trust(&device_b, &device_a, LocalTrust::Verified).await;
 
     // Device A resets the dehydration key.
     let secret_store = device_a.encryption().secret_storage().create_secret_store().await.unwrap();
@@ -575,7 +579,7 @@ async fn test_reset_dehydration_key_not_pushed_to_or_received_from_unverified_de
         server.set_up_new_device_for_encryption(&device_a, device_id!("OTHER"), vec![]).await;
 
     // Device A trusts device B, but not the other way around.
-    apply_local_trust(&device_a, device_b.device_id().unwrap(), LocalTrust::Verified).await;
+    apply_local_trust(&device_a, &device_b, LocalTrust::Verified).await;
 
     // Device A resets the dehydration key.
     let secret_store = device_a.encryption().secret_storage().create_secret_store().await.unwrap();
@@ -601,8 +605,8 @@ async fn test_reset_dehydration_key_not_pushed_to_or_received_from_unverified_de
     assert!(device_b_key.is_none(), "device B should not have received the dehydration key");
 
     // Conversely, device B trusts A, but not the other way around.
-    apply_local_trust(&device_a, device_b.device_id().unwrap(), LocalTrust::Unset).await;
-    apply_local_trust(&device_b, device_a.device_id().unwrap(), LocalTrust::Verified).await;
+    apply_local_trust(&device_a, &device_b, LocalTrust::Unset).await;
+    apply_local_trust(&device_b, &device_a, LocalTrust::Verified).await;
 
     // Device A resets the dehydration key.
     let secret_store = device_a.encryption().secret_storage().create_secret_store().await.unwrap();
@@ -618,6 +622,81 @@ async fn test_reset_dehydration_key_not_pushed_to_or_received_from_unverified_de
         .await;
     server.mock_sync().ok_and_run(&device_a, |_| {}).await;
     drop(guard);
+}
+
+#[cfg(feature = "experimental-send-custom-to-device")]
+#[async_test]
+async fn test_dehydration_key_not_pushed_to_or_received_from_other_users() {
+    let server = MatrixMockServer::new().await;
+    let alice = alice_client(&server).await;
+    let bob = bob_client(&server).await;
+
+    bootstrap_cross_signing(&alice).await;
+    bootstrap_cross_signing(&bob).await;
+
+    // Creating a secret store/pushing secrets needs account data to work, so we
+    // mock it.
+    mock_stateful_account_data(&server).await;
+
+    // Alice and Bob exchange identities, and trust each other, so only their
+    // user IDs differentiate their secret pushes.
+    server.exchange_e2ee_identities(&alice, &bob).await;
+    apply_local_trust(&alice, &bob, LocalTrust::Verified).await;
+    apply_local_trust(&bob, &alice, LocalTrust::Verified).await;
+
+    // Alice resets her dehydration key.
+    let secret_store = alice.encryption().secret_storage().create_secret_store().await.unwrap();
+    let alice_key = alice.encryption().dehydrated_devices().reset_key(&secret_store).await.unwrap();
+
+    // Bob is another user, so Alice's next sync should not contain any pushes.
+    let guard = wiremock::Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/.*/sendToDevice/m.room.encrypted/.*"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY))
+        .expect(0)
+        .mount_as_scoped(server.server())
+        .await;
+    server.mock_sync().ok_and_run(&alice, |_| {}).await;
+    drop(guard);
+
+    // Bob decides to be evil, and forges a secret push to-device event ...
+    let alice_device = bob
+        .encryption()
+        .get_device(alice.user_id().unwrap(), alice.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let content = ruma::serde::Raw::new(&json!({
+        "name": "org.matrix.msc3814",
+        "secret": DehydratedDeviceKey::new().to_base64(),
+    }))
+    .unwrap()
+    .cast_unchecked();
+
+    // ... and sends it to Alice.
+    let pushed =
+        server.mock_capture_put_to_device_then_sync_back(bob.user_id().unwrap(), &alice).await;
+    bob.encryption()
+        .encrypt_and_send_raw_to_device(
+            vec![&alice_device],
+            "io.element.msc4385.secret.push",
+            content,
+            matrix_sdk_base::crypto::CollectStrategy::AllDevices,
+        )
+        .await
+        .unwrap();
+    pushed.await;
+
+    // Alice should reject Bob's forged event, and her key should be intact.
+    let machine = alice.olm_machine_for_testing().await;
+    let key = machine
+        .as_ref()
+        .unwrap()
+        .dehydrated_devices()
+        .get_dehydrated_device_pickle_key()
+        .await
+        .unwrap()
+        .expect("Alice should still have a dehydration key");
+    assert_eq!(key.to_base64(), alice_key.to_base64(), "Bob replaced Alice's dehydration key");
 }
 
 #[async_test]
