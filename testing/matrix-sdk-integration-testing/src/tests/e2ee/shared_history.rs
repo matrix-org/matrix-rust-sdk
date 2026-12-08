@@ -5,7 +5,7 @@ use assign::assign;
 use eyeball_im::VectorDiff;
 use futures::{FutureExt, StreamExt};
 use matrix_sdk::{
-    Client, Room, assert_decrypted_message_eq, assert_next_with_timeout,
+    Client, Room, RoomState, assert_decrypted_message_eq, assert_next_with_timeout,
     deserialized_responses::TimelineEventKind,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     room::power_levels::RoomPowerLevelChanges,
@@ -1128,6 +1128,148 @@ async fn test_history_share_on_invite_respects_history_visibility() -> Result<()
     // ... and should not have received a bundle.
     let bundle_received = timeout(charlie_bundle_stream.next(), Duration::from_millis(500)).await;
     assert!(bundle_received.is_err(), "Charlie should not receive a key bundle from Bob");
+
+    Ok(())
+}
+
+/// Requesting a verification with a user who has left our DM room re-invites
+/// them to the room, so the verification request can be sent there. This
+/// invite must not share the room history with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_verification_request_does_not_share_history() -> Result<()> {
+    let alice_span = tracing::info_span!("alice");
+    let bob_span = tracing::info_span!("bob");
+
+    let alice =
+        create_encryption_enabled_client("alice", false).instrument(alice_span.clone()).await?;
+    let bob = create_encryption_enabled_client("bob", false).instrument(bob_span.clone()).await?;
+
+    let alice_id = alice.user_id().unwrap().to_owned();
+    let bob_id = bob.user_id().unwrap().to_owned();
+
+    // Alice creates an encrypted DM with Bob, who joins it.
+    let alice_room = alice.create_dm(&bob_id).instrument(alice_span.clone()).await?;
+    let room_id = alice_room.room_id().to_owned();
+
+    info!(?room_id, "Alice has created a DM with Bob");
+
+    bob.sync_once().instrument(bob_span.clone()).await?;
+    let bob_room = bob
+        .join_room_by_id(&room_id)
+        .instrument(bob_span.clone())
+        .await
+        .expect("Bob should be able to join the DM");
+
+    alice.sync_once().instrument(alice_span.clone()).await?;
+
+    // Alice sends a message while Bob is in the room ...
+    let before_leave_event_id = alice_room
+        .send(RoomMessageEventContent::text_plain("Hello Bob"))
+        .into_future()
+        .instrument(alice_span.clone())
+        .await
+        .expect("Alice should be able to send a message")
+        .response
+        .event_id;
+
+    // ... Bob leaves ...
+    bob_room.leave().instrument(bob_span.clone()).await?;
+    alice.sync_once().instrument(alice_span.clone()).await?;
+
+    // ... and Alice sends another message after Bob has left.
+    let after_leave_event_id = alice_room
+        .send(RoomMessageEventContent::text_plain("Bob has left"))
+        .into_future()
+        .instrument(alice_span.clone())
+        .await
+        .expect("Alice should be able to send a message")
+        .response
+        .event_id;
+
+    assert_eq!(
+        alice.get_dm_room(&bob_id).map(|r| r.room_id().to_owned()),
+        Some(room_id.clone()),
+        "The room should still be Alice's DM with Bob"
+    );
+
+    let bob_bundle_stream = bob
+        .encryption()
+        .historic_room_key_stream()
+        .await
+        .expect("Bob should be able to access his key bundle stream");
+    let mut bob_bundle_stream = pin!(bob_bundle_stream);
+
+    // Alice now requests a verification with Bob, this re-invites Bob to the
+    // DM.
+    alice.encryption().request_user_identity(&bob_id).instrument(alice_span.clone()).await?;
+    alice
+        .encryption()
+        .get_user_identity(&bob_id)
+        .instrument(alice_span.clone())
+        .await?
+        .expect("Alice should know about Bob's identity")
+        .request_verification()
+        .instrument(alice_span.clone())
+        .await?;
+
+    // Workaround for https://github.com/matrix-org/matrix-rust-sdk/issues/5770.
+    bob.encryption().request_user_identity(&alice_id).instrument(bob_span.clone()).await?;
+
+    let bob_response = bob.sync_once().instrument(bob_span.clone()).await?;
+
+    assert_eq!(
+        bob.get_room(&room_id).map(|r| r.state()),
+        Some(RoomState::Invited),
+        "Bob should have been re-invited to the DM"
+    );
+
+    // Bob should not have received a room key bundle.
+    let received_bundle = bob_response.to_device.iter().any(|event| {
+        matches!(
+            event,
+            ProcessedToDeviceEvent::Decrypted { raw, .. }
+                if raw.get_field::<String>("type").ok().flatten().as_deref()
+                    == Some("m.room_key_bundle")
+        )
+    });
+    assert!(!received_bundle, "Bob should not receive a room key bundle");
+
+    let bundle_received = timeout(bob_bundle_stream.next(), Duration::from_millis(500)).await;
+    assert!(bundle_received.is_err(), "Bob should not be notified about a key bundle");
+
+    // Bob accepts the invite.
+    let bob_room = bob
+        .join_room_by_id(&room_id)
+        .instrument(bob_span.clone())
+        .await
+        .expect("Bob should be able to accept the invite");
+    bob.sync_once().instrument(bob_span.clone()).await?;
+
+    // Bob received the room key for the first message while he was in the
+    // room, so he can still decrypt it ...
+    let event = bob_room
+        .event(&before_leave_event_id, None)
+        .instrument(bob_span.clone())
+        .await
+        .expect("Bob should be able to fetch the first message");
+    assert_decrypted_message_eq!(
+        event,
+        "Hello Bob",
+        "Bob should be able to decrypt the message sent while he was in the room"
+    );
+
+    // ... but he must not be able to decrypt the message that was sent after
+    // he left.
+    let event = bob_room
+        .event(&after_leave_event_id, None)
+        .instrument(bob_span.clone())
+        .await
+        .expect("Bob should be able to fetch the second message");
+    assert_matches!(
+        event.kind,
+        TimelineEventKind::UnableToDecrypt { .. },
+        "Bob should not be able to decrypt the message sent after he left"
+    );
 
     Ok(())
 }
