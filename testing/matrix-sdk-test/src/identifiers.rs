@@ -340,6 +340,18 @@ impl PartialEq<TestRoom> for serde_json::Value {
     }
 }
 
+impl PartialEq<String> for TestRoom {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str().eq(other)
+    }
+}
+
+impl PartialEq<TestRoom> for String {
+    fn eq(&self, other: &TestRoom) -> bool {
+        self.eq(other.as_str())
+    }
+}
+
 impl Equivalent<OwnedRoomId> for TestRoom {
     fn equivalent(&self, key: &OwnedRoomId) -> bool {
         key.eq(self.id())
