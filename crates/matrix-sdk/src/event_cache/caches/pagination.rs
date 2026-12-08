@@ -260,6 +260,14 @@ where
                 }
 
                 LoadMoreEventsBackwardsOutcome::Events { events, reached_start } => {
+                    // An empty chunk reloaded from the store tells nothing:
+                    // keep loading, otherwise callers would see no events and
+                    // stop paginating, while there's more to load before it.
+                    if events.is_empty() && !reached_start {
+                        trace!("reloaded an empty chunk from the store, loading the previous one");
+                        continue;
+                    }
+
                     return Ok(Some(BackPaginationOutcome {
                         reached_start,
                         // This is a backwards pagination. `BackPaginationOutcome` expects

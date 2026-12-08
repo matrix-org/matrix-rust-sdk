@@ -1220,16 +1220,11 @@ mod tests {
             }
         );
 
-        // Paginate, it gets zero new event in the timeline.
+        // Paginate, it goes through the empty chunks, gets zero new event in
+        // the timeline, and reaches the start.
         let pagination_outcome = pagination.run_backwards_once(1).await.unwrap();
 
         assert!(pagination_outcome.events.is_empty());
-        assert!(pagination_outcome.reached_start.not());
-        assert!(generic_stream.recv().now_or_never().is_none());
-
-        // Paginate once more. Just checking our scenario is correct.
-        let pagination_outcome = pagination.run_backwards_once(1).await.unwrap();
-
         assert!(pagination_outcome.reached_start);
         assert!(generic_stream.recv().now_or_never().is_none());
     }
