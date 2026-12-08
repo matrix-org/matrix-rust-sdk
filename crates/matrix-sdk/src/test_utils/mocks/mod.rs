@@ -2348,6 +2348,20 @@ impl<'a, T> MockEndpoint<'a, T> {
         Self { mock: self.mock.and(body_json(body)), ..self }
     }
 
+    /// Inspect the request without any effect on the mock.
+    pub fn inspect<F>(self, f: F) -> Self
+    where
+        F: Send + Sync + Fn(&Request) + 'static,
+    {
+        Self {
+            mock: self.mock.and(move |req: &Request| {
+                f(req);
+                true
+            }),
+            ..self
+        }
+    }
+
     /// Specify how to respond to a query (viz., like
     /// [`MockBuilder::respond_with`] does), when other predefined responses
     /// aren't sufficient.
