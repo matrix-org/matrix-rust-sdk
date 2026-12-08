@@ -67,7 +67,10 @@ use ruma::{
     media::Method,
     presence::PresenceState,
     profile::{ProfileFieldName, ProfileFieldValue},
-    push::RuleKind,
+    push::{
+        PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedRuleId,
+        PredefinedUnderrideRuleId, RuleKind,
+    },
     serde::{JsonObject, Raw},
     time::Duration,
 };
@@ -1779,50 +1782,54 @@ impl MatrixMockServer {
     }
 
     /// Create a prebuilt mock for the endpoint used to enable a push rule.
-    pub fn mock_enable_push_rule(
+    pub fn mock_enable_push_rule<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: impl AsRef<str>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, EnablePushRuleEndpoint> {
-        let rule_id = rule_id.as_ref();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("PUT")).and(path_regex(format!(
-            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/enabled",
+            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/enabled$",
         )));
         self.mock_endpoint(mock, EnablePushRuleEndpoint).expect_default_access_token()
     }
 
     /// Create a prebuilt mock for the endpoint used to set push rules actions.
-    pub fn mock_set_push_rules_actions(
+    pub fn mock_set_push_rules_actions<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: PushRuleIdSpec<'_>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, SetPushRulesActionsEndpoint> {
-        let rule_id = rule_id.to_path();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("PUT")).and(path_regex(format!(
-            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/actions",
+            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/actions$",
         )));
         self.mock_endpoint(mock, SetPushRulesActionsEndpoint).expect_default_access_token()
     }
 
     /// Create a prebuilt mock for the endpoint used to set push rules.
-    pub fn mock_set_push_rules(
+    pub fn mock_set_push_rules<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: PushRuleIdSpec<'_>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, SetPushRulesEndpoint> {
-        let rule_id = rule_id.to_path();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("PUT"))
             .and(path_regex(format!("^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}$",)));
         self.mock_endpoint(mock, SetPushRulesEndpoint).expect_default_access_token()
     }
 
     /// Create a prebuilt mock for the endpoint used to delete push rules.
-    pub fn mock_delete_push_rules(
+    pub fn mock_delete_push_rules<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: PushRuleIdSpec<'_>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, DeletePushRulesEndpoint> {
-        let rule_id = rule_id.to_path();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("DELETE"))
             .and(path_regex(format!("^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}$",)));
         self.mock_endpoint(mock, DeletePushRulesEndpoint).expect_default_access_token()
@@ -2092,21 +2099,80 @@ impl MatrixMockServer {
     }
 }
 
+/// A specification for a push rule kind.
+pub enum PushRuleKindSpec {
+    /// A precise rule kind.
+    Some(RuleKind),
+    /// Any rule kind should match.
+    Any,
+}
+
+impl fmt::Display for PushRuleKindSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Some(kind) => kind.as_str(),
+            Self::Any => "[^/]*",
+        };
+
+        f.write_str(s)
+    }
+}
+
+impl From<RuleKind> for PushRuleKindSpec {
+    fn from(v: RuleKind) -> Self {
+        Self::Some(v)
+    }
+}
+
 /// A specification for a push rule ID.
 pub enum PushRuleIdSpec<'a> {
-    /// A precise rule ID.
-    Some(&'a str),
+    /// A precise predefined rule ID.
+    Predefined(PredefinedRuleId),
+    /// A precise custom rule ID.
+    Custom(&'a str),
     /// Any rule ID should match.
     Any,
 }
 
-impl<'a> PushRuleIdSpec<'a> {
-    /// Convert this [`PushRuleIdSpec`] to a path.
-    pub fn to_path(&self) -> &str {
-        match self {
-            PushRuleIdSpec::Some(id) => id,
-            PushRuleIdSpec::Any => "[^/]*",
-        }
+impl<'a> fmt::Display for PushRuleIdSpec<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Predefined(id) => id.as_str(),
+            Self::Custom(id) => *id,
+            Self::Any => "[^/]*",
+        };
+
+        f.write_str(s)
+    }
+}
+
+impl<'a> From<&'a str> for PushRuleIdSpec<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Custom(value)
+    }
+}
+
+impl<'a> From<PredefinedRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedRuleId) -> Self {
+        Self::Predefined(v)
+    }
+}
+
+impl<'a> From<PredefinedOverrideRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedOverrideRuleId) -> Self {
+        Self::Predefined(PredefinedRuleId::Override(v))
+    }
+}
+
+impl<'a> From<PredefinedUnderrideRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedUnderrideRuleId) -> Self {
+        Self::Predefined(PredefinedRuleId::Underride(v))
+    }
+}
+
+impl<'a> From<PredefinedContentRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedContentRuleId) -> Self {
+        Self::Predefined(PredefinedRuleId::Content(v))
     }
 }
 
