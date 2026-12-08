@@ -315,20 +315,16 @@ pub(crate) fn get_predefined_underride_poll_start_rule_id(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use imbl::HashSet;
     use matrix_sdk_test::{
-        async_test,
+        TestRoom, async_test,
         notification_settings::{
             build_ruleset, get_server_default_ruleset, server_default_ruleset_with_legacy_mentions,
         },
     };
-    use ruma::{
-        OwnedRoomId, RoomId,
-        push::{
-            Action, EventMatchConditionData, NewConditionalPushRule, NewPushRule,
-            PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedUnderrideRuleId,
-            PushCondition, RuleKind,
-        },
+    use ruma::push::{
+        Action, EventMatchConditionData, NewConditionalPushRule, NewPushRule,
+        PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedUnderrideRuleId,
+        PushCondition, RuleKind,
     };
 
     use super::RuleCommands;
@@ -340,34 +336,30 @@ pub(crate) mod tests {
         },
     };
 
-    fn get_test_room_id() -> OwnedRoomId {
-        RoomId::parse("!AAAaAAAAAaaAAaaaaa:matrix.org").unwrap()
-    }
-
     #[async_test]
     async fn test_get_custom_rules_for_room() {
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
 
         let rules = Rules::new(get_server_default_ruleset());
-        assert_eq!(rules.get_custom_rules_for_room(&room_id).len(), 0);
+        assert_eq!(rules.get_custom_rules_for_room(room_id.into()).len(), 0);
 
         // Initialize with one rule.
-        let ruleset = build_ruleset(vec![(RuleKind::Override, &room_id, false)]);
+        let ruleset = build_ruleset(vec![(RuleKind::Override, room_id, false)]);
         let rules = Rules::new(ruleset);
-        assert_eq!(rules.get_custom_rules_for_room(&room_id).len(), 1);
+        assert_eq!(rules.get_custom_rules_for_room(room_id.into()).len(), 1);
 
         // Insert a Room rule
         let ruleset = build_ruleset(vec![
-            (RuleKind::Override, &room_id, false),
-            (RuleKind::Room, &room_id, false),
+            (RuleKind::Override, room_id, false),
+            (RuleKind::Room, room_id, false),
         ]);
         let rules = Rules::new(ruleset);
-        assert_eq!(rules.get_custom_rules_for_room(&room_id).len(), 2);
+        assert_eq!(rules.get_custom_rules_for_room(room_id.into()).len(), 2);
     }
 
     #[async_test]
     async fn test_get_custom_rules_for_room_special_override_rule() {
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
         let mut ruleset = get_server_default_ruleset();
 
         // Insert an Override rule where the rule ID doesn't match the room id,
@@ -376,56 +368,56 @@ pub(crate) mod tests {
             "custom_rule_id".to_owned(),
             vec![PushCondition::EventMatch(EventMatchConditionData::new(
                 "room_id".into(),
-                room_id.to_string(),
+                room_id.into(),
             ))],
             vec![Action::Notify],
         );
         ruleset.insert(NewPushRule::Override(new_rule), None, None).unwrap();
 
         let rules = Rules::new(ruleset);
-        assert_eq!(rules.get_custom_rules_for_room(&room_id).len(), 1);
+        assert_eq!(rules.get_custom_rules_for_room(room_id.into()).len(), 1);
     }
 
     #[async_test]
     async fn test_get_user_defined_room_notification_mode() {
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
         let rules = Rules::new(get_server_default_ruleset());
-        assert_eq!(rules.get_user_defined_room_notification_mode(&room_id), None);
+        assert_eq!(rules.get_user_defined_room_notification_mode(room_id.into()), None);
 
         // Initialize with an `Override` rule that doesn't notify
-        let ruleset = build_ruleset(vec![(RuleKind::Override, &room_id, false)]);
+        let ruleset = build_ruleset(vec![(RuleKind::Override, room_id, false)]);
         let rules = Rules::new(ruleset);
         assert_eq!(
-            rules.get_user_defined_room_notification_mode(&room_id),
+            rules.get_user_defined_room_notification_mode(room_id.into()),
             Some(RoomNotificationMode::Mute)
         );
 
         // Initialize with a `Room` rule that doesn't notify
-        let ruleset = build_ruleset(vec![(RuleKind::Room, &room_id, false)]);
+        let ruleset = build_ruleset(vec![(RuleKind::Room, room_id, false)]);
         let rules = Rules::new(ruleset);
         assert_eq!(
-            rules.get_user_defined_room_notification_mode(&room_id),
+            rules.get_user_defined_room_notification_mode(room_id.into()),
             Some(RoomNotificationMode::MentionsAndKeywordsOnly)
         );
 
         // Initialize with a `Room` rule that doesn't notify
-        let ruleset = build_ruleset(vec![(RuleKind::Room, &room_id, true)]);
+        let ruleset = build_ruleset(vec![(RuleKind::Room, room_id, true)]);
         let rules = Rules::new(ruleset);
         assert_eq!(
-            rules.get_user_defined_room_notification_mode(&room_id),
+            rules.get_user_defined_room_notification_mode(room_id.into()),
             Some(RoomNotificationMode::AllMessages)
         );
 
-        let room_id_a = RoomId::parse("!AAAaAAAAAaaAAaaaaa:matrix.org").unwrap();
-        let room_id_b = RoomId::parse("!BBBbBBBBBbbBBbbbbb:matrix.org").unwrap();
+        let room_id_a = TestRoom::Other;
+        let room_id_b = TestRoom::V12;
         let ruleset = build_ruleset(vec![
             // A mute rule for room_id_a
-            (RuleKind::Override, &room_id_a, false),
+            (RuleKind::Override, room_id_a, false),
             // A notifying rule for room_id_b
-            (RuleKind::Override, &room_id_b, true),
+            (RuleKind::Override, room_id_b, true),
         ]);
         let rules = Rules::new(ruleset);
-        let mode = rules.get_user_defined_room_notification_mode(&room_id_a);
+        let mode = rules.get_user_defined_room_notification_mode(room_id_a.into());
 
         // The mode should be Mute as there is an Override rule that doesn't
         // notify, with a condition matching the room_id_a
@@ -610,34 +602,34 @@ pub(crate) mod tests {
 
     #[async_test]
     async fn test_apply_delete_command() {
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
         // Initialize with a custom rule
-        let ruleset = build_ruleset(vec![(RuleKind::Override, &room_id, false)]);
+        let ruleset = build_ruleset(vec![(RuleKind::Override, room_id, false)]);
         let mut rules = Rules::new(ruleset);
 
         // Build a `RuleCommands` deleting this rule
         let mut rules_commands = RuleCommands::new(rules.ruleset.clone());
-        rules_commands.delete_rule(RuleKind::Override, room_id.to_string()).unwrap();
+        rules_commands.delete_rule(RuleKind::Override, room_id.into()).unwrap();
 
         rules.apply(rules_commands);
 
         // The rule must have been removed from the updated rules
-        assert!(rules.get_custom_rules_for_room(&room_id).is_empty());
+        assert!(rules.get_custom_rules_for_room(room_id.into()).is_empty());
     }
 
     #[async_test]
     async fn test_apply_set_command() {
-        let room_id = get_test_room_id();
+        let room_id = TestRoom::Default;
         let mut rules = Rules::new(get_server_default_ruleset());
 
         // Build a `RuleCommands` inserting a rule
         let mut rules_commands = RuleCommands::new(rules.ruleset.clone());
-        rules_commands.insert_rule(RuleKind::Override, &room_id, false).unwrap();
+        rules_commands.insert_rule(RuleKind::Override, room_id.into(), false).unwrap();
 
         rules.apply(rules_commands);
 
         // The rule must have been removed from the updated rules
-        assert_eq!(rules.get_custom_rules_for_room(&room_id).len(), 1);
+        assert_eq!(rules.get_custom_rules_for_room(room_id.into()).len(), 1);
     }
 
     #[async_test]
@@ -677,8 +669,8 @@ pub(crate) mod tests {
         assert!(room_ids.is_empty());
 
         // With one rule.
-        let room_id = RoomId::parse("!room_a:matrix.org").unwrap();
-        let ruleset = build_ruleset(vec![(RuleKind::Override, &room_id, false)]);
+        let room_id = TestRoom::Default;
+        let ruleset = build_ruleset(vec![(RuleKind::Override, room_id, false)]);
         let rules = Rules::new(ruleset);
 
         let room_ids = rules.get_rooms_with_user_defined_rules(None);
@@ -686,38 +678,37 @@ pub(crate) mod tests {
 
         // With duplicates
         let ruleset = build_ruleset(vec![
-            (RuleKind::Override, &room_id, false),
-            (RuleKind::Underride, &room_id, false),
-            (RuleKind::Room, &room_id, false),
+            (RuleKind::Override, room_id, false),
+            (RuleKind::Underride, room_id, false),
+            (RuleKind::Room, room_id, false),
         ]);
         let rules = Rules::new(ruleset);
 
         let room_ids = rules.get_rooms_with_user_defined_rules(None);
-        assert_eq!(room_ids.len(), 1);
-        assert_eq!(room_ids[0], room_id.to_string());
+        assert_eq!(room_ids, [room_id.as_str()]);
 
         // With multiple rules
         let ruleset = build_ruleset(vec![
-            (RuleKind::Room, &RoomId::parse("!room_a:matrix.org").unwrap(), false),
-            (RuleKind::Room, &RoomId::parse("!room_b:matrix.org").unwrap(), false),
-            (RuleKind::Room, &RoomId::parse("!room_c:matrix.org").unwrap(), false),
-            (RuleKind::Override, &RoomId::parse("!room_d:matrix.org").unwrap(), false),
-            (RuleKind::Underride, &RoomId::parse("!room_e:matrix.org").unwrap(), false),
+            (RuleKind::Room, TestRoom::Default, false),
+            (RuleKind::Room, TestRoom::Other, false),
+            (RuleKind::Room, TestRoom::V12, false),
+            (RuleKind::Override, TestRoom::Invited, false),
+            (RuleKind::Underride, TestRoom::Left, false),
         ]);
         let rules = Rules::new(ruleset);
 
-        let room_ids = rules.get_rooms_with_user_defined_rules(None);
-        assert_eq!(room_ids.len(), 5);
-        let expected_set: HashSet<String> = vec![
-            "!room_a:matrix.org",
-            "!room_b:matrix.org",
-            "!room_c:matrix.org",
-            "!room_d:matrix.org",
-            "!room_e:matrix.org",
-        ]
-        .into_iter()
-        .collect();
-        assert!(expected_set.symmetric_difference(HashSet::from(room_ids)).is_empty());
+        let mut room_ids = rules.get_rooms_with_user_defined_rules(None);
+        room_ids.sort();
+        assert_eq!(
+            room_ids,
+            [
+                TestRoom::V12.as_str(),
+                TestRoom::Default.as_str(),
+                TestRoom::Other.as_str(),
+                TestRoom::Invited.as_str(),
+                TestRoom::Left.as_str()
+            ]
+        );
 
         // Only disabled rules
         let room_ids = rules.get_rooms_with_user_defined_rules(Some(false));
@@ -728,19 +719,17 @@ pub(crate) mod tests {
         assert_eq!(room_ids.len(), 5);
 
         let mut ruleset = build_ruleset(vec![
-            (RuleKind::Room, &RoomId::parse("!room_a:matrix.org").unwrap(), false),
-            (RuleKind::Room, &RoomId::parse("!room_b:matrix.org").unwrap(), false),
-            (RuleKind::Override, &RoomId::parse("!room_c:matrix.org").unwrap(), false),
-            (RuleKind::Underride, &RoomId::parse("!room_d:matrix.org").unwrap(), false),
+            (RuleKind::Room, TestRoom::Default, false),
+            (RuleKind::Room, TestRoom::Other, false),
+            (RuleKind::Override, TestRoom::V12, false),
+            (RuleKind::Underride, TestRoom::Invited, false),
         ]);
-        ruleset.set_enabled(RuleKind::Room, "!room_b:matrix.org", false).unwrap();
-        ruleset.set_enabled(RuleKind::Override, "!room_c:matrix.org", false).unwrap();
+        ruleset.set_enabled(RuleKind::Room, TestRoom::Other.as_str(), false).unwrap();
+        ruleset.set_enabled(RuleKind::Override, TestRoom::V12.as_str(), false).unwrap();
         let rules = Rules::new(ruleset);
         // Only room_a and room_d rules are enabled
-        let room_ids = rules.get_rooms_with_user_defined_rules(Some(true));
-        assert_eq!(room_ids.len(), 2);
-        let expected_set: HashSet<String> =
-            vec!["!room_a:matrix.org", "!room_d:matrix.org"].into_iter().collect();
-        assert!(expected_set.symmetric_difference(HashSet::from(room_ids)).is_empty());
+        let mut room_ids = rules.get_rooms_with_user_defined_rules(Some(true));
+        room_ids.sort();
+        assert_eq!(room_ids, [TestRoom::Default.as_str(), TestRoom::Invited.as_str()]);
     }
 }
