@@ -3996,7 +3996,6 @@ name = "matrix-sdk-test"
 version = "0.20.0"
 dependencies = [
  "as_variant",
- "ctor",
  "getrandom 0.4.4",
  "http",
  "indexmap",
@@ -4008,10 +4007,8 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
- "tracing-subscriber",
  "vodozemac",
  "wasm-bindgen-test",
- "wiremock",
 ]
 
 [[package]]
