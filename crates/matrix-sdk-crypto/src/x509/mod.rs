@@ -335,6 +335,7 @@ pub(crate) mod tests {
 
     fn set_up_default_crypto_provider() {
         // Ignore errors: they just mean that this method was called before.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
