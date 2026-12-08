@@ -63,15 +63,18 @@ where
         num_requested_events: u16,
     ) -> Result<BackPaginationOutcome> {
         let mut events = Vec::new();
+        let mut from_network = false;
 
         loop {
             if let Some(outcome) = self.run_backwards_impl(num_requested_events).await? {
                 events.extend(outcome.events);
+                from_network |= outcome.from_network;
 
                 if outcome.reached_start || events.len() >= num_requested_events as usize {
                     return Ok(BackPaginationOutcome {
                         reached_start: outcome.reached_start,
                         events,
+                        from_network,
                     });
                 }
 
@@ -131,6 +134,7 @@ where
                     return Either::Left(ready(Ok(Some(BackPaginationOutcome {
                         reached_start: true,
                         events: Vec::new(),
+                        from_network: false,
                     }))));
                 }
             }
@@ -256,7 +260,11 @@ where
                 }
 
                 LoadMoreEventsBackwardsOutcome::StartOfTimeline => {
-                    return Ok(Some(BackPaginationOutcome { reached_start: true, events: vec![] }));
+                    return Ok(Some(BackPaginationOutcome {
+                        reached_start: true,
+                        events: vec![],
+                        from_network: false,
+                    }));
                 }
 
                 LoadMoreEventsBackwardsOutcome::Events { events, reached_start } => {
@@ -273,6 +281,7 @@ where
                         // This is a backwards pagination. `BackPaginationOutcome` expects
                         // events to be in “reverse order”.
                         events: events.into_iter().rev().collect(),
+                        from_network: false,
                     }));
                 }
             }
@@ -295,6 +304,7 @@ where
             return Ok(Some(BackPaginationOutcome {
                 reached_start: false,
                 events: Default::default(),
+                from_network: false,
             }));
         };
 
@@ -417,6 +427,9 @@ pub struct BackPaginationOutcome {
     /// present, is the most "recent" event from the chunk (or technically, the
     /// last one in the topological ordering).
     pub events: Vec<Event>,
+
+    /// Whether this was fulfilled from the network or the local store.
+    pub from_network: bool,
 }
 
 /// Internal type to represent the output of

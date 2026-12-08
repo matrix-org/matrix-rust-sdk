@@ -455,7 +455,7 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             );
         }
 
-        Ok(Some(BackPaginationOutcome { events, reached_start }))
+        Ok(Some(BackPaginationOutcome { events, reached_start, from_network: true }))
     }
 }
 

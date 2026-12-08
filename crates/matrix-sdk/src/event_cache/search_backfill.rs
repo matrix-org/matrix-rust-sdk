@@ -331,6 +331,7 @@ mod tests {
                 f.text_msg("recent").server_ts(ts_ago(Duration::from_secs(60))).into_event(),
                 f.text_msg("older").server_ts(ts_ago(WEEK)).into_event(),
             ],
+            from_network: false,
         };
 
         // Oldest event is a week old, under the two-week bound → keep going.
