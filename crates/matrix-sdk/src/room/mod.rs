@@ -2143,6 +2143,22 @@ impl Room {
             shared_room_history::share_room_history(self, user_id.to_owned()).await?;
         }
 
+        self.invite_user_by_id_without_sharing_history(user_id).await
+    }
+
+    /// Invite the specified user by `UserId` to this room, without sharing the
+    /// room history with them as per [MSC4268].
+    ///
+    /// This should be used for invites the SDK sends on its own, which the
+    /// user did not explicitly ask for, i.e. re-inviting a user to a DM room
+    /// to send them a verification request.
+    ///
+    /// [MSC4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
+    #[instrument(skip_all)]
+    pub(crate) async fn invite_user_by_id_without_sharing_history(
+        &self,
+        user_id: &UserId,
+    ) -> Result<()> {
         let recipient = InvitationRecipient::UserId(InviteUserId::new(user_id.to_owned()));
         let request = invite_user::v3::Request::new(self.room_id().to_owned(), recipient);
         self.client.send(request).await?;
