@@ -32,9 +32,9 @@ experimental-push-secrets = [
 as_variant.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
-deadpool-sync = { version = "0.2", default-features = false }
-fs4 = { version = "1.1.0", default-features = false }
+deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
+deadpool-sync = { version = "0.2.0", default-features = false }
+fs4 = { version = "1.1.1", default-features = false }
 itertools.workspace = true
 matrix-sdk-base = { workspace = true, optional = true }
 matrix-sdk-crypto = { workspace = true, optional = true }
@@ -42,7 +42,7 @@ matrix-sdk-store-encryption.workspace = true
 num_cpus = { version = "1.17.0", default-features = false }
 rmp-serde.workspace = true
 ruma.workspace = true
-rusqlite = { version = "0.41.1", default-features = false, features = ["limits", "fallible_uint", "cache"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["limits", "fallible_uint", "cache"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = { version = "0.1.20", default-features = false }
