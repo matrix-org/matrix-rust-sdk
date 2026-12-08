@@ -59,6 +59,7 @@ use crate::{
         ConnectionExt, EncryptableStore, Key, KeyValueStoreConnectionExt,
         KeyValueStoreSqliteConnectionExt,
     },
+    vacuum,
 };
 
 /// The database name.
@@ -161,10 +162,14 @@ impl SqliteCryptoStore {
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
         fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir)?;
 
-        let pool = config.build_pool_of_connections();
-        let pool_config = config.pool_config();
         let runtime_config = config.runtime_config();
         let full_database_path = config.full_database_path();
+
+        vacuum::convert_to_incremental_auto_vacuum(full_database_path.clone(), &runtime_config)
+            .await;
+
+        let pool = config.build_pool_of_connections();
+        let pool_config = config.pool_config();
 
         let this = Self::open_with_pool(
             pool,
@@ -189,8 +194,6 @@ impl SqliteCryptoStore {
         runtime_config: RuntimeConfig,
         full_database_path: PathBuf,
     ) -> Result<Self, OpenStoreError> {
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
-
         let conn = pool.get().await?;
 
         conn.enable_incremental_auto_vacuum().await?;

@@ -50,6 +50,7 @@ use crate::{
         ConnectionExt, EncryptableStore, KeyValueStoreConnectionExt,
         KeyValueStoreSqliteConnectionExt, TransactionExt, time_to_timestamp,
     },
+    vacuum,
 };
 
 mod keys {
@@ -125,9 +126,13 @@ impl SqliteMediaStore {
 
         fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir)?;
 
-        let pool_config = config.pool_config();
         let runtime_config = config.runtime_config();
         let full_database_path = config.full_database_path();
+
+        vacuum::convert_to_incremental_auto_vacuum(full_database_path.clone(), &runtime_config)
+            .await;
+
+        let pool_config = config.pool_config();
 
         let pool = config.build_pool_of_connections();
 
@@ -155,8 +160,6 @@ impl SqliteMediaStore {
         secret: Option<Secret>,
         full_database_path: PathBuf,
     ) -> Result<Self, OpenStoreError> {
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
-
         let conn = pool.get().await?;
 
         conn.enable_incremental_auto_vacuum().await?;
@@ -458,10 +461,9 @@ impl MediaStore for SqliteMediaStore {
     async fn optimize(&self) -> Result<(), Self::Error> {
         // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
         // the database in memory, or doubling the size of the WAL file.
-        Ok(crate::vacuum::compact_store(
+        Ok(vacuum::compact_store(
             &self.connections,
-            self.connections.full_database_path.clone(),
-            self.pool_config,
+            self.pool_config.clone(),
             self.runtime_config,
             "Media store",
         )

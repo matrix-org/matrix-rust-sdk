@@ -32,14 +32,12 @@ use std::{
     time::Duration,
 };
 
-use deadpool::managed::PoolConfig;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
-    RuntimeConfig,
-    connection::{self, Pool, SqliteConnections},
+    PoolConfig, RuntimeConfig,
+    connection::{self, MaybeConnections},
     error::{Error, Result},
-    utils::SqliteAsyncConnExt as _,
 };
 
 /// The value of `PRAGMA auto_vacuum` for `INCREMENTAL`.
@@ -58,10 +56,10 @@ const MIN_REMAINING_DISK_SPACE: u64 = 50 * 1024 * 1024;
 /// The auto-vacuum mode of a database that already has tables can only be
 /// changed by rebuilding the database file, which is done with
 /// [`vacuum_into_and_swap`]. A new database is left untouched: the mode is
-/// set by [`crate::utils::SqliteAsyncConnExt::enable_incremental_auto_vacuum`]
+/// set by [`crate::utils::ConnectionExt::enable_incremental_auto_vacuum`]
 /// before the tables are created.
 ///
-/// This must be called before any connection of `pool` is created, since the
+/// This must be called before any connection of `Pool` is created, since the
 /// database file is swapped.
 ///
 /// This only happens if it was enabled with
@@ -71,17 +69,13 @@ const MIN_REMAINING_DISK_SPACE: u64 = 50 * 1024 * 1024;
 /// Failing to convert the database isn't fatal: the database keeps working
 /// without auto-vacuum, and the conversion will be tried again the next time
 /// the store is opened.
-pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool, runtime_config: RuntimeConfig) {
+pub(crate) async fn convert_to_incremental_auto_vacuum(
+    db_path: PathBuf,
+    runtime_config: &RuntimeConfig,
+) {
     if !runtime_config.convert_to_incremental_auto_vacuum {
         return;
     }
-
-    if pool.status().size > 0 {
-        warn!("Can't convert the database to incremental auto-vacuum, it has open connections");
-        return;
-    }
-
-    let db_path = pool.manager().database_path.clone();
 
     let result = tokio::task::spawn_blocking(move || -> Result<bool> {
         // A copy might have been left behind if the process was killed during a
@@ -142,95 +136,31 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool, runtime_conf
 /// is retried a few times, so that a transient error doesn't leave the store
 /// closed.
 pub(crate) async fn compact_store(
-    connections: &SqliteConnections,
-    db_path: PathBuf,
+    maybe_connections: &MaybeConnections,
     pool_config: PoolConfig,
     runtime_config: RuntimeConfig,
     label: &str,
 ) -> Result<()> {
-    let mut guard = connections.lock().await;
-
     // Don't reopen a store that was closed on purpose.
-    let Some(inner) = guard.take() else {
+    if maybe_connections.lock().await.is_none() {
         return Err(Error::StoreClosed);
     };
 
-    // The in-flight write and reads share the same deadline, so the store isn't
-    // blocked for longer than `POOL_DRAIN_TIMEOUT` waiting for them.
-    let deadline = tokio::time::Instant::now() + connection::POOL_DRAIN_TIMEOUT;
+    connection::close_connections(maybe_connections).await;
 
-    // Wait for any in-flight write to finish.
-    let Ok(write_guard) =
-        tokio::time::timeout_at(deadline, inner.write_connection.clone().lock_owned()).await
-    else {
-        // Nothing was closed yet, keep using the current connections.
-        *guard = Some(inner);
-        return Err(Error::Compaction("timed out waiting for an in-flight write".to_owned()));
-    };
+    let db_path = maybe_connections.full_database_path.clone();
 
-    info!("{label}: closing the connections to compact the database");
-
-    let connection::SqliteConnectionsInner { pool, write_connection } = inner;
-    pool.close();
-    connection::close_locked_connection(write_guard, write_connection).await;
-
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let result = if connection::wait_for_pool_to_drain(&pool, remaining).await {
-        let path = db_path.clone();
-        match tokio::task::spawn_blocking(move || vacuum_into_and_swap(&path)).await {
-            Ok(result) => result,
-            Err(error) => Err(Error::Compaction(error.to_string())),
-        }
-    } else {
-        Err(Error::Compaction("timed out waiting for in-flight reads".to_owned()))
+    let result = match tokio::task::spawn_blocking(move || vacuum_into_and_swap(&db_path)).await {
+        Ok(result) => result,
+        Err(error) => Err(Error::Compaction(error.to_string())),
     };
 
     // Whatever happened, the pool is closed: replace it.
-    *guard = Some(rebuild_connections(db_path, pool_config, runtime_config, label).await?);
+    connection::reopen_connections(maybe_connections, pool_config, runtime_config).await?;
 
     info!("{label}: connections reopened after compacting the database");
 
     result
-}
-
-/// Build new connections for a store after a compaction, retrying a few times
-/// if it fails.
-///
-/// If it still fails, the store stays closed, like when reopening a closed
-/// store fails.
-async fn rebuild_connections(
-    db_path: PathBuf,
-    pool_config: PoolConfig,
-    runtime_config: RuntimeConfig,
-    label: &str,
-) -> Result<connection::SqliteConnectionsInner> {
-    const MAX_ATTEMPTS: u32 = 3;
-
-    let mut attempt = 1;
-    let connections = loop {
-        match connection::build_connections(db_path.clone(), pool_config, runtime_config).await {
-            Ok(connections) => break connections,
-            Err(error) if attempt < MAX_ATTEMPTS => {
-                warn!(%error, attempt, "{label}: failed to reopen the connections, retrying");
-                tokio::time::sleep(Duration::from_millis(100) * attempt).await;
-                attempt += 1;
-            }
-            Err(error) => {
-                error!(%error, "{label}: failed to reopen the connections, the store is closed");
-                return Err(error);
-            }
-        }
-    };
-
-    // The database-wide part of the runtime config is an optimisation: failing
-    // to apply it must not leave the store closed.
-    if let Err(error) =
-        connections.write_connection.lock().await.apply_runtime_config(runtime_config).await
-    {
-        warn!(%error, "{label}: failed to apply the runtime config after the compaction");
-    }
-
-    Ok(connections)
 }
 
 /// Compact the database file at `db_path`, without holding a copy of the
