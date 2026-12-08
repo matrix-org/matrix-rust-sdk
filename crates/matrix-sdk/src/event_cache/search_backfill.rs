@@ -27,7 +27,8 @@ use tracing::{debug, info, trace, warn};
 use super::{
     EventCache,
     back_pagination_queue::{
-        BATCH_SIZE, BackPaginationQueue, BackPaginationRequest, BackPaginationStopReason, Priority,
+        BATCH_SIZE, BackPaginationQueue, BackPaginationRequest, BackPaginationStopReason, BatchCap,
+        Priority,
     },
     caches::pagination::BackPaginationOutcome,
 };
@@ -43,7 +44,8 @@ const MAX_BACKFILL_WEEKS: u32 = 13;
 /// taken, within a week of the search backfill sweep.
 const ROOM_BATCH: usize = 100;
 
-/// Number of paginations allowed per room, per week, in a search backfill.
+/// Number of network paginations allowed per room, per week, in a search
+/// backfill.
 ///
 /// Bounds how long a single very active room can occupy a concurrency slot: a
 /// room that doesn't reach the week's floor within this many batches is retried
@@ -265,7 +267,9 @@ fn enqueue(
         priority: Priority::Low,
         stop: Box::new(stop_when_older_than(max_age)),
         batch_size: BATCH_SIZE,
-        max_batches: Some(SEARCH_MAX_BATCHES_PER_ROOM),
+        // Every run reloads the room's stored history: counting that would
+        // keep a room with enough of it from ever reaching the network.
+        max_batches: Some(BatchCap::Network(SEARCH_MAX_BATCHES_PER_ROOM)),
     })
 }
 

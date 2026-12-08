@@ -92,7 +92,20 @@ pub(crate) struct BackPaginationRequest {
     /// Number of events to request per pagination.
     pub batch_size: u16,
     /// Maximum number of paginations for this request (`None` = unbounded).
-    pub max_batches: Option<usize>,
+    pub max_batches: Option<BatchCap>,
+}
+
+/// A cap on the number of paginations of a [`BackPaginationRequest`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BatchCap {
+    /// Every pagination counts, including reloads from the store.
+    All(usize),
+    /// Only network paginations count.
+    ///
+    /// A run starts back from the end of the room every time, so this lets a
+    /// request with enough stored history still reach the network, at the cost
+    /// of reloading all of that history in memory first.
+    Network(usize),
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -617,8 +630,18 @@ async fn run_request(
             break BackPaginationStopReason::NoDataAvailable;
         }
 
-        batches += 1;
-        if let Some(max) = request.max_batches
+        let max = match request.max_batches {
+            Some(BatchCap::All(max)) => {
+                batches += 1;
+                Some(max)
+            }
+            Some(BatchCap::Network(max)) => {
+                batches += usize::from(outcome.from_network);
+                Some(max)
+            }
+            None => None,
+        };
+        if let Some(max) = max
             && batches >= max
         {
             break BackPaginationStopReason::BatchLimitReached;
@@ -632,15 +655,27 @@ async fn run_request(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::{collections::HashMap, ops::ControlFlow};
+    use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
 
-    use matrix_sdk_base::locks::Mutex;
-    use matrix_sdk_test::TestRoom;
+    use matrix_sdk_base::{
+        RoomState,
+        event_cache::{
+            Gap,
+            store::{EventCacheStore as _, MemoryStore},
+        },
+        linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
+        locks::Mutex,
+        store::StoreConfig,
+    };
+    use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
+    use ruma::event_id;
 
     use super::{
-        BackPaginationRequest, PendingRequest, Priority, cancellation_for, next_runnable,
-        try_coalesce,
+        BackPaginationRequest, BackPaginationStopReason, BatchCap, PendingRequest, Priority,
+        cancellation_for, next_runnable, try_coalesce,
     };
+    use crate::test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate};
 
     /// Build a queued request for a room, at a priority, with an insertion seq.
     fn queued(room_id: TestRoom, priority: Priority, seq: u64) -> PendingRequest {
@@ -787,5 +822,90 @@ mod tests {
         assert!(!try_coalesce(&mut waiters, &high, completion()));
         assert_eq!(waiters.len(), 2);
         assert_eq!(waiters[&high].len(), 1);
+    }
+
+    /// Reloading events from the store counts towards a `BatchCap::All`, not a
+    /// `BatchCap::Network`: with the latter, a room with more stored chunks
+    /// than the cap still reaches the network.
+    #[async_test]
+    async fn test_batch_cap() {
+        let server = MatrixMockServer::new().await;
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().room(room_id).sender(User::Bob);
+
+        // A gap, then two items chunks: the last one is loaded with the room,
+        // the other one is reloaded from the store by the pagination.
+        let store = Arc::new(MemoryStore::new());
+        store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id.into()),
+                vec![
+                    Update::NewGapChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                        gap: Gap { token: "prev_batch".to_owned() },
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(0)),
+                        new: ChunkIdentifier::new(1),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(1), 0),
+                        items: vec![f.text_msg("comté").event_id(event_id!("$1")).into()],
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(1)),
+                        new: ChunkIdentifier::new(2),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(2), 0),
+                        items: vec![f.text_msg("beaufort").event_id(event_id!("$2")).into()],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.with_enable_automatic_back_pagination(true).store_config(
+                    StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
+                        .event_cache_store(store),
+                )
+            })
+            .build()
+            .await;
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+
+        // No end token: the start of the timeline is reached.
+        server
+            .mock_room_messages()
+            .match_from("prev_batch")
+            .ok(RoomMessagesResponseTemplate::default()
+                .events(vec![f.text_msg("brie").event_id(event_id!("$0"))]))
+            .mock_once()
+            .mount()
+            .await;
+
+        let queue = client.event_cache().unwrap().back_pagination_queue().unwrap();
+        let run = async |max_batches| {
+            let request = BackPaginationRequest {
+                room_id: room_id.into(),
+                priority: Priority::Low,
+                stop: Box::new(|_| ControlFlow::Continue(())),
+                batch_size: 30,
+                max_batches: Some(max_batches),
+            };
+            queue.enqueue(request).unwrap().join().await.reason
+        };
+
+        // Counting store reloads, the cap is spent on the stored chunk.
+        assert_eq!(run(BatchCap::All(1)).await, BackPaginationStopReason::BatchLimitReached);
+        // Otherwise, the gap gets resolved.
+        assert_eq!(run(BatchCap::Network(1)).await, BackPaginationStopReason::ReachedTimelineStart);
     }
 }
