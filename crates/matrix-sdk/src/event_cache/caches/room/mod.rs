@@ -1305,6 +1305,79 @@ mod timed_tests {
         assert_eq!(items[1].event_id().unwrap(), event_id2);
     }
 
+    /// Back-paginating goes past an empty chunk reloaded from the store, and
+    /// keeps paginating afterwards.
+    #[async_test]
+    async fn test_paginate_past_empty_stored_chunk() {
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().room(room_id).sender(User::Default);
+
+        // Prefill the store with an items chunk, an empty items chunk, and
+        // another items chunk.
+        let event_cache_store = Arc::new(MemoryStore::new());
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id.into()),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![f.text_msg("hello").event_id(event_id!("$0")).into_event()],
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(0)),
+                        new: ChunkIdentifier::new(1),
+                        next: None,
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(1)),
+                        new: ChunkIdentifier::new(2),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(2), 0),
+                        items: vec![f.text_msg("world").event_id(event_id!("$1")).into_event()],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(|builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
+                        .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(room_id.into()).await.unwrap();
+        let pagination = room_event_cache.pagination();
+
+        // The pagination goes past the empty chunk, and loads the event before
+        // it.
+        let outcome = pagination.run_backwards_once(20).await.unwrap();
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].event_id().unwrap(), event_id!("$0"));
+        assert!(outcome.reached_start);
+
+        // Paginating again still works, and there's nothing left to load.
+        let outcome = pagination.run_backwards_once(20).await.unwrap();
+        assert!(outcome.events.is_empty());
+        assert!(outcome.reached_start);
+
+        let events = room_event_cache.events().await.unwrap();
+        assert_eq!(events.len(), 2);
+    }
+
     #[async_test]
     async fn test_load_from_storage_resilient_to_failure() {
         let room_id = TestRoom::Default;
