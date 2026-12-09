@@ -667,7 +667,14 @@ async fn run_request(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
+    use std::{
+        collections::HashMap,
+        ops::ControlFlow,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        },
+    };
 
     use matrix_sdk_base::{
         RoomState,
@@ -680,14 +687,17 @@ mod tests {
         store::StoreConfig,
     };
     use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
-    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
-    use ruma::event_id;
+    use matrix_sdk_test::{TestRoom, async_test, event_factory::EventFactory};
+    use ruma::{EventId, user_id};
 
     use super::{
         BackPaginationLimit, BackPaginationRequest, BackPaginationStopReason, PendingRequest,
         Priority, cancellation_for, next_runnable, try_coalesce,
     };
-    use crate::test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate};
+    use crate::{
+        Client,
+        test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
+    };
 
     /// Build a queued request for a room, at a priority, with an insertion seq.
     fn queued(room_id: TestRoom, priority: Priority, seq: u64) -> PendingRequest {
@@ -836,49 +846,41 @@ mod tests {
         assert_eq!(waiters[&high].len(), 1);
     }
 
-    /// Reloading events from the store counts towards a
-    /// `BackPaginationLimit::StoreAndNetwork`, not a
-    /// `BackPaginationLimit::NetworkOnly`: with the latter, a room with more
-    /// stored chunks than the cap still reaches the network.
-    #[async_test]
-    async fn test_batch_cap() {
-        let server = MatrixMockServer::new().await;
+    /// A client whose room has a gap, then four items chunks of one event each:
+    /// the last one is loaded with the room, the three others are reloaded from
+    /// the store, one per pagination.
+    ///
+    /// The events are sent by the client's own user, so they're read, and no
+    /// read receipt backfill paginates the room in the background.
+    async fn client_with_stored_chunks(server: &MatrixMockServer) -> Client {
         let room_id = TestRoom::Default;
-        let f = EventFactory::new().room(room_id).sender(User::Bob);
+        let f = EventFactory::new().room(room_id).sender(user_id!("@example:localhost"));
 
-        // A gap, then two items chunks: the last one is loaded with the room,
-        // the other one is reloaded from the store by the pagination.
+        let mut updates = vec![Update::NewGapChunk {
+            previous: None,
+            new: ChunkIdentifier::new(0),
+            next: None,
+            gap: Gap { token: "prev_batch".to_owned() },
+        }];
+        for id in 1..=4 {
+            updates.push(Update::NewItemsChunk {
+                previous: Some(ChunkIdentifier::new(id - 1)),
+                new: ChunkIdentifier::new(id),
+                next: None,
+            });
+            updates.push(Update::PushItems {
+                at: Position::new(ChunkIdentifier::new(id), 0),
+                items: vec![
+                    f.text_msg("stored")
+                        .event_id(EventId::parse(format!("$stored{id}")).unwrap())
+                        .into(),
+                ],
+            });
+        }
+
         let store = Arc::new(MemoryStore::new());
         store
-            .handle_linked_chunk_updates(
-                LinkedChunkId::Room(room_id.into()),
-                vec![
-                    Update::NewGapChunk {
-                        previous: None,
-                        new: ChunkIdentifier::new(0),
-                        next: None,
-                        gap: Gap { token: "prev_batch".to_owned() },
-                    },
-                    Update::NewItemsChunk {
-                        previous: Some(ChunkIdentifier::new(0)),
-                        new: ChunkIdentifier::new(1),
-                        next: None,
-                    },
-                    Update::PushItems {
-                        at: Position::new(ChunkIdentifier::new(1), 0),
-                        items: vec![f.text_msg("comté").event_id(event_id!("$1")).into()],
-                    },
-                    Update::NewItemsChunk {
-                        previous: Some(ChunkIdentifier::new(1)),
-                        new: ChunkIdentifier::new(2),
-                        next: None,
-                    },
-                    Update::PushItems {
-                        at: Position::new(ChunkIdentifier::new(2), 0),
-                        items: vec![f.text_msg("beaufort").event_id(event_id!("$2")).into()],
-                    },
-                ],
-            )
+            .handle_linked_chunk_updates(LinkedChunkId::Room(room_id.into()), updates)
             .await
             .unwrap();
 
@@ -894,37 +896,92 @@ mod tests {
             .await;
         client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
 
-        // No end token: the start of the timeline is reached.
+        client
+    }
+
+    /// Back-paginate the room until the limit, or anything else, ends the run.
+    ///
+    /// Returns why the run ended, and how many paginations it ran.
+    async fn run_until_limit(
+        client: &Client,
+        limit: BackPaginationLimit,
+    ) -> (BackPaginationStopReason, usize) {
+        let paginations = Arc::new(AtomicUsize::new(0));
+        let request = BackPaginationRequest {
+            room_id: TestRoom::Default.into(),
+            priority: Priority::Low,
+            stop: Box::new({
+                let paginations = paginations.clone();
+                move |_| {
+                    paginations.fetch_add(1, AtomicOrdering::SeqCst);
+                    ControlFlow::Continue(())
+                }
+            }),
+            batch_size: 30,
+            limit,
+        };
+        let queue = client.event_cache().unwrap().back_pagination_queue().unwrap();
+        let reason = queue.enqueue(request).unwrap().join().await.reason;
+
+        (reason, paginations.load(AtomicOrdering::SeqCst))
+    }
+
+    /// With a `StoreAndNetwork` limit, reloading events from the store counts:
+    /// the limit is reached before the network.
+    #[async_test]
+    async fn test_back_paginating_with_store_and_network_limit_counts_store_reloads() {
+        let server = MatrixMockServer::new().await;
+        let client = client_with_stored_chunks(&server).await;
+
         server
             .mock_room_messages()
             .match_from("prev_batch")
-            .ok(RoomMessagesResponseTemplate::default()
-                .events(vec![f.text_msg("brie").event_id(event_id!("$0"))]))
-            .mock_once()
+            .ok(RoomMessagesResponseTemplate::default())
+            .never()
             .mount()
             .await;
 
-        let queue = client.event_cache().unwrap().back_pagination_queue().unwrap();
-        let run = async |limit| {
-            let request = BackPaginationRequest {
-                room_id: room_id.into(),
-                priority: Priority::Low,
-                stop: Box::new(|_| ControlFlow::Continue(())),
-                batch_size: 30,
-                limit,
-            };
-            queue.enqueue(request).unwrap().join().await.reason
-        };
-
-        // Counting store reloads, the cap is spent on the stored chunk.
+        // Two of the three stored chunks get reloaded.
         assert_eq!(
-            run(BackPaginationLimit::StoreAndNetwork(1)).await,
-            BackPaginationStopReason::LimitReached
+            run_until_limit(&client, BackPaginationLimit::StoreAndNetwork(2)).await,
+            (BackPaginationStopReason::LimitReached, 2)
         );
-        // Otherwise, the gap gets resolved.
+    }
+
+    /// With a `NetworkOnly` limit, reloading events from the store doesn't
+    /// count: the run goes past all the stored chunks, and only stops after
+    /// as many network paginations as the limit.
+    #[async_test]
+    async fn test_back_paginating_with_network_only_limit_ignores_store_reloads() {
+        let server = MatrixMockServer::new().await;
+        let client = client_with_stored_chunks(&server).await;
+
+        let f = EventFactory::new().room(TestRoom::Default).sender(user_id!("@example:localhost"));
+        for (from, to) in [("prev_batch", "t1"), ("t1", "t2")] {
+            server
+                .mock_room_messages()
+                .match_from(from)
+                .ok(RoomMessagesResponseTemplate::default()
+                    .events(vec![
+                        f.text_msg("remote").event_id(EventId::parse(format!("${from}")).unwrap()),
+                    ])
+                    .end_token(to))
+                .mock_once()
+                .mount()
+                .await;
+        }
+        server
+            .mock_room_messages()
+            .match_from("t2")
+            .ok(RoomMessagesResponseTemplate::default())
+            .never()
+            .mount()
+            .await;
+
+        // The three stored chunks get reloaded, then two network paginations.
         assert_eq!(
-            run(BackPaginationLimit::NetworkOnly(1)).await,
-            BackPaginationStopReason::ReachedTimelineStart
+            run_until_limit(&client, BackPaginationLimit::NetworkOnly(2)).await,
+            (BackPaginationStopReason::LimitReached, 5)
         );
     }
 }
