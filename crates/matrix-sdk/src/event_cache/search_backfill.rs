@@ -267,8 +267,6 @@ fn enqueue(
         priority: Priority::Low,
         stop: Box::new(stop_when_older_than(max_age)),
         batch_size: BATCH_SIZE,
-        // Every run reloads the room's stored history: counting that would
-        // keep a room with enough of it from ever reaching the network.
         limit: BackPaginationLimit::NetworkOnly(SEARCH_MAX_BATCHES_PER_ROOM),
     })
 }

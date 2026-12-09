@@ -101,13 +101,15 @@ pub(crate) enum BackPaginationLimit {
     /// No limit: paginate until the stop condition, the start of the
     /// timeline, or cancellation.
     Unbounded,
-    /// Every pagination counts, including reloads from the store.
+    /// Every pagination counts, whether it reloads from the store or hits the
+    /// network.
     StoreAndNetwork(usize),
-    /// Only network paginations count.
+    /// Only paginations that hit the network count.
     ///
-    /// A run starts back from the end of the room every time, so this lets a
-    /// request with enough stored history still reach the network, at the cost
-    /// of reloading all of that history in memory first.
+    /// Used by the search backfill, so that it runs straight through everything
+    /// we have in the store and keeps going until it covers events we don't
+    /// have yet, instead of re-paginating the same stored events on every
+    /// run.
     NetworkOnly(usize),
 }
 
