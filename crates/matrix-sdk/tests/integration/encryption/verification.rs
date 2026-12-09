@@ -20,7 +20,7 @@ use matrix_sdk_base::crypto::{
     SasState,
     vodozemac::{Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey, sas::Sas as OlmSas},
 };
-use matrix_sdk_test::async_test;
+use matrix_sdk_test::{async_test, test_json::keys_query_sets::sign_json};
 use ruma::{
     CanonicalJsonValue, DeviceId, UserId, api::client::keys::get_keys,
     events::key::verification::VerificationMethod, owned_device_id, owned_user_id, user_id,
@@ -476,8 +476,7 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
     let second_device_id = owned_device_id!("A");
 
     let to_device_queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
-    let _to_device_guard =
-        server.capture_put_to_device_traffic(&user_id, to_device_queue.clone()).await;
+    let _to_device_guard = server.capture_put_to_device_traffic(to_device_queue.clone()).await;
 
     // The first device bootstraps cross-signing.
     let first =
@@ -732,4 +731,258 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
         !firsts_current_sas.is_done(),
         "The SAS verification with the homeserver should not succeed"
     );
+}
+
+/// The key ID of an Ed25519 cross-signing key.
+fn cross_signing_key_id(key: &Ed25519SecretKey) -> String {
+    format!("ed25519:{}", key.public_key().to_base64())
+}
+
+/// SAS verification only puts the key IDs and the keys it verifies into the
+/// `m.key.verification.mac` event, not the whole cross-signing key object. A
+/// master key object can contain more than one key, while signatures of the
+/// master key are checked using only one of them.
+///
+/// A malicious homeserver tries to abuse this:
+///
+/// 1. Alice and Bob both set up cross-signing.
+/// 2. The homeserver serves Alice a modified copy of Bob's identity: his master
+///    key object contains his real master key and an additional key the
+///    homeserver controls, which sorts first. The additional key signs a
+///    self-signing key the homeserver controls, which in turn signs a device
+///    the homeserver injected for Bob.
+/// 3. Alice verifies Bob's real device using SAS. Bob's device includes his
+///    real master key in its `m.key.verification.mac` event.
+///
+/// Alice must not end up trusting the injected device.
+#[async_test]
+async fn test_sas_verification_does_not_trust_additional_master_keys() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+
+    let alice_id = owned_user_id!("@alice:example.org");
+    let bob_id = owned_user_id!("@bob:example.org");
+    let bob_device_id = owned_device_id!("B0B");
+    let fake_device_id = owned_device_id!("FAKE");
+
+    let alice = server
+        .client_builder_for_crypto_end_to_end(&alice_id, &owned_device_id!("4L1C3"))
+        .build()
+        .await;
+    let bob = server.client_builder_for_crypto_end_to_end(&bob_id, &bob_device_id).build().await;
+
+    alice.encryption().wait_for_e2ee_initialization_tasks().await;
+    bob.encryption().wait_for_e2ee_initialization_tasks().await;
+
+    bootstrap_cross_signing(&alice).await;
+    bootstrap_cross_signing(&bob).await;
+
+    let to_device_queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+    let _guard = server.capture_put_to_device_traffic(to_device_queue.clone()).await;
+
+    // Bob needs to know about Alice's device to accept her verification
+    // request.
+    bob.encryption().request_user_identity(&alice_id).await.unwrap();
+
+    // The homeserver modifies Bob's identity in the `/keys/query` responses for
+    // Alice.
+    let mut request = get_keys::v3::Request::new();
+    request.device_keys =
+        BTreeMap::from([(alice_id.clone(), Vec::new()), (bob_id.clone(), Vec::new())]);
+    let response = bob.send(request).await.unwrap();
+
+    let mut master_keys = serde_json::to_value(&response.master_keys).unwrap();
+    let mut self_signing_keys = serde_json::to_value(&response.self_signing_keys).unwrap();
+    let mut device_keys = serde_json::to_value(&response.device_keys).unwrap();
+
+    // An additional master key. Its key ID needs to sort before the key ID of
+    // Bob's real master key so that it's the one used to check signatures. The
+    // key ID isn't checked against the key, and `+` is the lowest base64
+    // character, so this key ID always sorts first.
+    let fake_master_key = Ed25519SecretKey::new();
+    let fake_master_key_name = "+";
+
+    let bob_master_key = &mut master_keys[bob_id.as_str()];
+    bob_master_key["keys"][format!("ed25519:{fake_master_key_name}")] =
+        json!(fake_master_key.public_key().to_base64());
+    sign_json(bob_master_key, &fake_master_key, &bob_id, fake_master_key_name);
+
+    // A self-signing key, signed by the additional master key.
+    let fake_self_signing_key = Ed25519SecretKey::new();
+    let mut self_signing_key = json!({
+        "user_id": bob_id,
+        "usage": ["self_signing"],
+        "keys": {
+            cross_signing_key_id(&fake_self_signing_key):
+                fake_self_signing_key.public_key().to_base64(),
+        },
+    });
+    sign_json(&mut self_signing_key, &fake_master_key, &bob_id, fake_master_key_name);
+    self_signing_keys[bob_id.as_str()] = self_signing_key;
+
+    // A device for Bob, signed by the self-signing key.
+    let fake_device_key = Ed25519SecretKey::new();
+    let mut fake_device = json!({
+        "user_id": bob_id,
+        "device_id": fake_device_id,
+        "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+        "keys": {
+            format!("curve25519:{fake_device_id}"):
+                Curve25519PublicKey::from(&Curve25519SecretKey::new()).to_base64(),
+            format!("ed25519:{fake_device_id}"): fake_device_key.public_key().to_base64(),
+        },
+    });
+    sign_json(&mut fake_device, &fake_device_key, &bob_id, fake_device_id.as_str());
+    sign_json(
+        &mut fake_device,
+        &fake_self_signing_key,
+        &bob_id,
+        &fake_self_signing_key.public_key().to_base64(),
+    );
+    device_keys[bob_id.as_str()][fake_device_id.as_str()] = fake_device;
+
+    let keys_query_response = Arc::new(Mutex::new(json!({
+        "device_keys": device_keys,
+        "master_keys": master_keys,
+        "self_signing_keys": self_signing_keys,
+        "user_signing_keys": response.user_signing_keys,
+        "failures": {},
+    })));
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+        .and(header("authorization", format!("Bearer {}", alice.access_token().unwrap())))
+        .respond_with({
+            let keys_query_response = keys_query_response.clone();
+            move |_: &wiremock::Request| {
+                ResponseTemplate::new(200)
+                    .set_body_json(keys_query_response.lock().unwrap().clone())
+            }
+        })
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+
+    // Like a real homeserver, the homeserver serves the signatures Alice
+    // uploads for Bob's master key in its `/keys/query` responses.
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.*/keys/signatures/upload"))
+        .and(header("authorization", format!("Bearer {}", alice.access_token().unwrap())))
+        .respond_with({
+            let keys_query_response = keys_query_response.clone();
+            let alice_id = alice_id.clone();
+            let bob_id = bob_id.clone();
+
+            move |request: &wiremock::Request| {
+                let body: Value = request.body_json().unwrap();
+                let mut response = keys_query_response.lock().unwrap();
+
+                for signed_key in
+                    body[bob_id.as_str()].as_object().into_iter().flat_map(|k| k.values())
+                {
+                    let is_master_key = signed_key["usage"]
+                        .as_array()
+                        .is_some_and(|usage| usage.contains(&json!("master")));
+
+                    if let (true, Some(signatures)) =
+                        (is_master_key, signed_key["signatures"][alice_id.as_str()].as_object())
+                    {
+                        let master_key_signatures =
+                            &mut response["master_keys"][bob_id.as_str()]["signatures"];
+
+                        for (key_id, signature) in signatures {
+                            master_key_signatures[alice_id.as_str()][key_id] = signature.clone();
+                        }
+                    }
+                }
+
+                ResponseTemplate::new(200).set_body_json(json!({ "failures": {} }))
+            }
+        })
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+
+    alice.encryption().request_user_identity(&bob_id).await.unwrap();
+
+    // Alice verifies Bob's real device using SAS.
+    let alices_request = alice
+        .encryption()
+        .get_device(&bob_id, &bob_device_id)
+        .await
+        .unwrap()
+        .expect("Alice should know about Bob's device")
+        .request_verification_with_methods(vec![VerificationMethod::SasV1])
+        .await
+        .unwrap();
+    let flow_id = alices_request.flow_id().to_owned();
+
+    server.sync_back_pending_to_device_messages(to_device_queue.clone(), &bob).await;
+
+    let bobs_request = bob
+        .encryption()
+        .get_verification_request(&alice_id, &flow_id)
+        .await
+        .expect("Bob should have received the verification request");
+    bobs_request.accept().await.unwrap();
+
+    server.sync_back_pending_to_device_messages(to_device_queue.clone(), &alice).await;
+    assert_matches!(alices_request.state(), VerificationRequestState::Ready { .. });
+
+    let alices_sas = alices_request
+        .start_sas()
+        .await
+        .unwrap()
+        .expect("Alice should be able to start a SAS verification");
+
+    server.sync_back_pending_to_device_messages(to_device_queue.clone(), &bob).await;
+    assert_let!(
+        VerificationRequestState::Transitioned { verification: Verification::SasV1(bobs_sas) } =
+            bobs_request.state()
+    );
+    bobs_sas.accept().await.unwrap();
+
+    // Exchange the accept and key events.
+    server.sync_back_pending_to_device_messages(to_device_queue.clone(), &alice).await;
+    server.sync_back_pending_to_device_messages(to_device_queue.clone(), &bob).await;
+    server.sync_back_pending_to_device_messages(to_device_queue.clone(), &alice).await;
+
+    assert_eq!(
+        alices_sas.emoji().expect("Alice's SAS should be presentable"),
+        bobs_sas.emoji().expect("Bob's SAS should be presentable"),
+        "The emojis should match"
+    );
+
+    // Both users confirm that the emojis match, exchange the MAC and done
+    // events.
+    alices_sas.confirm().await.unwrap();
+    bobs_sas.confirm().await.unwrap();
+
+    for _ in 0..2 {
+        server.sync_back_pending_to_device_messages(to_device_queue.clone(), &alice).await;
+        server.sync_back_pending_to_device_messages(to_device_queue.clone(), &bob).await;
+    }
+
+    // Bob's real device has been verified by the SAS verification.
+    assert!(alices_sas.is_done(), "The SAS verification should have succeeded");
+    let bobs_device = alice
+        .encryption()
+        .get_device(&bob_id, &bob_device_id)
+        .await
+        .unwrap()
+        .expect("Alice should know about Bob's device");
+    assert!(bobs_device.is_verified(), "Bob's real device should be verified");
+
+    // Let Alice fetch Bob's keys again, including the signatures she uploaded.
+    alice.encryption().request_user_identity(&bob_id).await.unwrap();
+
+    // The device the homeserver injected must not be trusted.
+    let fake_device = alice.encryption().get_device(&bob_id, &fake_device_id).await.unwrap();
+
+    if let Some(fake_device) = fake_device {
+        assert!(
+            !fake_device.is_verified(),
+            "The device signed by the additional master key should not be verified"
+        );
+    }
 }
