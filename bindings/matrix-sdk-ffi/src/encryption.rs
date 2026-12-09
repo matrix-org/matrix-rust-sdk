@@ -1262,3 +1262,20 @@ impl OAuthCrossSigningResetInfo {
         AuthData::OAuth { session: self.session.clone() }
     }
 }
+
+/// Parse the given PEM-encoded certificate, and determine if it matches the
+/// given User ID.
+///
+/// Returns `false` for unparsable certificates.
+///
+/// Everything after the first certificate in `certificate_pem` is ignored, so
+/// it is safe to pass a certificate chain.
+#[cfg(feature = "experimental-x509-identity-verification")]
+#[matrix_sdk_ffi_macros::export]
+pub fn x509_cert_matches_user_id(
+    user_id: String,
+    certificate_pem: String,
+) -> Result<bool, ClientError> {
+    let user_id = ruma::UserId::parse(&user_id)?;
+    Ok(matrix_sdk_base::crypto::x509::cert_matches_user_id(&user_id, &certificate_pem))
+}
