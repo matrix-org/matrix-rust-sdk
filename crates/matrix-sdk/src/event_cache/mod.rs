@@ -968,7 +968,7 @@ mod tests {
                         priority: Priority::Normal,
                         stop: Box::new(|_| ControlFlow::Continue(())),
                         batch_size: 10,
-                        max_batches: None,
+                        limit: None,
                     };
 
                     if let Err(BackPaginationQueueError::ShutDown) =

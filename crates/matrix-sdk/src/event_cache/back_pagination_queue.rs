@@ -33,7 +33,7 @@
 //!
 //! A running request is never preempted, so a queued request only starts once
 //! the current run for its room ends. Consumers bound their own runs with a
-//! [`BackPaginationRequest::max_batches`] cap or a stop predicate that fires
+//! [`BackPaginationRequest::limit`] or a stop predicate that fires
 //! once they have what they want.
 
 use std::{
@@ -77,7 +77,7 @@ pub(crate) enum Priority {
 /// Each consumer supplies its own (a suitable latest-event candidate is loaded,
 /// a read receipt's target event id shows up, the batch is old enough for the
 /// search backfill). A predicate that never fires leaves the run bounded only
-/// by `max_batches`, the start of the timeline, or cancellation.
+/// by `limit`, the start of the timeline, or cancellation.
 pub(crate) type StopCondition = Box<dyn FnMut(&BackPaginationOutcome) -> ControlFlow<()> + Send>;
 
 /// A request to back-paginate one room, enqueued on the
@@ -92,20 +92,20 @@ pub(crate) struct BackPaginationRequest {
     /// Number of events to request per pagination.
     pub batch_size: u16,
     /// Maximum number of paginations for this request (`None` = unbounded).
-    pub max_batches: Option<BatchCap>,
+    pub limit: Option<BackPaginationLimit>,
 }
 
-/// A cap on the number of paginations of a [`BackPaginationRequest`].
+/// A limit on the number of paginations of a [`BackPaginationRequest`].
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum BatchCap {
+pub(crate) enum BackPaginationLimit {
     /// Every pagination counts, including reloads from the store.
-    All(usize),
+    StoreAndNetwork(usize),
     /// Only network paginations count.
     ///
     /// A run starts back from the end of the room every time, so this lets a
     /// request with enough stored history still reach the network, at the cost
     /// of reloading all of that history in memory first.
-    Network(usize),
+    NetworkOnly(usize),
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -115,7 +115,7 @@ impl std::fmt::Debug for BackPaginationRequest {
             .field("room_id", &self.room_id)
             .field("priority", &self.priority)
             .field("batch_size", &self.batch_size)
-            .field("max_batches", &self.max_batches)
+            .field("limit", &self.limit)
             .finish_non_exhaustive()
     }
 }
@@ -127,9 +127,9 @@ pub(crate) enum BackPaginationStopReason {
     ReachedTimelineStart,
     /// The request's [`StopCondition`] was met.
     StopConditionMet,
-    /// Hit `max_batches` without satisfying the stop condition or reaching the
+    /// Hit the `limit` without satisfying the stop condition or reaching the
     /// start of the timeline. More work likely remains; safe to retry later.
-    BatchLimitReached,
+    LimitReached,
     /// A pagination returned no events (e.g. a gap with no token to resolve it
     /// yet). Not an error; there's simply nothing to load right now.
     NoDataAvailable,
@@ -601,7 +601,7 @@ async fn run_request(
         (room.pagination(), subscriber)
     };
 
-    let mut batches = 0usize;
+    let mut paginations = 0usize;
 
     let reason = loop {
         if token.is_cancelled() {
@@ -630,21 +630,21 @@ async fn run_request(
             break BackPaginationStopReason::NoDataAvailable;
         }
 
-        let max = match request.max_batches {
-            Some(BatchCap::All(max)) => {
-                batches += 1;
+        let max = match request.limit {
+            Some(BackPaginationLimit::StoreAndNetwork(max)) => {
+                paginations += 1;
                 Some(max)
             }
-            Some(BatchCap::Network(max)) => {
-                batches += usize::from(outcome.from_network);
+            Some(BackPaginationLimit::NetworkOnly(max)) => {
+                paginations += usize::from(outcome.from_network);
                 Some(max)
             }
             None => None,
         };
         if let Some(max) = max
-            && batches >= max
+            && paginations >= max
         {
-            break BackPaginationStopReason::BatchLimitReached;
+            break BackPaginationStopReason::LimitReached;
         }
     };
 
@@ -672,8 +672,8 @@ mod tests {
     use ruma::event_id;
 
     use super::{
-        BackPaginationRequest, BackPaginationStopReason, BatchCap, PendingRequest, Priority,
-        cancellation_for, next_runnable, try_coalesce,
+        BackPaginationLimit, BackPaginationRequest, BackPaginationStopReason, PendingRequest,
+        Priority, cancellation_for, next_runnable, try_coalesce,
     };
     use crate::test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate};
 
@@ -686,7 +686,7 @@ mod tests {
                 // Scheduling tests never evaluate the stop condition.
                 stop: Box::new(|_| ControlFlow::Continue(())),
                 batch_size: 10,
-                max_batches: None,
+                limit: None,
             },
             seq,
             token: tokio_util::sync::CancellationToken::new(),
@@ -824,9 +824,10 @@ mod tests {
         assert_eq!(waiters[&high].len(), 1);
     }
 
-    /// Reloading events from the store counts towards a `BatchCap::All`, not a
-    /// `BatchCap::Network`: with the latter, a room with more stored chunks
-    /// than the cap still reaches the network.
+    /// Reloading events from the store counts towards a
+    /// `BackPaginationLimit::StoreAndNetwork`, not a
+    /// `BackPaginationLimit::NetworkOnly`: with the latter, a room with more
+    /// stored chunks than the cap still reaches the network.
     #[async_test]
     async fn test_batch_cap() {
         let server = MatrixMockServer::new().await;
@@ -892,20 +893,26 @@ mod tests {
             .await;
 
         let queue = client.event_cache().unwrap().back_pagination_queue().unwrap();
-        let run = async |max_batches| {
+        let run = async |limit| {
             let request = BackPaginationRequest {
                 room_id: room_id.into(),
                 priority: Priority::Low,
                 stop: Box::new(|_| ControlFlow::Continue(())),
                 batch_size: 30,
-                max_batches: Some(max_batches),
+                limit: Some(limit),
             };
             queue.enqueue(request).unwrap().join().await.reason
         };
 
         // Counting store reloads, the cap is spent on the stored chunk.
-        assert_eq!(run(BatchCap::All(1)).await, BackPaginationStopReason::BatchLimitReached);
+        assert_eq!(
+            run(BackPaginationLimit::StoreAndNetwork(1)).await,
+            BackPaginationStopReason::LimitReached
+        );
         // Otherwise, the gap gets resolved.
-        assert_eq!(run(BatchCap::Network(1)).await, BackPaginationStopReason::ReachedTimelineStart);
+        assert_eq!(
+            run(BackPaginationLimit::NetworkOnly(1)).await,
+            BackPaginationStopReason::ReachedTimelineStart
+        );
     }
 }

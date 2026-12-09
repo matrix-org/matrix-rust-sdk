@@ -128,7 +128,7 @@ use tracing::{debug, instrument, trace, warn};
 
 use super::{
     super::back_pagination_queue::{
-        BATCH_SIZE, BackPaginationQueue, BackPaginationRequest, BatchCap, Priority,
+        BATCH_SIZE, BackPaginationLimit, BackPaginationQueue, BackPaginationRequest, Priority,
     },
     event_linked_chunk::EventLinkedChunk,
 };
@@ -155,7 +155,7 @@ fn paginate_for_read_receipt(
         batch_size: BATCH_SIZE,
         // A receipt target that never surfaces mustn't reload the whole stored
         // history in memory.
-        max_batches: Some(BatchCap::All(READ_RECEIPT_MAX_BATCHES)),
+        limit: Some(BackPaginationLimit::StoreAndNetwork(READ_RECEIPT_MAX_BATCHES)),
     };
 
     match queue.enqueue(request) {
