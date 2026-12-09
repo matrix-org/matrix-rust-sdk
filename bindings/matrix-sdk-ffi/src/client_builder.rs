@@ -650,20 +650,25 @@ impl ClientBuilder {
             struct X509SignImpl(Arc<dyn RawX509Signer>);
 
             impl matrix_sdk_base::crypto::x509::RawX509Signer for X509SignImpl {
-                fn sign(
-                    &self,
+                fn sign<'a>(
+                    &'a self,
+                    signing_user_id: &'a UserId,
                     message: Vec<u8>,
                 ) -> BoxFuture<
-                    '_,
+                    'a,
                     Result<matrix_sdk_base::crypto::x509::RawX509Signature, SignatureError>,
                 > {
                     let inner = self.0.clone();
                     Box::pin(async move {
-                        inner.sign(message).await.map(Into::into).map_err(|e| {
-                            SignatureError::X509SigningError(X509SignatureSigningError::Custom(
-                                e.into(),
-                            ))
-                        })
+                        inner
+                            .sign(signing_user_id.to_string(), message)
+                            .await
+                            .map(Into::into)
+                            .map_err(|e| {
+                                SignatureError::X509SigningError(X509SignatureSigningError::Custom(
+                                    e.into(),
+                                ))
+                            })
                     })
                 }
 

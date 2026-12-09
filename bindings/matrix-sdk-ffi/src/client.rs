@@ -365,7 +365,17 @@ pub trait SyncNotificationListener: SyncOutsideWasm + SendOutsideWasm {
 #[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
 pub trait RawX509Signer: SyncOutsideWasm + SendOutsideWasm + Debug {
     /// Create a signature for the given message using our private key
-    async fn sign(&self, message: Vec<u8>) -> Result<RawX509Signature, ClientError>;
+    ///
+    /// # Arguments
+    ///
+    /// * `signing_user_id`: The user we are signing for. Can be used by
+    ///   implementations to check that we have a valid certificate.
+    /// * `message`: The message to be signed.
+    async fn sign(
+        &self,
+        signing_user_id: String,
+        message: Vec<u8>,
+    ) -> Result<RawX509Signature, ClientError>;
 
     /// Return the "not after" time for the certificate's validity period as a
     /// number of milliseconds since the UNIX epoch.

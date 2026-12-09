@@ -58,7 +58,7 @@ impl X509Signer {
     ) -> Result<(), SignatureError> {
         let json = to_signable_json(to_canonical_value(&cross_signing_key)?)?;
 
-        let signing_result = self.x509_sign.sign(json.into_bytes()).await;
+        let signing_result = self.x509_sign.sign(signing_user_id, json.into_bytes()).await;
 
         let (authority_key_identifier, signature) = signing_result?
             .into_x509_signature()
@@ -187,7 +187,17 @@ impl X509Signer {
 /// and platform-specific implementations.
 pub trait RawX509Signer: std::fmt::Debug + Send + Sync {
     /// Create a signature for the given message using our private key
-    fn sign(&self, message: Vec<u8>) -> BoxFuture<'_, Result<RawX509Signature, SignatureError>>;
+    ///
+    /// # Arguments
+    ///
+    /// * `signing_user_id`: The user we are signing for. Can be used by
+    ///   implementations to check that we have a valid certificate.
+    /// * `message`: The message to be signed.
+    fn sign<'a>(
+        &'a self,
+        signing_user_id: &'a UserId,
+        message: Vec<u8>,
+    ) -> BoxFuture<'a, Result<RawX509Signature, SignatureError>>;
 
     /// Return the "not after" time for the certificate's validity period as a
     /// duration since the unix epoch.

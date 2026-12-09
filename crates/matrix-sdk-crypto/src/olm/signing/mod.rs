@@ -861,10 +861,11 @@ mod tests {
         struct FailingRawX509Signer;
 
         impl RawX509Signer for FailingRawX509Signer {
-            fn sign(
-                &self,
+            fn sign<'a>(
+                &'a self,
+                _signing_user_id: &'a UserId,
                 _message: Vec<u8>,
-            ) -> BoxFuture<Result<RawX509Signature, SignatureError>> {
+            ) -> BoxFuture<'a, Result<RawX509Signature, SignatureError>> {
                 Box::pin(async { Err(SignatureError::MissingSigningKey) })
             }
 
