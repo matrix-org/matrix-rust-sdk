@@ -269,7 +269,7 @@ fn enqueue(
         batch_size: BATCH_SIZE,
         // Every run reloads the room's stored history: counting that would
         // keep a room with enough of it from ever reaching the network.
-        limit: Some(BackPaginationLimit::NetworkOnly(SEARCH_MAX_BATCHES_PER_ROOM)),
+        limit: BackPaginationLimit::NetworkOnly(SEARCH_MAX_BATCHES_PER_ROOM),
     })
 }
 
