@@ -765,7 +765,7 @@ fn handle_own_thread_read_receipts_first_sync(c: &mut Criterion) {
                                     changes.add_room(RoomInfo::new(room_id, RoomState::Joined));
                                     state_store.save_changes(&changes).await.unwrap();
 
-                                    MockClientBuilder::new(None)
+                                    let client = MockClientBuilder::new(None)
                                         .on_builder(|builder| {
                                             builder
                                                 .with_threading_support(ThreadingSupport::Enabled {
@@ -782,7 +782,13 @@ fn handle_own_thread_read_receipts_first_sync(c: &mut Criterion) {
                                                 )
                                         })
                                         .build()
-                                        .await
+                                        .await;
+
+                                    // Create the room cache now, so the
+                                    // measurement only covers the receipts.
+                                    client.event_cache().unwrap().room(room_id).await.unwrap();
+
+                                    client
                                 })
                             });
                             assert_eq!(client.user_id().unwrap(), own_user_id);
