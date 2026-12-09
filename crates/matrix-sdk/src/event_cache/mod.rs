@@ -918,7 +918,7 @@ mod tests {
         use matrix_sdk_common::timeout::timeout;
 
         use super::back_pagination_queue::{
-            BackPaginationQueueError, BackPaginationRequest, Priority,
+            BackPaginationLimit, BackPaginationQueueError, BackPaginationRequest, Priority,
         };
         use crate::test_utils::mocks::MatrixMockServer;
 
@@ -968,7 +968,7 @@ mod tests {
                         priority: Priority::Normal,
                         stop: Box::new(|_| ControlFlow::Continue(())),
                         batch_size: 10,
-                        limit: None,
+                        limit: BackPaginationLimit::Unbounded,
                     };
 
                     if let Err(BackPaginationQueueError::ShutDown) =

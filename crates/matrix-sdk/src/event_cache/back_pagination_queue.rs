@@ -91,13 +91,16 @@ pub(crate) struct BackPaginationRequest {
     pub stop: StopCondition,
     /// Number of events to request per pagination.
     pub batch_size: u16,
-    /// Maximum number of paginations for this request (`None` = unbounded).
-    pub limit: Option<BackPaginationLimit>,
+    /// Maximum number of paginations for this request.
+    pub limit: BackPaginationLimit,
 }
 
 /// A limit on the number of paginations of a [`BackPaginationRequest`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BackPaginationLimit {
+    /// No limit: paginate until the stop condition, the start of the
+    /// timeline, or cancellation.
+    Unbounded,
     /// Every pagination counts, including reloads from the store.
     StoreAndNetwork(usize),
     /// Only network paginations count.
@@ -106,6 +109,25 @@ pub(crate) enum BackPaginationLimit {
     /// request with enough stored history still reach the network, at the cost
     /// of reloading all of that history in memory first.
     NetworkOnly(usize),
+}
+
+impl BackPaginationLimit {
+    /// How much this pagination counts towards the limit.
+    fn count(&self, outcome: &BackPaginationOutcome) -> usize {
+        match self {
+            Self::Unbounded => 0,
+            Self::StoreAndNetwork(_) => 1,
+            Self::NetworkOnly(_) => usize::from(outcome.from_network),
+        }
+    }
+
+    /// Whether `paginations` counted paginations reach the limit.
+    fn is_reached(&self, paginations: usize) -> bool {
+        match self {
+            Self::Unbounded => false,
+            Self::StoreAndNetwork(max) | Self::NetworkOnly(max) => paginations >= *max,
+        }
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -630,20 +652,8 @@ async fn run_request(
             break BackPaginationStopReason::NoDataAvailable;
         }
 
-        let max = match request.limit {
-            Some(BackPaginationLimit::StoreAndNetwork(max)) => {
-                paginations += 1;
-                Some(max)
-            }
-            Some(BackPaginationLimit::NetworkOnly(max)) => {
-                paginations += usize::from(outcome.from_network);
-                Some(max)
-            }
-            None => None,
-        };
-        if let Some(max) = max
-            && paginations >= max
-        {
+        paginations += request.limit.count(&outcome);
+        if request.limit.is_reached(paginations) {
             break BackPaginationStopReason::LimitReached;
         }
     };
@@ -686,7 +696,7 @@ mod tests {
                 // Scheduling tests never evaluate the stop condition.
                 stop: Box::new(|_| ControlFlow::Continue(())),
                 batch_size: 10,
-                limit: None,
+                limit: BackPaginationLimit::Unbounded,
             },
             seq,
             token: tokio_util::sync::CancellationToken::new(),
@@ -899,7 +909,7 @@ mod tests {
                 priority: Priority::Low,
                 stop: Box::new(|_| ControlFlow::Continue(())),
                 batch_size: 30,
-                limit: Some(limit),
+                limit,
             };
             queue.enqueue(request).unwrap().join().await.reason
         };
