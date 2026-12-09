@@ -500,6 +500,8 @@ impl MatrixMockServer {
 
     /// Sync the pending to-device messages for this client.
     ///
+    /// The synced messages are removed from the queue.
+    ///
     /// To be used in connection with
     /// [`MatrixMockServer::capture_put_to_device_traffic`] that is capturing
     /// the traffic.
@@ -509,12 +511,12 @@ impl MatrixMockServer {
         recipient: &Client,
     ) {
         let messages_to_sync = {
-            let to_device_queue = to_device_queue.lock().unwrap();
+            let mut to_device_queue = to_device_queue.lock().unwrap();
             let pending_messages = to_device_queue
-                .get(&recipient.user_id().unwrap().to_owned())
-                .and_then(|treemap| treemap.get(&recipient.device_id().unwrap().to_owned()));
+                .get_mut(recipient.user_id().unwrap())
+                .and_then(|treemap| treemap.remove(recipient.device_id().unwrap()));
 
-            pending_messages.cloned().unwrap_or_default()
+            pending_messages.unwrap_or_default()
         };
 
         for message in messages_to_sync {
