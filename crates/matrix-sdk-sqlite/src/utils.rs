@@ -30,7 +30,7 @@ use rusqlite::{
     OptionalExtension, Params, Row, Statement, Transaction, TransactionBehavior, limits::Limit,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tracing::{error, trace, warn};
+use tracing::{debug, error, trace, warn};
 use vodozemac::base64_encode;
 use zeroize::Zeroize;
 
@@ -157,10 +157,20 @@ pub(crate) trait SqliteAsyncConnExt {
 
     /// Apply the database-wide part of the [`RuntimeConfig`]; the
     /// per-connection pragmas are applied by [`crate::connection::Manager`].
+    ///
+    /// This is called when the store is opened, after the migrations, so it
+    /// also checkpoints the WAL, once for all the steps of the opening.
     async fn apply_runtime_config(&self, runtime_config: RuntimeConfig) -> Result<()> {
         if runtime_config.optimize {
             self.optimize().await?;
         }
+
+        self.reclaim_free_pages().await?;
+
+        // Truncate the WAL, which could have been left over by a previous
+        // session, and gives the space of the pages freed above back to the
+        // filesystem.
+        self.wal_checkpoint().await;
 
         Ok(())
     }
@@ -204,6 +214,111 @@ pub(crate) trait SqliteAsyncConnExt {
         Ok(())
     }
 
+    /// Get the `auto_vacuum` PRAGMA value. This can be:
+    /// - NONE: 0.
+    /// - FULL: 1.
+    /// - INCREMENTAL: 2.
+    async fn query_auto_vacuum(&self) -> Result<u8> {
+        Ok(self.query_row("PRAGMA auto_vacuum", (), |row| row.get::<_, u8>(0)).await?)
+    }
+
+    /// Make sure the database uses [incremental auto-vacuum].
+    ///
+    /// For a brand new database, this sets the pragma, which must happen
+    /// before any table is created. An existing database must be converted
+    /// beforehand with [`crate::vacuum::convert_to_incremental_auto_vacuum`].
+    ///
+    /// This must not be called inside a transaction.
+    ///
+    /// [incremental auto-vacuum]: https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+    async fn enable_incremental_auto_vacuum(&self) -> Result<()> {
+        use crate::vacuum::INCREMENTAL_AUTO_VACUUM as INCREMENTAL;
+
+        if self.query_auto_vacuum().await? == INCREMENTAL {
+            return Ok(());
+        }
+
+        self.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;").await?;
+
+        // The new mode is only applied immediately if the database is empty.
+        // Otherwise, the database file must be rebuilt, which is done by
+        // `crate::vacuum::convert_to_incremental_auto_vacuum` before any
+        // connection is opened, if it is enabled. If it failed, it will be
+        // tried again the next time the store is opened, and it logged a
+        // warning already.
+        if self.query_auto_vacuum().await? != INCREMENTAL {
+            debug!("The database doesn't use incremental auto-vacuum");
+        }
+
+        Ok(())
+    }
+
+    /// Reclaim the free pages of the database and give the space back to the
+    /// filesystem.
+    ///
+    /// This only has an effect if the database uses incremental auto-vacuum,
+    /// see [`Self::enable_incremental_auto_vacuum`]. Contrary to
+    /// [`Self::vacuum`], this doesn't defragment the database, but it is much
+    /// cheaper. If pages were freed, the WAL is checkpointed afterwards so the
+    /// database file is truncated right away.
+    ///
+    /// Only returns an error in tests and debug builds, otherwise the error is
+    /// only logged. The database being busy, e.g. because another process is
+    /// writing to it, is never an error: the free pages are reclaimed the next
+    /// time.
+    async fn incremental_vacuum(&self) -> Result<()> {
+        if self.reclaim_free_pages().await? > 0 {
+            // In WAL mode, the database file is only truncated when the WAL is
+            // checkpointed, so do it now to give the space back immediately.
+            // This can wait for the readers of other processes, so only do it
+            // when there is something to give back.
+            self.wal_checkpoint().await;
+        }
+
+        Ok(())
+    }
+
+    /// Run [`Self::incremental_vacuum`] without checkpointing the WAL
+    /// afterwards, and return the number of freed pages.
+    ///
+    /// Errors are handled like in [`Self::incremental_vacuum`]: when they are
+    /// only logged, 0 is returned.
+    async fn reclaim_free_pages(&self) -> Result<u64> {
+        // `PRAGMA incremental_vacuum` returns one row per freed page, so all
+        // the rows must be stepped through for the pages to be freed.
+        let result = self
+            .prepare("PRAGMA incremental_vacuum;", |mut stmt| {
+                let mut rows = stmt.query(())?;
+                let mut freed_pages = 0_u64;
+                while rows.next()?.is_some() {
+                    freed_pages += 1;
+                }
+                Ok(freed_pages)
+            })
+            .await;
+
+        match result {
+            Ok(freed_pages) => {
+                trace!(freed_pages, "Incremental vacuum complete");
+                Ok(freed_pages)
+            }
+            Err(error) if is_busy_error(&error) => {
+                warn!(%error, "Skipped the incremental vacuum, the database is busy");
+                Ok(0)
+            }
+            Err(error) => {
+                #[cfg(not(any(test, debug_assertions)))]
+                {
+                    tracing::warn!("Failed to run incremental vacuum on database: {error}");
+                    Ok(0)
+                }
+
+                #[cfg(any(test, debug_assertions))]
+                Err(error.into())
+            }
+        }
+    }
+
     /// Adds a manual [WAL checkpoint] to copy back the contents of the WAL
     /// files into the actual database, resetting the write-ahead log.
     ///
@@ -223,6 +338,14 @@ pub(crate) trait SqliteAsyncConnExt {
 
         Ok(total_pages * page_size)
     }
+}
+
+/// Whether the error means that the database is locked by another connection.
+fn is_busy_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 #[async_trait]

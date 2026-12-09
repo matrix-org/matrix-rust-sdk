@@ -21,11 +21,11 @@ use std::{fmt, time::Duration};
 #[cfg(not(target_family = "wasm"))]
 use std::{fs::File, path::Path};
 
-use eyeball::SharedObservable;
+use eyeball::{SharedObservable, Subscriber};
 use futures_util::future::try_join;
 use matrix_sdk_base::media::store::IgnoreMediaRetentionPolicy;
 pub use matrix_sdk_base::media::{store::MediaRetentionPolicy, *};
-use matrix_sdk_common::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
+use matrix_sdk_common::{BoxFuture, SendOutsideWasm, SyncOutsideWasm, boxed_into_future};
 use mime::Mime;
 use ruma::{
     MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, TransactionId, UInt,
@@ -169,20 +169,28 @@ pub enum MediaError {
 pub trait MediaFetcher: SendOutsideWasm + SyncOutsideWasm + fmt::Debug {
     /// Fetches the media content for the given [`MediaRequestParameters`].
     /// Returns either a byte array or an [`crate::Error`].
+    ///
+    /// If `progress` is provided, updates on the download progress will be
+    /// emitted to it.
     fn fetch_media_content<'a>(
         &'a self,
         client: &'a Client,
         request: &'a MediaRequestParameters,
+        progress: Option<SharedObservable<TransmissionProgress>>,
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>>;
 
     /// Fetches the media content for the given [`MediaRequestParameters`],
     /// using the provided [RequestConfig]. Returns either a byte array or an
     /// [`crate::Error`].
+    ///
+    /// If `progress` is provided, updates on the download progress will be
+    /// emitted to it.
     fn fetch_media_content_with_config<'a>(
         &'a self,
         client: &'a Client,
         request: &'a MediaRequestParameters,
         request_config: RequestConfig,
+        progress: Option<SharedObservable<TransmissionProgress>>,
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>>;
 }
 
@@ -347,6 +355,16 @@ impl Media {
     /// Returns a `MediaFileHandle` which takes ownership of the file. When the
     /// handle is dropped, the file will be deleted from the temporary location.
     ///
+    /// # Note
+    ///
+    /// This function works like an `async fn`; you can `.await` it to get a
+    /// `Result<MediaFileHandle>`, since the returned value implements
+    /// `IntoFuture`.
+    ///
+    /// Callers that would like to receive download progress updates should call
+    /// `.with_send_progress_observable()` on the returned value before
+    /// awaiting.
+    ///
     /// # Arguments
     ///
     /// - `request` - The `MediaRequest` of the content.
@@ -364,125 +382,48 @@ impl Media {
     ///   be used; this may not work properly on Android, where the default
     ///   location may require root access on some older Android versions.
     #[cfg(not(target_family = "wasm"))]
-    pub async fn get_media_file(
-        &self,
-        request: &MediaRequestParameters,
+    pub fn get_media_file<'a, 'b: 'a>(
+        &'b self,
+        request: &'a MediaRequestParameters,
         filename: Option<String>,
-        content_type: &Mime,
+        content_type: &'a Mime,
         use_cache: bool,
         temp_dir: Option<String>,
-    ) -> Result<MediaFileHandle> {
-        let data = self.get_media_content(request, use_cache).await?;
-
-        let inferred_extension = mime2ext::mime2ext(content_type);
-
-        let filename_as_path = filename.as_ref().map(Path::new);
-
-        let (sanitized_filename, filename_has_extension) = if let Some(path) = filename_as_path {
-            let sanitized_filename = path.file_name().and_then(|f| f.to_str());
-            let filename_has_extension = path.extension().is_some();
-            (sanitized_filename, filename_has_extension)
-        } else {
-            (None, false)
-        };
-
-        let (temp_file, temp_dir) =
-            match (sanitized_filename, filename_has_extension, inferred_extension) {
-                // If the file name has an extension use that
-                (Some(filename_with_extension), true, _) => {
-                    // Use an intermediary directory to avoid conflicts
-                    let temp_dir = temp_dir.map(TempDir::new_in).unwrap_or_else(TempDir::new)?;
-                    let temp_file = TempFileBuilder::new()
-                        .prefix(filename_with_extension)
-                        .rand_bytes(0)
-                        .tempfile_in(&temp_dir)?;
-                    (temp_file, Some(temp_dir))
-                }
-                // If the file name doesn't have an extension try inferring one for it
-                (Some(filename), false, Some(inferred_extension)) => {
-                    // Use an intermediary directory to avoid conflicts
-                    let temp_dir = temp_dir.map(TempDir::new_in).unwrap_or_else(TempDir::new)?;
-                    let temp_file = TempFileBuilder::new()
-                        .prefix(filename)
-                        .suffix(&(".".to_owned() + inferred_extension))
-                        .rand_bytes(0)
-                        .tempfile_in(&temp_dir)?;
-                    (temp_file, Some(temp_dir))
-                }
-                // If the only thing we have is an inferred extension then use
-                // that together with a randomly generated file name
-                (None, _, Some(inferred_extension)) => (
-                    TempFileBuilder::new()
-                        .suffix(&&(".".to_owned() + inferred_extension))
-                        .tempfile()?,
-                    None,
-                ),
-                // Otherwise just use a completely random file name
-                _ => (TempFileBuilder::new().tempfile()?, None),
-            };
-
-        // Reuse the same temp file reference by cloning it instead of reopening
-        // it.
-        let mut file = TokioFile::from_std(temp_file.as_file().try_clone()?);
-        file.write_all(&data).await?;
-        // Make sure the file metadata is flushed to disk.
-        file.sync_all().await?;
-        // Both handles share the same cursor, rewind it so the file returned by
-        // `MediaFileHandle::persist()` is read from the start.
-        file.rewind().await?;
-
-        Ok(MediaFileHandle { file: temp_file, _directory: temp_dir })
+    ) -> GetMediaFileRequest<'a> {
+        GetMediaFileRequest {
+            media: self,
+            request,
+            filename,
+            content_type,
+            use_cache,
+            temp_dir,
+            progress: None,
+        }
     }
 
     /// Get a media file's content.
     ///
     /// If the content is encrypted and encryption is enabled, the content will
     /// be decrypted.
+    // # Note
+    ///
+    /// This function works like an `async fn`; you can `.await` it to get a
+    /// `Result<Vec<u8>>`, since the returned value implements `IntoFuture`.
+    ///
+    /// Callers that would like to receive download progress updates should call
+    /// `.with_send_progress_observable()` on the returned value before
+    /// awaiting.
     ///
     /// # Arguments
     ///
     /// - `request` - The `MediaRequest` of the content.
     /// - `use_cache` - If we should use the media cache for this request.
-    pub async fn get_media_content(
-        &self,
-        request: &MediaRequestParameters,
+    pub fn get_media_content<'a, 'b: 'a>(
+        &'b self,
+        request: &'a MediaRequestParameters,
         use_cache: bool,
-    ) -> Result<Vec<u8>> {
-        // This is a local media. Force to read the media's content from the
-        // store: it cannot exist somewhere else!
-        if Self::is_local_uri(&request.source) {
-            return self.get_cached_media_content(request).await?.ok_or_else(|| {
-                Error::MediaStore(Box::new(store::MediaStoreError::InvalidData {
-                    details: format!("Media does not exist: `{request:?}`"),
-                }))
-            });
-        }
-
-        // Read from the cache: if it doesn't exist, the execution continues by
-        // reading the media from the network.
-        if use_cache && let Some(content) = self.get_cached_media_content(request).await? {
-            return Ok(content);
-        }
-
-        let content = self
-            .client
-            .inner
-            .media_fetcher
-            .read()
-            .await
-            .fetch_media_content(&self.client, request)
-            .await?;
-
-        if use_cache {
-            self.client
-                .media_store()
-                .lock()
-                .await?
-                .add_media_content(request, content.clone(), IgnoreMediaRetentionPolicy::No)
-                .await?;
-        }
-
-        Ok(content)
+    ) -> GetMediaContentRequest<'a> {
+        GetMediaContentRequest { media: self, request, use_cache, progress: None }
     }
 
     /// Get a media file's content from the cache only, without fetching it
@@ -819,6 +760,217 @@ impl Media {
     }
 }
 
+/// Value returned by `Media::get_media_content`. Implements `IntoFuture`.
+///
+/// Callers that wish to observe media download progress can call
+/// `with_recv_progress_observable` before awaiting this value to be notified
+/// with progress updates.
+#[derive(Debug)]
+#[must_use]
+pub struct GetMediaContentRequest<'a> {
+    media: &'a Media,
+    request: &'a MediaRequestParameters,
+    use_cache: bool,
+    progress: Option<SharedObservable<TransmissionProgress>>,
+}
+
+impl<'a> GetMediaContentRequest<'a> {
+    /// Add an observable to track download progress.
+    ///
+    /// The observable value will be periodically updated as the request
+    /// progresses. Progress updates will not be sent for cached media.
+    pub fn with_recv_progress_observable(
+        mut self,
+        recv_progress: SharedObservable<TransmissionProgress>,
+    ) -> Self {
+        self.progress = Some(recv_progress);
+        self
+    }
+
+    /// Get a subscriber to observe the progress of downloading the server's
+    /// response.
+    ///
+    /// If an observable was not added with `with_recv_progress_observable`, one
+    /// is added to the request.
+    pub fn subscribe_to_recv_progress(&mut self) -> Subscriber<TransmissionProgress> {
+        self.progress.get_or_insert_default().subscribe()
+    }
+}
+
+impl<'a> IntoFuture for GetMediaContentRequest<'a> {
+    type Output = Result<Vec<u8>>;
+    boxed_into_future!(extra_bounds: 'a);
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let Self { media, request, use_cache, progress } = self;
+
+            // This is a local media. Force to read the media's content from the
+            // store: it cannot exist somewhere else!
+            if Media::is_local_uri(&request.source) {
+                return media.get_cached_media_content(request).await?.ok_or_else(|| {
+                    Error::MediaStore(Box::new(store::MediaStoreError::InvalidData {
+                        details: format!("Media does not exist: `{request:?}`"),
+                    }))
+                });
+            }
+
+            // Read from the cache: if it doesn't exist, the execution continues
+            // by reading the media from the network.
+            if use_cache && let Some(content) = media.get_cached_media_content(request).await? {
+                return Ok(content);
+            }
+
+            let content = media
+                .client
+                .inner
+                .media_fetcher
+                .read()
+                .await
+                .fetch_media_content(&media.client, request, progress)
+                .await?;
+
+            if use_cache {
+                media
+                    .client
+                    .media_store()
+                    .lock()
+                    .await?
+                    .add_media_content(request, content.clone(), IgnoreMediaRetentionPolicy::No)
+                    .await?;
+            }
+
+            Ok(content)
+        })
+    }
+}
+
+/// Value returned by `Media::get_media_file`. Implements `IntoFuture`.
+///
+/// Callers that wish to observe media download progress can call
+/// `with_recv_progress_observable` before awaiting this value to be notified
+/// with progress updates.
+#[derive(Debug)]
+#[must_use]
+#[cfg(not(target_family = "wasm"))]
+pub struct GetMediaFileRequest<'a> {
+    media: &'a Media,
+    request: &'a MediaRequestParameters,
+    filename: Option<String>,
+    content_type: &'a Mime,
+    use_cache: bool,
+    temp_dir: Option<String>,
+    progress: Option<SharedObservable<TransmissionProgress>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<'a> GetMediaFileRequest<'a> {
+    /// Add an observable to track download progress.
+    ///
+    /// The observable value will be periodically updated as the request
+    /// progresses. Progress updates will not be sent for cached media.
+    pub fn with_recv_progress_observable(
+        mut self,
+        recv_progress: SharedObservable<TransmissionProgress>,
+    ) -> Self {
+        self.progress = Some(recv_progress);
+        self
+    }
+
+    /// Get a subscriber to observe the progress of downloading the server's
+    /// response.
+    ///
+    /// If an observable was not added with `with_recv_progress_observable`, one
+    /// is added to the request.
+    pub fn subscribe_to_recv_progress(&mut self) -> Subscriber<TransmissionProgress> {
+        self.progress.get_or_insert_default().subscribe()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<'a> IntoFuture for GetMediaFileRequest<'a> {
+    type Output = Result<MediaFileHandle>;
+    boxed_into_future!(extra_bounds: 'a);
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let Self { media, request, filename, content_type, use_cache, temp_dir, progress } =
+                self;
+
+            let mut content_request = media.get_media_content(request, use_cache);
+
+            if let Some(p) = progress {
+                content_request = content_request.with_recv_progress_observable(p);
+            }
+
+            let data = content_request.await?;
+
+            let inferred_extension = mime2ext::mime2ext(content_type);
+
+            let filename_as_path = filename.as_ref().map(Path::new);
+
+            let (sanitized_filename, filename_has_extension) = if let Some(path) = filename_as_path
+            {
+                let sanitized_filename = path.file_name().and_then(|f| f.to_str());
+                let filename_has_extension = path.extension().is_some();
+                (sanitized_filename, filename_has_extension)
+            } else {
+                (None, false)
+            };
+
+            let (temp_file, temp_dir) =
+                match (sanitized_filename, filename_has_extension, inferred_extension) {
+                    // If the file name has an extension use that
+                    (Some(filename_with_extension), true, _) => {
+                        // Use an intermediary directory to avoid conflicts
+                        let temp_dir =
+                            temp_dir.map(TempDir::new_in).unwrap_or_else(TempDir::new)?;
+                        let temp_file = TempFileBuilder::new()
+                            .prefix(filename_with_extension)
+                            .rand_bytes(0)
+                            .tempfile_in(&temp_dir)?;
+                        (temp_file, Some(temp_dir))
+                    }
+                    // If the file name doesn't have an extension try inferring one for it
+                    (Some(filename), false, Some(inferred_extension)) => {
+                        // Use an intermediary directory to avoid conflicts
+                        let temp_dir =
+                            temp_dir.map(TempDir::new_in).unwrap_or_else(TempDir::new)?;
+                        let temp_file = TempFileBuilder::new()
+                            .prefix(filename)
+                            .suffix(&(".".to_owned() + inferred_extension))
+                            .rand_bytes(0)
+                            .tempfile_in(&temp_dir)?;
+                        (temp_file, Some(temp_dir))
+                    }
+                    // If the only thing we have is an inferred extension then use
+                    // that together with a randomly generated file name
+                    (None, _, Some(inferred_extension)) => (
+                        TempFileBuilder::new()
+                            .suffix(&&(".".to_owned() + inferred_extension))
+                            .tempfile()?,
+                        None,
+                    ),
+                    // Otherwise just use a completely random file name
+                    _ => (TempFileBuilder::new().tempfile()?, None),
+                };
+
+            // Reuse the same temp file reference by cloning it instead of
+            // reopening it.
+            let mut file = TokioFile::from_std(temp_file.as_file().try_clone()?);
+            file.write_all(&data).await?;
+            // Make sure the file metadata is flushed to disk.
+            file.sync_all().await?;
+            // Both handles share the same cursor, rewind it so the file
+            // returned by `MediaFileHandle::persist()` is read from
+            // the start.
+            file.rewind().await?;
+
+            Ok(MediaFileHandle { file: temp_file, _directory: temp_dir })
+        })
+    }
+}
+
 /// A [`MediaFetcher`] that uses the default media/authenticated media endpoints
 /// to fetch new media.
 #[derive(Debug, Clone)]
@@ -829,6 +981,7 @@ impl MediaFetcher for DefaultMediaFetcher {
         &'a self,
         client: &'a Client,
         request: &'a MediaRequestParameters,
+        progress: Option<SharedObservable<TransmissionProgress>>,
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
         let request_config = client
             .request_config()
@@ -836,7 +989,7 @@ impl MediaFetcher for DefaultMediaFetcher {
             // network connectivity available for the user or the file size
             .timeout(Some(Duration::MAX));
 
-        self.fetch_media_content_with_config(client, request, request_config)
+        self.fetch_media_content_with_config(client, request, request_config, progress)
     }
 
     fn fetch_media_content_with_config<'a>(
@@ -844,6 +997,7 @@ impl MediaFetcher for DefaultMediaFetcher {
         client: &'a Client,
         request: &'a MediaRequestParameters,
         request_config: RequestConfig,
+        progress: Option<SharedObservable<TransmissionProgress>>,
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
         Box::pin(async move {
             // Use the authenticated endpoints when the server supports it.
@@ -857,11 +1011,21 @@ impl MediaFetcher for DefaultMediaFetcher {
                     let content = if use_auth {
                         let request =
                             authenticated_media::get_content::v1::Request::from_uri(&file.url)?;
-                        client.send(request).with_request_config(request_config).await?.file
+                        client
+                            .send(request)
+                            .with_request_config(request_config)
+                            .with_recv_progress_observable_opt(progress)
+                            .await?
+                            .file
                     } else {
                         #[allow(deprecated)]
                         let request = media::get_content::v3::Request::from_url(&file.url)?;
-                        client.send(request).with_request_config(request_config).await?.file
+                        client
+                            .send(request)
+                            .with_request_config(request_config)
+                            .with_recv_progress_observable_opt(progress)
+                            .await?
+                            .file
                     };
 
                     #[cfg(feature = "e2e-encryption")]
@@ -897,7 +1061,12 @@ impl MediaFetcher for DefaultMediaFetcher {
                             request.method = Some(settings.method.clone());
                             request.animated = Some(settings.animated);
 
-                            Ok(client.send(request).with_request_config(request_config).await?.file)
+                            Ok(client
+                                .send(request)
+                                .with_request_config(request_config)
+                                .with_recv_progress_observable_opt(progress)
+                                .await?
+                                .file)
                         } else {
                             #[allow(deprecated)]
                             let request = {
@@ -912,15 +1081,30 @@ impl MediaFetcher for DefaultMediaFetcher {
                                 request
                             };
 
-                            Ok(client.send(request).with_request_config(request_config).await?.file)
+                            Ok(client
+                                .send(request)
+                                .with_request_config(request_config)
+                                .with_recv_progress_observable_opt(progress)
+                                .await?
+                                .file)
                         }
                     } else if use_auth {
                         let request = authenticated_media::get_content::v1::Request::from_uri(uri)?;
-                        Ok(client.send(request).with_request_config(request_config).await?.file)
+                        Ok(client
+                            .send(request)
+                            .with_request_config(request_config)
+                            .with_recv_progress_observable_opt(progress)
+                            .await?
+                            .file)
                     } else {
                         #[allow(deprecated)]
                         let request = media::get_content::v3::Request::from_url(uri)?;
-                        Ok(client.send(request).with_request_config(request_config).await?.file)
+                        Ok(client
+                            .send(request)
+                            .with_request_config(request_config)
+                            .with_recv_progress_observable_opt(progress)
+                            .await?
+                            .file)
                     }
                 }
             }

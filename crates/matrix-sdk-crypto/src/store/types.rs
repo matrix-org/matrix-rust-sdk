@@ -29,6 +29,8 @@ use ruma::{
 };
 use serde::{Deserialize, Serialize};
 use vodozemac::{Curve25519PublicKey, base64_encode};
+#[cfg(feature = "unstable-msc3814")]
+use vodozemac::{KeyError, base64_decode};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(feature = "unstable-msc3814")]
@@ -321,7 +323,17 @@ impl std::fmt::Debug for BackupDecryptionKey {
     }
 }
 
-/// The pickle key used to safely store the dehydrated device pickle.
+/// The name used to store the dehydration key in Secret Storage.
+///
+/// MSC3814 reserves `m.dehydrated_device` for the stable name; this is the
+/// unstable equivalent the implementation will publish until the MSC
+/// stabilizes.
+///
+/// TODO: This should be moved onto Ruma's [`SecretName`].
+#[cfg(feature = "unstable-msc3814")]
+pub const DEHYDRATION_KEY_SECRET_NAME: &str = "org.matrix.msc3814";
+
+/// The dehydration key used to safely store the dehydrated device pickle.
 ///
 /// This input key material will be expanded using HKDF into an AES key, MAC
 /// key, and an initialization vector (IV).
@@ -335,7 +347,7 @@ impl DehydratedDeviceKey {
     /// The number of bytes the encryption key will hold.
     pub const KEY_SIZE: usize = 32;
 
-    /// Generates a new random pickle key.
+    /// Generates a new random dehydration key.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let mut rng = rand::rng();
@@ -346,7 +358,7 @@ impl DehydratedDeviceKey {
         Self { inner: key }
     }
 
-    /// Creates a new dehydration pickle key from the given slice.
+    /// Creates a new dehydration key from the given slice.
     ///
     /// Fail if the slice length is not 32.
     #[cfg(feature = "unstable-msc3814")]
@@ -356,11 +368,15 @@ impl DehydratedDeviceKey {
             key.copy_from_slice(slice);
             Ok(DehydratedDeviceKey { inner: key })
         } else {
-            Err(DehydrationError::PickleKeyLength(slice.len()))
+            Err(DehydrationError::PickleKey(KeyError::InvalidKeyLength {
+                key_type: DEHYDRATION_KEY_SECRET_NAME,
+                expected_length: 32,
+                length: slice.len(),
+            }))
         }
     }
 
-    /// Creates a dehydration pickle key from the given bytes.
+    /// Creates a dehydration key from the given bytes.
     pub fn from_bytes(raw_key: &[u8; 32]) -> Self {
         let mut inner = Box::new([0u8; Self::KEY_SIZE]);
         inner.copy_from_slice(raw_key);
@@ -371,6 +387,12 @@ impl DehydratedDeviceKey {
     /// Export the [`DehydratedDeviceKey`] as a base64 encoded string.
     pub fn to_base64(&self) -> String {
         base64_encode(self.inner.as_slice())
+    }
+
+    /// Import a [`DehydratedDeviceKey`] from a base64-encoded string.
+    #[cfg(feature = "unstable-msc3814")]
+    pub fn from_base64(input: impl AsRef<str>) -> Result<Self, DehydrationError> {
+        Self::from_slice(&base64_decode(input.as_ref().as_bytes()).map_err(KeyError::Base64Error)?)
     }
 }
 

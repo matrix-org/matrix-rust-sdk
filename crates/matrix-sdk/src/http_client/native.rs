@@ -22,7 +22,6 @@ use std::{
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use bytesize::ByteSize;
-use eyeball::SharedObservable;
 use http::header::CONTENT_LENGTH;
 #[cfg(not(target_family = "wasm"))]
 use reqwest::Certificate;
@@ -30,7 +29,10 @@ use reqwest::tls;
 use ruma::api::{IncomingResponse, IncomingResponseExt as _, error::FromHttpResponseError};
 use tracing::{debug, info, warn};
 
-use super::{DEFAULT_REQUEST_TIMEOUT, HttpClient, TransmissionProgress, response_to_http_response};
+use super::{
+    DEFAULT_REQUEST_TIMEOUT, HttpClient, PROGRESS_GRANULARITY_BYTES, RequestObserver,
+    response_to_http_response,
+};
 use crate::{
     HttpResult,
     config::RequestConfig,
@@ -42,7 +44,7 @@ impl HttpClient {
         &self,
         request: http::Request<Bytes>,
         config: RequestConfig,
-        send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
     ) -> HttpResult<R>
     where
         R: IncomingResponse,
@@ -79,13 +81,13 @@ impl HttpClient {
             request: &http::Request<Bytes>,
             timeout: Option<Duration>,
             retry_count: &AtomicU64,
-            send_progress: SharedObservable<TransmissionProgress>,
+            observer: RequestObserver,
         ) -> HttpResult<http::Response<Bytes>> {
             let num_attempt = retry_count.fetch_add(1, Ordering::SeqCst);
             debug!(num_attempt, "Sending request");
             let before = ruma::time::Instant::now();
 
-            let response = execute_request(http_client, request, timeout, send_progress).await?;
+            let response = execute_request(http_client, request, timeout, observer).await?;
 
             let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
 
@@ -147,14 +149,14 @@ impl HttpClient {
         let retry_count = AtomicU64::new(1);
 
         let send_request = || {
-            let send_progress = send_progress.clone();
+            let observer = observer.clone();
             async {
                 let response = send_request_inner(
                     &self.inner,
                     &request,
                     config.timeout,
                     &retry_count,
-                    send_progress,
+                    observer,
                 )
                 .await?;
                 let (parts, body) = response.into_parts();
@@ -299,7 +301,7 @@ pub(super) async fn execute_request(
     client: &reqwest::Client,
     request: &http::Request<Bytes>,
     timeout: Option<Duration>,
-    send_progress: SharedObservable<TransmissionProgress>,
+    observer: RequestObserver,
 ) -> Result<http::Response<Bytes>, HttpError> {
     use std::convert::Infallible;
 
@@ -307,7 +309,7 @@ pub(super) async fn execute_request(
 
     let request = request.clone();
     let request = {
-        let mut request = if send_progress.subscriber_count() != 0 {
+        let mut request = if let Some(send_progress) = observer.send {
             let content_length = request.body().len();
             send_progress.update(|p| p.total += content_length);
 
@@ -317,7 +319,7 @@ pub(super) async fn execute_request(
             tokio::task::yield_now().await;
 
             let mut req = reqwest::Request::try_from(request.map(|body| {
-                let chunks = stream::iter(BytesChunks::new(body, 8192).map(
+                let chunks = stream::iter(BytesChunks::new(body, PROGRESS_GRANULARITY_BYTES).map(
                     move |chunk| -> Result<_, Infallible> {
                         send_progress.update(|p| p.current += chunk.len());
                         Ok(chunk)
@@ -341,7 +343,7 @@ pub(super) async fn execute_request(
     };
 
     let response = client.execute(request).await?;
-    Ok(response_to_http_response(response).await?)
+    Ok(response_to_http_response(response, observer.recv).await?)
 }
 
 struct BytesChunks {

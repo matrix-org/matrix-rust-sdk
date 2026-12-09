@@ -30,21 +30,19 @@ use matrix_sdk_common::{
     },
 };
 use matrix_sdk_test::{
-    DEFAULT_TEST_ROOM_ID, User,
+    TestDevice, TestRoom, User,
     event_factory::{EventBuilder, EventFactory},
 };
 use ruma::{
-    EventId, RoomId, event_id,
+    EventId, OwnedRoomId, event_id,
     events::{
         AnyMessageLikeEvent, AnyTimelineEvent,
         relation::RelationType,
         room::message::{RoomMessageEventContent, RoomMessageEventContentWithoutRelation},
     },
     push::Action,
-    room_id,
-    serde::Raw,
+    serde::{JsonObject, Raw},
 };
-use serde_json::{Map, Value};
 use strass::assert_let;
 
 use super::{
@@ -57,14 +55,17 @@ use crate::read_receipts::ReadReceipts;
 /// correctly stores event data.
 ///
 /// Keep in sync with [`check_test_event`].
-pub fn make_test_event(room_id: &RoomId, content: &str) -> TimelineEvent {
+pub fn make_test_event(room_id: impl Into<OwnedRoomId>, content: &str) -> TimelineEvent {
     make_test_event_with_event_id(room_id, content, None)
 }
 
 /// Create a `m.room.encrypted` test event with all data filled, for testing
 /// that linked chunk correctly stores event data for encrypted events.
-pub fn make_encrypted_test_event(room_id: &RoomId, session_id: &str) -> TimelineEvent {
-    let device_id = "DEVICEID";
+pub fn make_encrypted_test_event(
+    room_id: impl Into<OwnedRoomId>,
+    session_id: &str,
+) -> TimelineEvent {
+    let device_id = TestDevice::Default;
     let builder = EventFactory::new()
         .encrypted("", "curve_key", device_id, session_id)
         .room(room_id)
@@ -81,7 +82,7 @@ pub fn make_encrypted_test_event(room_id: &RoomId, session_id: &str) -> Timeline
 
 /// Same as [`make_test_event`], with an extra event id.
 pub fn make_test_event_with_event_id(
-    room_id: &RoomId,
+    room_id: impl Into<OwnedRoomId>,
     content: &str,
     event_id: Option<&EventId>,
 ) -> TimelineEvent {
@@ -95,7 +96,10 @@ pub fn make_test_event_with_event_id(
 }
 
 /// Same as [`make_test_event`], but does not generate an event id.
-pub fn make_test_event_without_event_id(room_id: &RoomId, content: &str) -> TimelineEvent {
+pub fn make_test_event_without_event_id(
+    room_id: impl Into<OwnedRoomId>,
+    content: &str,
+) -> TimelineEvent {
     let encryption_info = Arc::new(make_encryption_info());
     let event =
         make_test_event_builder_with_event_id(room_id, content, None).no_event_id().into_raw();
@@ -107,19 +111,20 @@ pub fn make_test_event_without_event_id(room_id: &RoomId, content: &str) -> Time
 }
 
 /// Same as [`make_test_event`], but clears the event type from the final event.
-pub fn make_test_event_without_event_type(room_id: &RoomId, content: &str) -> TimelineEvent {
+pub fn make_test_event_without_event_type(
+    room_id: impl Into<OwnedRoomId>,
+    content: &str,
+) -> TimelineEvent {
     let encryption_info = Arc::new(make_encryption_info());
     let raw = make_test_event_builder_with_event_id(room_id, content, None)
         .into_raw::<AnyTimelineEvent>();
 
     // Clear the event type from the underlying content and then rebuild the raw
     // event
-    let mut map = serde_json::from_str::<Map<String, Value>>(raw.into_json().get())
-        .expect("should deserialize raw event");
+    let mut map =
+        raw.deserialize_as_unchecked::<JsonObject>().expect("should deserialize raw event");
     map.remove("type").expect("should have key 'type'");
-    let string = serde_json::to_string(&map).expect("should serialize map");
-    let event = Raw::<AnyTimelineEvent>::from_json_string(string)
-        .expect("should create raw from json string");
+    let event = Raw::new(&map).expect("should serialize raw from map").cast_unchecked();
 
     TimelineEvent::from_decrypted(
         DecryptedRoomEvent { event, encryption_info, unsigned_encryption_info: None },
@@ -132,7 +137,7 @@ pub fn make_test_event_without_event_type(room_id: &RoomId, content: &str) -> Ti
 ///
 /// Keep in sync with [`check_test_event`].
 pub fn make_test_event_builder_with_event_id(
-    room_id: &RoomId,
+    room_id: impl Into<OwnedRoomId>,
     content: &str,
     event_id: Option<&EventId>,
 ) -> EventBuilder<RoomMessageEventContent> {
@@ -320,8 +325,8 @@ pub trait EventCacheStoreIntegrationTests {
 
 impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     async fn test_handle_updates_and_rebuild_linked_chunk(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         self.handle_linked_chunk_updates(
             linked_chunk_id,
@@ -400,8 +405,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_exists_before_referenced(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         // Fails to add the chunk because previous chunk is not in the self
         self.handle_linked_chunk_updates(
@@ -460,7 +465,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // case: a thread reply appears in both the main room timeline and the
         // thread.
 
-        let room_id = *DEFAULT_TEST_ROOM_ID;
+        let room_id = TestRoom::Default;
         let thread_root = event_id!("$thread_root");
 
         // Create an event that will be inserted into both the room and thread
@@ -468,8 +473,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         let event_id = event_id!("$thread_reply");
         let event = make_test_event_with_event_id(room_id, "thread reply", Some(event_id));
 
-        let room_linked_chunk_id = LinkedChunkId::Room(room_id);
-        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id, thread_root);
+        let room_linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id.into(), thread_root);
 
         // Insert the event into the room's linked chunk.
         self.handle_linked_chunk_updates(
@@ -513,8 +518,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_load_all_chunks_metadata(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         self.handle_linked_chunk_updates(
             linked_chunk_id,
@@ -579,8 +584,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_load_last_chunk(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
         let event = |msg: &str| make_test_event(room_id, msg);
 
         // Case #1: no last chunk.
@@ -663,8 +668,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_load_last_chunk_with_a_cycle(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         self.handle_linked_chunk_updates(
             linked_chunk_id,
@@ -688,8 +693,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_load_previous_chunk(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
         let event = |msg: &str| make_test_event(room_id, msg);
 
         // Case #1: no chunk at all, equivalent to having an nonexistent
@@ -756,8 +761,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_incremental_loading(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
         let event = |msg: &str| make_test_event(room_id, msg);
 
         // Load the last chunk, but none exists yet.
@@ -973,8 +978,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_remove_chunk(&self) {
-        let room_id = &DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         self.handle_linked_chunk_updates(
             linked_chunk_id,
@@ -1026,14 +1031,14 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_push_items(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
+        let room_id = TestRoom::Default;
 
         // Create every kind of linked chunk id in the room.
         let linked_chunk_ids = [
-            LinkedChunkId::Room(room_id),
-            LinkedChunkId::Thread(room_id, event_id!("$thread_root")),
-            LinkedChunkId::PinnedEvents(room_id),
-            LinkedChunkId::EventFocused(room_id, event_id!("$focus_root")),
+            LinkedChunkId::Room(room_id.into()),
+            LinkedChunkId::Thread(room_id.into(), event_id!("$thread_root")),
+            LinkedChunkId::PinnedEvents(room_id.into()),
+            LinkedChunkId::EventFocused(room_id.into(), event_id!("$focus_root")),
         ];
 
         // Add the same event to every linked chunk
@@ -1181,7 +1186,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         }
 
         // Create a new linked chunk in a new room that does not contain event a
-        let other_linked_chunk_id = LinkedChunkId::Room(room_id!("!other_room:localhost"));
+        let other_linked_chunk_id = LinkedChunkId::Room(TestRoom::Other.into());
         self.handle_linked_chunk_updates(
             other_linked_chunk_id,
             vec![Update::NewItemsChunk { previous: None, new: CId::new(0), next: None }],
@@ -1223,16 +1228,16 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_replace_item(&self) {
-        let room_id = &DEFAULT_TEST_ROOM_ID;
+        let room_id = TestRoom::Default;
 
         // Create every kind of linked chunk id in the room, as well as one in a
         // different room.
         let linked_chunk_ids = [
-            LinkedChunkId::Room(room_id),
-            LinkedChunkId::Thread(room_id, event_id!("$thread_root")),
-            LinkedChunkId::PinnedEvents(room_id),
-            LinkedChunkId::EventFocused(room_id, event_id!("$focus_root")),
-            LinkedChunkId::Room(room_id!("!other_room")),
+            LinkedChunkId::Room(room_id.into()),
+            LinkedChunkId::Thread(room_id.into(), event_id!("$thread_root")),
+            LinkedChunkId::PinnedEvents(room_id.into()),
+            LinkedChunkId::EventFocused(room_id.into(), event_id!("$focus_root")),
+            LinkedChunkId::Room(TestRoom::Other.into()),
         ];
 
         // The event id of the event that will be replaced
@@ -1302,8 +1307,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_filter_incomplete_events(&self) {
-        let room_id = &DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         let event = make_test_event(room_id, "event");
         assert_matches!(event.event_id(), Some(_));
@@ -1364,8 +1369,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_remove_item(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         self.handle_linked_chunk_updates(
             linked_chunk_id,
@@ -1428,8 +1433,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_detach_last_items(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         self.handle_linked_chunk_updates(
             linked_chunk_id,
@@ -1464,8 +1469,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_start_end_reattach_items(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
 
         // Same updates and checks as test_linked_chunk_push_items, but with
         // extra `StartReattachItems` and `EndReattachItems` updates, which must
@@ -1506,8 +1511,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_clear(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
         let event_0 = make_test_event(room_id, "hello");
         let event_1 = make_test_event(room_id, "world");
         let event_2 = make_test_event(room_id, "howdy");
@@ -1537,8 +1542,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_linked_chunk_clear_and_reinsert(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
         let event_0 = make_test_event(room_id, "hello");
         let event_1 = make_test_event(room_id, "world");
         let event_2 = make_test_event(room_id, "howdy");
@@ -1581,17 +1586,17 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     async fn test_rebuild_empty_linked_chunk(&self) {
         // When I rebuild a linked chunk from an empty store, it's empty.
         let linked_chunk = lazy_loader::from_all_chunks::<3, _, _>(
-            self.load_all_chunks(LinkedChunkId::Room(&DEFAULT_TEST_ROOM_ID)).await.unwrap(),
+            self.load_all_chunks(LinkedChunkId::Room(TestRoom::Default.into())).await.unwrap(),
         )
         .unwrap();
         assert!(linked_chunk.is_none());
     }
 
     async fn test_linked_chunk_multiple_rooms(&self) {
-        let room1 = room_id!("!realcheeselovers:raclette.fr");
-        let linked_chunk_id1 = LinkedChunkId::Room(room1);
-        let room2 = room_id!("!realcheeselovers:fondue.ch");
-        let linked_chunk_id2 = LinkedChunkId::Room(room2);
+        let room1 = TestRoom::Default;
+        let linked_chunk_id1 = LinkedChunkId::Room(room1.into());
+        let room2 = TestRoom::Other;
+        let linked_chunk_id2 = LinkedChunkId::Room(room2.into());
 
         // Check that applying updates to one room doesn't affect the others.
         // Use the same chunk identifier in both rooms to battle-test search.
@@ -1648,20 +1653,20 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_load_and_update_thread_info(&self) {
-        let room_id = room_id!("!r0");
+        let room_id = TestRoom::Default;
         let thread_id = event_id!("$t0");
 
         // Load for the first time.
         //
         // We must get `None` because we don't want to create it if missing.
-        assert!(self.load_thread_info(room_id, thread_id, false).await.unwrap().is_none());
+        assert!(self.load_thread_info(room_id.into(), thread_id, false).await.unwrap().is_none());
 
         // Load for the second time.
         //
         // We must get an empty `ThreadInfo` because we want to create if if
         // missing.
         let ThreadInfo { number_of_replies: _, latest_event: _, read_receipts } =
-            self.load_thread_info(room_id, thread_id, true).await.unwrap().unwrap();
+            self.load_thread_info(room_id.into(), thread_id, true).await.unwrap().unwrap();
         let ReadReceipts { num_unread, num_notifications, num_mentions, latest_active, pending } =
             read_receipts;
         assert_eq!(num_unread, 0);
@@ -1675,7 +1680,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // We must get the same empty `ThreadInfo`, even if we don't want to
         // create it if missing.
         let mut thread_info =
-            self.load_thread_info(room_id, thread_id, false).await.unwrap().unwrap();
+            self.load_thread_info(room_id.into(), thread_id, false).await.unwrap().unwrap();
         let ThreadInfo { number_of_replies: _, latest_event: _, read_receipts } = &thread_info;
         let ReadReceipts { num_unread, num_notifications, num_mentions, latest_active, pending } =
             read_receipts;
@@ -1688,13 +1693,13 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // Update the `ThreadInfo`.
         thread_info.read_receipts.num_unread = 1;
         thread_info.read_receipts.num_notifications = 2;
-        self.update_thread_info(room_id, thread_id, &thread_info).await.unwrap();
+        self.update_thread_info(room_id.into(), thread_id, &thread_info).await.unwrap();
 
         // Load for the fourth time.
         //
         // We must get the updated `ThreadInfo`.
         let ThreadInfo { number_of_replies: _, latest_event: _, read_receipts } =
-            self.load_thread_info(room_id, thread_id, true).await.unwrap().unwrap();
+            self.load_thread_info(room_id.into(), thread_id, true).await.unwrap().unwrap();
         let ReadReceipts { num_unread, num_notifications, num_mentions, latest_active, pending } =
             read_receipts;
         assert_eq!(num_unread, 1);
@@ -1706,9 +1711,9 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
     async fn test_clear_all_events(&self) {
         let linked_chunk_ids = [
-            LinkedChunkId::Room(room_id!("!r0")),
-            LinkedChunkId::Thread(room_id!("!r1"), event_id!("$r1_thread_root0")),
-            LinkedChunkId::PinnedEvents(room_id!("!r2")),
+            LinkedChunkId::Room(TestRoom::Default.into()),
+            LinkedChunkId::Thread(TestRoom::Other.into(), event_id!("$r1_thread_root0")),
+            LinkedChunkId::PinnedEvents(TestRoom::V12.into()),
             // `LinkedChunkId::EventFocused` are not persisted in the database, no need to test it.
         ];
 
@@ -1776,20 +1781,23 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_clear_all_events_for_specific_room(&self) {
+        let room_id_0 = TestRoom::Default;
         let linked_chunk_ids_for_room_0 = [
-            LinkedChunkId::Room(room_id!("!r0")),
-            LinkedChunkId::Thread(room_id!("!r0"), event_id!("$r0_thread_root")),
-            LinkedChunkId::PinnedEvents(room_id!("!r0")),
+            LinkedChunkId::Room(room_id_0.into()),
+            LinkedChunkId::Thread(room_id_0.into(), event_id!("$r0_thread_root")),
+            LinkedChunkId::PinnedEvents(room_id_0.into()),
         ];
+        let room_id_1 = TestRoom::Other;
         let linked_chunk_ids_for_room_1 = [
-            LinkedChunkId::Room(room_id!("!r1")),
-            LinkedChunkId::Thread(room_id!("!r1"), event_id!("$r1_thread_root")),
-            LinkedChunkId::PinnedEvents(room_id!("!r1")),
+            LinkedChunkId::Room(room_id_1.into()),
+            LinkedChunkId::Thread(room_id_1.into(), event_id!("$r1_thread_root")),
+            LinkedChunkId::PinnedEvents(room_id_1.into()),
         ];
+        let room_id_2 = TestRoom::V12;
         let linked_chunk_ids_for_room_2 = [
-            LinkedChunkId::Room(room_id!("!r2")),
-            LinkedChunkId::Thread(room_id!("!r2"), event_id!("$r2_thread_root")),
-            LinkedChunkId::PinnedEvents(room_id!("!r2")),
+            LinkedChunkId::Room(room_id_2.into()),
+            LinkedChunkId::Thread(room_id_2.into(), event_id!("$r2_thread_root")),
+            LinkedChunkId::PinnedEvents(room_id_2.into()),
         ];
 
         // Create data for each `LinkedChunkId`.
@@ -1879,10 +1887,10 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_filter_duplicated_events(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
-        let another_room_id = room_id!("!r1:matrix.org");
-        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let another_room_id = TestRoom::Other;
+        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id.into());
         let event = |msg: &str| make_test_event(room_id, msg);
 
         let event_comte = event("comté");
@@ -1965,16 +1973,16 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_filter_duplicate_events_no_events(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
         let duplicates = self.filter_duplicated_events(linked_chunk_id, Vec::new()).await.unwrap();
         assert!(duplicates.is_empty());
     }
 
     async fn test_find_event(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let another_room_id = room_id!("!r1:matrix.org");
-        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id);
+        let room_id = TestRoom::Default;
+        let another_room_id = TestRoom::Other;
+        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id.into());
         let event = |msg: &str| make_test_event(room_id, msg);
 
         let event_comte = event("comté");
@@ -1982,7 +1990,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Add one event in one room.
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2010,7 +2018,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Now let's find the event.
         let event = self
-            .find_event(room_id, event_comte.event_id().unwrap())
+            .find_event(room_id.into(), event_comte.event_id().unwrap())
             .await
             .expect("failed to query for finding an event")
             .expect("failed to find an event");
@@ -2020,7 +2028,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // Now let's try to find an event that exists, but not in the expected
         // room.
         assert!(
-            self.find_event(room_id, event_gruyere.event_id().unwrap())
+            self.find_event(room_id.into(), event_gruyere.event_id().unwrap())
                 .await
                 .expect("failed to query for finding an event")
                 .is_none()
@@ -2029,7 +2037,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // Clearing the rooms also clears the event's storage.
         self.clear_all_events(None).await.expect("failed to clear all rooms chunks");
         assert!(
-            self.find_event(room_id, event_comte.event_id().unwrap())
+            self.find_event(room_id.into(), event_comte.event_id().unwrap())
                 .await
                 .expect("failed to query for finding an event")
                 .is_none()
@@ -2037,7 +2045,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_find_event_when_event_in_room_and_thread(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
+        let room_id = TestRoom::Default;
         let thread_root = event_id!("$thread_root");
 
         // Create an event that will be only be inserted into the room
@@ -2058,8 +2066,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             Some(room_and_thread_event_id),
         );
 
-        let room_linked_chunk_id = LinkedChunkId::Room(room_id);
-        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id, thread_root);
+        let room_linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id.into(), thread_root);
 
         // Insert the relevant events into the room's linked chunk.
         self.handle_linked_chunk_updates(
@@ -2090,24 +2098,24 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         .unwrap();
 
         // Verify that event that is only in the room can be retrieved
-        assert_matches!(self.find_event(room_id, room_event_id).await, Ok(Some(event)) => {
+        assert_matches!(self.find_event(room_id.into(), room_event_id).await, Ok(Some(event)) => {
             assert_eq!(event.event_id().unwrap(), room_event_id)
         });
 
         // Verify that the event that is only in the thread can be retrieved
-        assert_matches!(self.find_event(room_id, thread_event_id).await, Ok(Some(event)) => {
+        assert_matches!(self.find_event(room_id.into(), thread_event_id).await, Ok(Some(event)) => {
             assert_eq!(event.event_id().unwrap(), thread_event_id)
         });
 
         // Verify that event that is in both room and thread can be retrieved
-        assert_matches!(self.find_event(room_id, room_and_thread_event_id).await, Ok(Some(event)) => {
+        assert_matches!(self.find_event(room_id.into(), room_and_thread_event_id).await, Ok(Some(event)) => {
             assert_eq!(event.event_id().unwrap(), room_and_thread_event_id);
         });
     }
 
     async fn test_find_event_relations(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let another_room_id = room_id!("!r1:matrix.org");
+        let room_id = TestRoom::Default;
+        let another_room_id = TestRoom::Other;
 
         let f = EventFactory::new().room(room_id).sender(User::Alice);
 
@@ -2138,15 +2146,15 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         let reaction_e3 = f.reaction(eid3, "👍").event_id(reaction_eid3).into_event();
 
         // Save All The Things!
-        self.save_event(room_id, e1).await.unwrap();
-        self.save_event(room_id, edit_e1).await.unwrap();
-        self.save_event(room_id, reaction_e1.clone()).await.unwrap();
-        self.save_event(room_id, e2).await.unwrap();
-        self.save_event(another_room_id, e3).await.unwrap();
-        self.save_event(another_room_id, reaction_e3).await.unwrap();
+        self.save_event(room_id.into(), e1).await.unwrap();
+        self.save_event(room_id.into(), edit_e1).await.unwrap();
+        self.save_event(room_id.into(), reaction_e1.clone()).await.unwrap();
+        self.save_event(room_id.into(), e2).await.unwrap();
+        self.save_event(another_room_id.into(), e3).await.unwrap();
+        self.save_event(another_room_id.into(), reaction_e3).await.unwrap();
 
         // Finding relations without a filter returns all of them.
-        let relations = self.find_event_relations(room_id, eid1, None).await.unwrap();
+        let relations = self.find_event_relations(room_id.into(), eid1, None).await.unwrap();
         assert_eq!(relations.len(), 2);
         // The position is `None` for items outside the linked chunk.
         assert!(
@@ -2158,7 +2166,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Finding relations with a filter only returns a subset.
         let relations = self
-            .find_event_relations(room_id, eid1, Some(&[RelationType::Replacement]))
+            .find_event_relations(room_id.into(), eid1, Some(&[RelationType::Replacement]))
             .await
             .unwrap();
         assert_eq!(relations.len(), 1);
@@ -2166,7 +2174,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         let relations = self
             .find_event_relations(
-                room_id,
+                room_id.into(),
                 eid1,
                 Some(&[RelationType::Replacement, RelationType::Annotation]),
             )
@@ -2178,7 +2186,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // We can't find relations using the wrong room.
         let relations = self
-            .find_event_relations(another_room_id, eid1, Some(&[RelationType::Replacement]))
+            .find_event_relations(another_room_id.into(), eid1, Some(&[RelationType::Replacement]))
             .await
             .unwrap();
         assert!(relations.is_empty());
@@ -2188,7 +2196,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Add reaction_e1 to the room's linked chunk.
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems { at: Position::new(CId::new(0), 0), items: vec![reaction_e1] },
@@ -2199,7 +2207,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // When looking for aggregations to e1, we should have the position for
         // reaction_e1.
-        let relations = self.find_event_relations(room_id, eid1, None).await.unwrap();
+        let relations = self.find_event_relations(room_id.into(), eid1, None).await.unwrap();
 
         // The position is set for `reaction_eid1` now.
         assert!(relations.iter().any(|(ev, pos)| {
@@ -2213,7 +2221,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_find_event_relations_when_event_in_room_and_thread(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
+        let room_id = TestRoom::Default;
         let thread_root = event_id!("$thread_root");
 
         // Create an event that will inserted into both the room and thread
@@ -2258,8 +2266,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             .event_id(room_and_thread_reaction_id)
             .into_event();
 
-        let room_linked_chunk_id = LinkedChunkId::Room(room_id);
-        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id, thread_root);
+        let room_linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id.into(), thread_root);
 
         // Insert the relevant events into the room's linked chunk.
         self.handle_linked_chunk_updates(
@@ -2295,7 +2303,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         .unwrap();
 
         // Verify that only related events from the room are returned
-        assert_matches!(self.find_event_relations(room_id, event_id, None).await, Ok(relations) => {
+        assert_matches!(self.find_event_relations(room_id.into(), event_id, None).await, Ok(relations) => {
             assert_eq!(relations.len(), 3);
             // Verify that room reaction is in the list and associated with its
             // position in the room linked chunk.
@@ -2330,8 +2338,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_find_events_before_timestamp(&self) {
-        let room_id = room_id!("!r0");
-        let another_room_id = room_id!("!r1");
+        let room_id = TestRoom::Default;
+        let another_room_id = TestRoom::Other;
         let cutoff_ms: u64 = 2000;
         let event_factory = EventFactory::new().room(room_id).sender(User::Alice);
 
@@ -2365,7 +2373,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             .into_event();
 
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2384,7 +2392,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         .unwrap();
 
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Thread(room_id, thread_root_id),
+            LinkedChunkId::Thread(room_id.into(), thread_root_id),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2397,7 +2405,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         .unwrap();
 
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Room(another_room_id),
+            LinkedChunkId::Room(another_room_id.into()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2412,10 +2420,10 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // Insert an event directly into the store without a linked chunk
         // position.
         let event_no_position = event_factory.text_msg("no_position").server_ts(100).into_event();
-        self.save_event(room_id, event_no_position.clone()).await.unwrap();
+        self.save_event(room_id.into(), event_no_position.clone()).await.unwrap();
 
         let results = self
-            .find_events_before_timestamp(room_id, cutoff_ms)
+            .find_events_before_timestamp(room_id.into(), cutoff_ms)
             .await
             .expect("failed to query events before timestamp");
 
@@ -2434,8 +2442,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_find_events_with_state_key_before_timestamp(&self) {
-        let room_id = room_id!("!r0");
-        let another_room_id = room_id!("!r1");
+        let room_id = TestRoom::Default;
+        let another_room_id = TestRoom::Other;
         let cutoff_ms: u64 = 2000;
         let f = EventFactory::new().room(room_id).sender(User::Alice);
 
@@ -2480,7 +2488,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             .into_event();
 
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2502,7 +2510,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // The thread root is in two linked chunks, but must be returned once.
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Thread(room_id, thread_root_id),
+            LinkedChunkId::Thread(room_id.into(), thread_root_id),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2514,12 +2522,12 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         .await
         .unwrap();
 
-        self.save_event(room_id, message_out_of_band.clone()).await.unwrap();
-        self.save_event(another_room_id, other_room_message).await.unwrap();
+        self.save_event(room_id.into(), message_out_of_band.clone()).await.unwrap();
+        self.save_event(another_room_id.into(), other_room_message).await.unwrap();
 
         let find = async |state_key: Option<&str>, cutoff_ms: u64| {
             self.find_events_with_state_key_before_timestamp(
-                room_id,
+                room_id.into(),
                 state_key.map(ToOwned::to_owned),
                 cutoff_ms,
             )
@@ -2556,10 +2564,10 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_get_room_events(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let another_room_id = room_id!("!r1:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
-        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id);
+        let room_id = TestRoom::Default;
+        let another_room_id = TestRoom::Other;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id.into());
         let event = |msg: &str| make_test_event(room_id, msg);
 
         let event_comte = event("comté");
@@ -2596,7 +2604,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Now let's find the events.
         let events = self
-            .get_room_events(room_id, None, None)
+            .get_room_events(room_id.into(), None, None)
             .await
             .expect("failed to query for room events");
 
@@ -2627,10 +2635,10 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             }};
         }
 
-        let room_id = room_id!("!r0:matrix.org");
-        let linked_chunk_id = LinkedChunkId::Room(room_id);
-        let another_room_id = room_id!("!r1:matrix.org");
-        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id);
+        let room_id = TestRoom::Default;
+        let linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let another_room_id = TestRoom::Other;
+        let another_linked_chunk_id = LinkedChunkId::Room(another_room_id.into());
 
         let event = |session_id: &str| make_encrypted_test_event(room_id, session_id);
 
@@ -2669,7 +2677,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Now let's find all the encrypted events of the first room.
         let events = self
-            .get_room_events(room_id, Some("m.room.encrypted"), None)
+            .get_room_events(room_id.into(), Some("m.room.encrypted"), None)
             .await
             .expect("failed to query for room events");
 
@@ -2679,7 +2687,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // Now let's find all the encrypted events which were encrypted using
         // the first session ID.
         let events = self
-            .get_room_events(room_id, Some("m.room.encrypted"), Some("session_1"))
+            .get_room_events(room_id.into(), Some("m.room.encrypted"), Some("session_1"))
             .await
             .expect("failed to query for room events");
 
@@ -2688,7 +2696,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_get_room_events_with_event_in_room_and_thread(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
+        let room_id = TestRoom::Default;
         let thread_root = event_id!("$thread_root");
 
         // Create an event that will be only be inserted into the room
@@ -2711,8 +2719,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             Some(room_and_thread_event_id),
         );
 
-        let room_linked_chunk_id = LinkedChunkId::Room(room_id);
-        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id, thread_root);
+        let room_linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id.into(), thread_root);
 
         // Insert the relevant events into the room's linked chunk.
         self.handle_linked_chunk_updates(
@@ -2746,7 +2754,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // the returned list.
         let expected_event_ids =
             BTreeSet::from([room_event_id, thread_event_id, room_and_thread_event_id]);
-        assert_matches!(self.get_room_events(room_id, None, None).await, Ok(events) => {
+        assert_matches!(self.get_room_events(room_id.into(), None, None).await, Ok(events) => {
             assert_eq!(events.len(), 3);
             assert!(events.iter().all(|event| {
                 expected_event_ids.contains(event.event_id().unwrap())
@@ -2755,29 +2763,29 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_save_event(&self) {
-        let room_id = room_id!("!r0:matrix.org");
-        let another_room_id = room_id!("!r1:matrix.org");
+        let room_id = TestRoom::Default;
+        let another_room_id = TestRoom::Other;
 
         let event = |msg: &str| make_test_event(room_id, msg);
         let event_comte = event("comté");
         let event_gruyere = event("gruyère");
 
         // Add one event in one room.
-        self.save_event(room_id, event_comte.clone()).await.unwrap();
+        self.save_event(room_id.into(), event_comte.clone()).await.unwrap();
 
         // Add another event in another room.
-        self.save_event(another_room_id, event_gruyere.clone()).await.unwrap();
+        self.save_event(another_room_id.into(), event_gruyere.clone()).await.unwrap();
 
         // Events can be found, when searched in their own rooms.
         let event = self
-            .find_event(room_id, event_comte.event_id().unwrap())
+            .find_event(room_id.into(), event_comte.event_id().unwrap())
             .await
             .expect("failed to query for finding an event")
             .expect("failed to find an event");
         assert_eq!(event.event_id(), event_comte.event_id());
 
         let event = self
-            .find_event(another_room_id, event_gruyere.event_id().unwrap())
+            .find_event(another_room_id.into(), event_gruyere.event_id().unwrap())
             .await
             .expect("failed to query for finding an event")
             .expect("failed to find an event");
@@ -2785,13 +2793,13 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // But they won't be returned when searching in the wrong room.
         assert!(
-            self.find_event(another_room_id, event_comte.event_id().unwrap())
+            self.find_event(another_room_id.into(), event_comte.event_id().unwrap())
                 .await
                 .expect("failed to query for finding an event")
                 .is_none()
         );
         assert!(
-            self.find_event(room_id, event_gruyere.event_id().unwrap())
+            self.find_event(room_id.into(), event_gruyere.event_id().unwrap())
                 .await
                 .expect("failed to query for finding an event")
                 .is_none()
@@ -2799,7 +2807,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_save_event_updates_event_in_room_and_thread(&self) {
-        let room_id = *DEFAULT_TEST_ROOM_ID;
+        let room_id = TestRoom::Default;
         let thread_root = event_id!("$thread_root");
 
         // Create an event that will be inserted into both the room and thread
@@ -2807,8 +2815,8 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         let event_id = event_id!("$event");
         let event = make_test_event_with_event_id(room_id, "event", Some(event_id));
 
-        let room_linked_chunk_id = LinkedChunkId::Room(room_id);
-        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id, thread_root);
+        let room_linked_chunk_id = LinkedChunkId::Room(room_id.into());
+        let thread_linked_chunk_id = LinkedChunkId::Thread(room_id.into(), thread_root);
 
         // Insert the relevant events into the room's linked chunk.
         self.handle_linked_chunk_updates(
@@ -2836,7 +2844,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // content of the existing event
         let updated_content = "updated content";
         let updated = make_test_event_with_event_id(room_id, updated_content, Some(event_id));
-        self.save_event(room_id, updated).await.unwrap();
+        self.save_event(room_id.into(), updated).await.unwrap();
 
         // Load all chunks from both room and thread
         let room_chunks = self.load_all_chunks(room_linked_chunk_id).await.unwrap();
@@ -2859,7 +2867,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_thread_vs_room_linked_chunk(&self) {
-        let room_id = room_id!("!r0:matrix.org");
+        let room_id = TestRoom::Default;
 
         let event = |msg: &str| make_test_event(room_id, msg);
 
@@ -2873,7 +2881,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Add one event in a thread linked chunk.
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Thread(room_id, thread_root1.event_id().unwrap()),
+            LinkedChunkId::Thread(room_id.into(), thread_root1.event_id().unwrap()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2887,7 +2895,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Add one event in another thread linked chunk (same room).
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Thread(room_id, thread_root2.event_id().unwrap()),
+            LinkedChunkId::Thread(room_id.into(), thread_root2.event_id().unwrap()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2901,7 +2909,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Add another event to the room linked chunk.
         self.handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 Update::NewItemsChunk { previous: None, new: CId::new(0), next: None },
                 Update::PushItems {
@@ -2914,22 +2922,22 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         .unwrap();
 
         // All the events can be found with `find_event()` for the room.
-        self.find_event(room_id, thread2_ev.event_id().unwrap())
+        self.find_event(room_id.into(), thread2_ev.event_id().unwrap())
             .await
             .expect("failed to query for finding an event")
             .expect("failed to find thread1_ev");
 
-        self.find_event(room_id, thread2_ev.event_id().unwrap())
+        self.find_event(room_id.into(), thread2_ev.event_id().unwrap())
             .await
             .expect("failed to query for finding an event")
             .expect("failed to find thread2_ev");
 
-        self.find_event(room_id, thread2_ev2.event_id().unwrap())
+        self.find_event(room_id.into(), thread2_ev2.event_id().unwrap())
             .await
             .expect("failed to query for finding an event")
             .expect("failed to find thread2_ev2");
 
-        self.find_event(room_id, room_ev.event_id().unwrap())
+        self.find_event(room_id.into(), room_ev.event_id().unwrap())
             .await
             .expect("failed to query for finding an event")
             .expect("failed to find room_ev");
@@ -2937,7 +2945,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // Finding duplicates operates based on the linked chunk id.
         let dups = self
             .filter_duplicated_events(
-                LinkedChunkId::Thread(room_id, thread_root1.event_id().unwrap()),
+                LinkedChunkId::Thread(room_id.into(), thread_root1.event_id().unwrap()),
                 vec![
                     thread1_ev.event_id().unwrap().to_owned(),
                     room_ev.event_id().unwrap().to_owned(),
@@ -2950,7 +2958,10 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Loading all chunks operates based on the linked chunk id.
         let all_chunks = self
-            .load_all_chunks(LinkedChunkId::Thread(room_id, thread_root2.event_id().unwrap()))
+            .load_all_chunks(LinkedChunkId::Thread(
+                room_id.into(),
+                thread_root2.event_id().unwrap(),
+            ))
             .await
             .unwrap();
         assert_eq!(all_chunks.len(), 1);
@@ -2964,7 +2975,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // id.
         let metas = self
             .load_all_chunks_metadata(LinkedChunkId::Thread(
-                room_id,
+                room_id.into(),
                 thread_root2.event_id().unwrap(),
             ))
             .await
@@ -2975,7 +2986,10 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         // Loading the last chunk operates based on the linked chunk id.
         let (last_chunk, _chunk_identifier_generator) = self
-            .load_last_chunk(LinkedChunkId::Thread(room_id, thread_root1.event_id().unwrap()))
+            .load_last_chunk(LinkedChunkId::Thread(
+                room_id.into(),
+                thread_root1.event_id().unwrap(),
+            ))
             .await
             .unwrap();
         let last_chunk = last_chunk.unwrap();

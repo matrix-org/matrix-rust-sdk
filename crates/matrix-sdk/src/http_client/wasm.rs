@@ -14,10 +14,9 @@
 
 use bytes::Bytes;
 use bytesize::ByteSize;
-use eyeball::SharedObservable;
 use ruma::api::{IncomingResponse, IncomingResponseExt as _, error::FromHttpResponseError};
 
-use super::{HttpClient, TransmissionProgress, response_to_http_response};
+use super::{HttpClient, RequestObserver, response_to_http_response};
 use crate::{config::RequestConfig, error::HttpError};
 
 impl HttpClient {
@@ -25,7 +24,7 @@ impl HttpClient {
         &self,
         request: http::Request<Bytes>,
         _config: RequestConfig,
-        _send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
     ) -> Result<R, HttpError>
     where
         R: IncomingResponse,
@@ -37,7 +36,8 @@ impl HttpClient {
 
         let before = ruma::time::Instant::now();
 
-        let response = response_to_http_response(self.inner.execute(request).await?).await?;
+        let response =
+            response_to_http_response(self.inner.execute(request).await?, observer.recv).await?;
 
         let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
         let status_code = response.status();

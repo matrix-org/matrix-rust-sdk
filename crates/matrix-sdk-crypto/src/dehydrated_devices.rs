@@ -52,7 +52,7 @@ use ruma::{
 };
 use thiserror::Error;
 use tracing::{instrument, trace};
-use vodozemac::{DehydratedDeviceError, LibolmPickleError};
+use vodozemac::{DehydratedDeviceError, KeyError, LibolmPickleError};
 
 use crate::{
     Account, CryptoStoreError, DecryptionSettings, EncryptionSyncChanges, OlmError, OlmMachine,
@@ -75,9 +75,9 @@ pub enum DehydrationError {
     #[error(transparent)]
     Pickle(#[from] DehydratedDeviceError),
 
-    /// The pickle key has an invalid length
-    #[error("The pickle key has an invalid length, expected 32 bytes, got {0}")]
-    PickleKeyLength(usize),
+    /// The dehydration key is malformed in some way.
+    #[error(transparent)]
+    PickleKey(#[from] KeyError),
 
     /// The dehydrated device could not be signed by our user identity, we're
     /// missing the self-signing key.
@@ -134,25 +134,25 @@ impl DehydratedDevices {
     ///
     /// # Arguments
     ///
-    /// - `pickle_key` - The encryption key that was used to encrypt the private
-    ///   parts of the identity keys, and one-time keys of the device.
+    /// - `dehydration_key` - The encryption key that was used to encrypt the
+    ///   private parts of the identity keys, and one-time keys of the device.
     ///
     /// - `device_id` - The unique identifier of the device.
     /// - `device_data` - The encrypted data of the device, containing the
     ///   private keys of the device.
     pub async fn rehydrate(
         &self,
-        pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
         device_id: &DeviceId,
         device_data: Raw<DehydratedDeviceData>,
     ) -> Result<RehydratedDevice, DehydrationError> {
         let rehydrated =
-            self.inner.rehydrate(pickle_key.inner.as_ref(), device_id, device_data).await?;
+            self.inner.rehydrate(dehydration_key.inner.as_ref(), device_id, device_data).await?;
 
         Ok(RehydratedDevice { rehydrated, original: self.inner.to_owned() })
     }
 
-    /// Get the cached dehydrated device pickle key if any.
+    /// Get the cached dehydration key if any.
     ///
     /// None if the key was not previously cached (via
     /// [`DehydratedDevices::save_dehydrated_device_pickle_key`]).
@@ -165,23 +165,23 @@ impl DehydratedDevices {
         Ok(self.inner.store().load_dehydrated_device_pickle_key().await?)
     }
 
-    /// Store the dehydrated device pickle key in the crypto store.
+    /// Store the dehydration key in the crypto store.
     ///
     /// This is useful if the client wants to periodically rotate dehydrated
     /// devices to avoid one-time keys exhaustion and accumulated to_device
     /// problems.
     pub async fn save_dehydrated_device_pickle_key(
         &self,
-        dehydrated_device_pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
     ) -> Result<(), DehydrationError> {
         let changes = Changes {
-            dehydrated_device_pickle_key: Some(dehydrated_device_pickle_key.clone()),
+            dehydrated_device_pickle_key: Some(dehydration_key.clone()),
             ..Default::default()
         };
         Ok(self.inner.store().save_changes(changes).await?)
     }
 
-    /// Deletes the previously stored dehydrated device pickle key.
+    /// Deletes the previously stored dehydration key.
     pub async fn delete_dehydrated_device_pickle_key(&self) -> Result<(), DehydrationError> {
         Ok(self.inner.store().delete_dehydrated_device_pickle_key().await?)
     }
@@ -230,7 +230,7 @@ impl RehydratedDevice {
     ///     todo!("Download the to-device events of the dehydrated device");
     /// }
     /// // Get the cached dehydrated key (got it after verification/recovery)
-    /// let pickle_key = machine
+    /// let dehydration_key = machine
     ///     .dehydrated_devices().get_dehydrated_device_pickle_key().await?.unwrap();
     ///
     /// // Fetch the dehydrated device from the server.
@@ -240,7 +240,7 @@ impl RehydratedDevice {
     /// // Rehydrate the device.
     /// let rehydrated = machine
     ///     .dehydrated_devices()
-    ///     .rehydrate(&pickle_key, &device_id, response.device_data)
+    ///     .rehydrate(&dehydration_key, &device_id, response.device_data)
     ///     .await?;
     ///
     /// let mut since_token = None;
@@ -328,8 +328,9 @@ impl DehydratedDevice {
     ///
     /// - `initial_device_display_name` - The human-readable name this device
     ///   should have.
-    /// - `pickle_key` - The encryption key that should be used to encrypt the
-    ///   private parts of the identity keys, and one-time keys of the device.
+    /// - `dehydration_key` - The encryption key that should be used to encrypt
+    ///   the private parts of the identity keys, and one-time keys of the
+    ///   device.
     ///
     /// # Examples
     ///
@@ -340,18 +341,18 @@ impl DehydratedDevice {
     /// async fn example() -> anyhow::Result<()> {
     /// # let machine: OlmMachine = unimplemented!();
     /// // Create a new random key
-    /// let pickle_key = DehydratedDeviceKey::new();
+    /// let dehydration_key = DehydratedDeviceKey::new();
     ///
     /// // Create the dehydrated device.
     /// let device = machine.dehydrated_devices().create().await?;
     ///
     /// // Create the request that should upload the device.
     /// let request = device
-    ///     .keys_for_upload("Dehydrated device".to_owned(), &pickle_key)
+    ///     .keys_for_upload("Dehydrated device".to_owned(), &dehydration_key)
     ///     .await?;
     ///
     /// // Save the key if you want to later one rotate the dehydrated device
-    /// machine.dehydrated_devices().save_dehydrated_device_pickle_key(&pickle_key).await.unwrap();
+    /// machine.dehydrated_devices().save_dehydrated_device_pickle_key(&dehydration_key).await.unwrap();
     ///
     /// // Send the request out using your HTTP client.
     /// // client.send(request).await?;
@@ -368,7 +369,7 @@ impl DehydratedDevice {
     pub async fn keys_for_upload(
         &self,
         initial_device_display_name: String,
-        pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
     ) -> Result<put_dehydrated_device::msc3814::Request, DehydrationError> {
         let mut transaction = self.store.transaction().await;
 
@@ -385,7 +386,7 @@ impl DehydratedDevice {
         trace!("Creating an upload request for a dehydrated device");
 
         let device_id = self.store.static_account().device_id.clone();
-        let device_data = account.dehydrate(pickle_key.inner.as_ref());
+        let device_data = account.dehydrate(dehydration_key.inner.as_ref());
         let initial_device_display_name = Some(initial_device_display_name);
 
         transaction.commit().await?;
@@ -431,7 +432,7 @@ mod tests {
         utilities::json_convert,
     };
 
-    fn pickle_key() -> DehydratedDeviceKey {
+    fn dehydration_key() -> DehydratedDeviceKey {
         DehydratedDeviceKey::from_bytes(&[0u8; 32])
     }
 
@@ -502,7 +503,7 @@ mod tests {
         let dehydrated_device = olm_machine.dehydrated_devices().create().await.unwrap();
 
         let request = dehydrated_device
-            .keys_for_upload("Foo".to_owned(), &pickle_key())
+            .keys_for_upload("Foo".to_owned(), &dehydration_key())
             .await
             .expect("We should be able to create a request to upload a dehydrated device");
 
@@ -532,7 +533,7 @@ mod tests {
         let dehydrated_device = alice.dehydrated_devices().create().await.unwrap();
 
         let mut request = dehydrated_device
-            .keys_for_upload("Foo".to_owned(), &pickle_key())
+            .keys_for_upload("Foo".to_owned(), &dehydration_key())
             .await
             .expect("We should be able to create a request to upload a dehydrated device");
 
@@ -567,7 +568,7 @@ mod tests {
         // Rehydrate the device.
         let rehydrated = bob
             .dehydrated_devices()
-            .rehydrate(&pickle_key(), &request.device_id, request.device_data)
+            .rehydrate(&dehydration_key(), &request.device_id, request.device_data)
             .await
             .expect("We should be able to rehydrate the device");
 
@@ -611,13 +612,13 @@ mod tests {
         let stored_key = dehydrated_manager.get_dehydrated_device_pickle_key().await.unwrap();
         assert!(stored_key.is_none());
 
-        let pickle_key = DehydratedDeviceKey::new();
+        let dehydration_key = DehydratedDeviceKey::new();
 
-        dehydrated_manager.save_dehydrated_device_pickle_key(&pickle_key).await.unwrap();
+        dehydrated_manager.save_dehydrated_device_pickle_key(&dehydration_key).await.unwrap();
 
         let stored_key =
             dehydrated_manager.get_dehydrated_device_pickle_key().await.unwrap().unwrap();
-        assert_eq!(stored_key.to_base64(), pickle_key.to_base64());
+        assert_eq!(stored_key.to_base64(), dehydration_key.to_base64());
 
         let dehydrated_device = dehydrated_manager.create().await.unwrap();
 
@@ -649,7 +650,7 @@ mod tests {
 
         let dehydrated_device = alice.dehydrated_devices().create().await.unwrap();
         let mut request =
-            legacy_dehydrated_device_keys_for_upload(&dehydrated_device, &pickle_key()).await;
+            legacy_dehydrated_device_keys_for_upload(&dehydrated_device, &dehydration_key()).await;
 
         let (key_id, one_time_key) = request
             .one_time_keys
@@ -684,7 +685,7 @@ mod tests {
         // Rehydrate the device.
         let rehydrated = bob
             .dehydrated_devices()
-            .rehydrate(&pickle_key(), &device_id, request.device_data)
+            .rehydrate(&dehydration_key(), &device_id, request.device_data)
             .await
             .expect("We should be able to rehydrate the device");
 
@@ -724,7 +725,7 @@ mod tests {
     /// [`Account::dehydrate`].
     async fn legacy_dehydrated_device_keys_for_upload(
         dehydrated_device: &DehydratedDevice,
-        pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
     ) -> put_dehydrated_device::msc3814::Request {
         let mut transaction = dehydrated_device.store.transaction().await;
         let account = transaction.account().await.unwrap();
@@ -742,7 +743,7 @@ mod tests {
             .expect("Should be able to cross-sign a device");
 
         let device_id = account.device_id().to_owned();
-        let device_data = account.legacy_dehydrate(pickle_key.inner.as_ref());
+        let device_data = account.legacy_dehydrate(dehydration_key.inner.as_ref());
         transaction.commit().await.unwrap();
 
         assign!(put_dehydrated_device::msc3814::Request::new(device_id, device_data, device_keys.to_raw()), {

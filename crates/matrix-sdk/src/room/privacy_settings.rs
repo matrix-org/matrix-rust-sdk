@@ -198,7 +198,9 @@ impl<'a> RoomPrivacySettings<'a> {
 mod tests {
     use std::{ops::Not, time::Duration};
 
-    use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
+    use matrix_sdk_test::{
+        JoinedRoomBuilder, TestRoom, TestRoomAlias, User, async_test, event_factory::EventFactory,
+    };
     use ruma::{
         api::client::room::Visibility,
         event_id,
@@ -209,7 +211,6 @@ mod tests {
                 retention::RoomRetentionEventContent,
             },
         },
-        owned_room_alias_id, room_id, user_id,
     };
 
     use crate::test_utils::mocks::MatrixMockServer;
@@ -219,15 +220,14 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
-        let room_alias = owned_room_alias_id!("#a:b.c");
+        let room_alias = TestRoomAlias::Canonical;
 
         // First we'd check if the new alias needs to be created
         server
             .mock_room_directory_resolve_alias()
-            .for_alias(room_alias.to_string())
+            .for_alias(room_alias)
             .not_found()
             .mock_once()
             .mount()
@@ -239,7 +239,7 @@ mod tests {
 
         let published = room
             .privacy_settings()
-            .publish_room_alias_in_room_directory(&room_alias)
+            .publish_room_alias_in_room_directory(room_alias.into())
             .await
             .expect("we should get a result value, not an error");
         assert!(published);
@@ -250,16 +250,16 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
+        let room_id = TestRoom::Default;
         let room = server.sync_joined_room(&client, room_id).await;
 
-        let room_alias = owned_room_alias_id!("#a:b.c");
+        let room_alias = TestRoomAlias::Canonical;
 
         // First we'd check if the new alias needs to be created. It does not.
         server
             .mock_room_directory_resolve_alias()
-            .for_alias(room_alias.to_string())
-            .ok(room_id.as_ref(), Vec::new())
+            .for_alias(room_alias)
+            .ok(room_id.as_str(), Vec::new())
             .mock_once()
             .mount()
             .await;
@@ -269,7 +269,7 @@ mod tests {
 
         let published = room
             .privacy_settings()
-            .publish_room_alias_in_room_directory(&room_alias)
+            .publish_room_alias_in_room_directory(room_alias.into())
             .await
             .expect("we should get a result value, not an error");
         assert!(published.not());
@@ -280,20 +280,19 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let f = EventFactory::new().sender(user_id!("@example:localhost"));
-        let joined_room_builder = JoinedRoomBuilder::new(room_id).add_state_event(
-            f.canonical_alias(Some(owned_room_alias_id!("#tutorial:localhost")), vec![]),
-        );
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().sender(User::Default);
+        let joined_room_builder = JoinedRoomBuilder::new(room_id)
+            .add_state_event(f.canonical_alias(Some(TestRoomAlias::Canonical.into()), vec![]));
         let room = server.sync_room(&client, joined_room_builder).await;
 
-        let room_alias = owned_room_alias_id!("#a:b.c");
+        let room_alias = TestRoomAlias::Alt;
 
         // First we'd check if the alias exists
         server
             .mock_room_directory_resolve_alias()
-            .for_alias(room_alias.to_string())
-            .ok(room_id.as_ref(), Vec::new())
+            .for_alias(room_alias)
+            .ok(room_id.as_str(), Vec::new())
             .mock_once()
             .mount()
             .await;
@@ -303,7 +302,7 @@ mod tests {
 
         let removed = room
             .privacy_settings()
-            .remove_room_alias_from_room_directory(&room_alias)
+            .remove_room_alias_from_room_directory(room_alias.into())
             .await
             .expect("we should get a result value, not an error");
         assert!(removed);
@@ -314,19 +313,17 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let f = EventFactory::new().sender(user_id!("@example:localhost"));
-        let joined_room_builder = JoinedRoomBuilder::new(room_id).add_state_event(
-            f.canonical_alias(Some(owned_room_alias_id!("#tutorial:localhost")), vec![]),
-        );
+        let f = EventFactory::new().sender(User::Default);
+        let joined_room_builder = JoinedRoomBuilder::default()
+            .add_state_event(f.canonical_alias(Some(TestRoomAlias::Canonical.into()), vec![]));
         let room = server.sync_room(&client, joined_room_builder).await;
 
-        let room_alias = owned_room_alias_id!("#a:b.c");
+        let room_alias = TestRoomAlias::Alt;
 
         // First we'd check if the alias exists. It doesn't.
         server
             .mock_room_directory_resolve_alias()
-            .for_alias(room_alias.to_string())
+            .for_alias(room_alias)
             .not_found()
             .mock_once()
             .mount()
@@ -337,7 +334,7 @@ mod tests {
 
         let removed = room
             .privacy_settings()
-            .remove_room_alias_from_room_directory(&room_alias)
+            .remove_room_alias_from_room_directory(room_alias.into())
             .await
             .expect("we should get a result value, not an error");
         assert!(removed.not());
@@ -348,8 +345,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server
             .mock_room_send_state()
@@ -359,10 +355,10 @@ mod tests {
             .mount()
             .await;
 
-        let room_alias = owned_room_alias_id!("#a:b.c");
+        let room_alias = TestRoomAlias::Canonical;
         let ret = room
             .privacy_settings()
-            .update_canonical_alias(Some(room_alias.clone()), Vec::new())
+            .update_canonical_alias(Some(room_alias.into()), Vec::new())
             .await;
         assert!(ret.is_ok());
     }
@@ -372,8 +368,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server
             .mock_room_send_state()
@@ -392,8 +387,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server
             .mock_room_send_state()
@@ -413,8 +407,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server
             .mock_room_send_state()
@@ -433,8 +426,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server
             .mock_room_send_state()
@@ -461,8 +453,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server
             .mock_room_send_state()
@@ -481,8 +472,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server.mock_room_directory_set_room_visibility().ok().mock_once().mount().await;
 

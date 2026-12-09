@@ -16,7 +16,7 @@
 
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     ops::Deref,
     sync::Arc,
@@ -716,7 +716,7 @@ impl Room {
             loop {
                 match room_updates.recv().await {
                     Ok(update) => {
-                        if !has_state_events_of_type(&update, &event_type) {
+                        if !has_state_events_of_types(&update, std::slice::from_ref(&event_type)) {
                             continue;
                         }
                     }
@@ -728,6 +728,64 @@ impl Room {
                 }
 
                 yield room.get_state_events(event_type.clone()).await;
+            }
+        }
+    }
+
+    /// Subscribe to changes of this room's members.
+    ///
+    /// The returned stream yields whenever something happened that may change
+    /// the members returned by [`members_no_sync()`][Self::members_no_sync]:
+    ///
+    /// - an `m.room.member` state event is received in a sync response,
+    /// - an `m.room.power_levels` state event is received in a sync response,
+    ///   as it changes the members' power levels and roles,
+    /// - the global profile of one of the members changes, see
+    ///   [`Client::subscribe_to_global_profile_updates()`].
+    ///
+    /// The stream carries no payload: the members should be reloaded with
+    /// [`members_no_sync()`][Self::members_no_sync] when it yields. A reload
+    /// may find that nothing changed.
+    ///
+    /// This is a simple substitution for the lack of a reactive room members
+    /// API.
+    ///
+    /// The stream never ends on its own; drop it to stop the subscription.
+    pub fn subscribe_to_members_changes(&self) -> impl Stream<Item = ()> + use<> {
+        let room = self.clone();
+        let mut room_updates = self.subscribe_to_updates();
+        let mut global_profile_updates = self.client.subscribe_to_global_profile_updates();
+
+        stream! {
+            loop {
+                tokio::select! {
+                    update = room_updates.recv() => match update {
+                        Ok(update) => {
+                            if has_state_events_of_types(
+                                &update,
+                                &[StateEventType::RoomMember, StateEventType::RoomPowerLevels],
+                            ) {
+                                yield ();
+                            }
+                        }
+                        // Sync responses were missed because they weren't
+                        // consumed fast enough, any of them could have changed
+                        // the members.
+                        Err(broadcast::error::RecvError::Lagged(_)) => yield (),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+
+                    user_ids = global_profile_updates.recv() => match user_ids {
+                        Ok(user_ids) => {
+                            if room.has_any_member(&user_ids).await {
+                                yield ();
+                            }
+                        }
+                        // Same as above, for the global profiles.
+                        Err(broadcast::error::RecvError::Lagged(_)) => yield (),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                }
             }
         }
     }
@@ -1368,6 +1426,24 @@ impl Room {
         memberships: RoomMemberships,
     ) -> Result<Vec<OwnedUserId>> {
         Ok(self.inner.human_member_ids(memberships).await?)
+    }
+
+    /// Whether any of the given users has a member event in this room, in any
+    /// membership state.
+    ///
+    /// A user whose member event can't be read from the store is skipped.
+    async fn has_any_member(&self, user_ids: &BTreeSet<OwnedUserId>) -> bool {
+        let store = self.client.state_store();
+
+        for user_id in user_ids {
+            match store.get_member_event(self.room_id(), user_id).await {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                Err(error) => warn!(%user_id, "Failed to read the member event: {error}"),
+            }
+        }
+
+        false
     }
 
     /// Sets the display name of the current user within this room.
@@ -5082,10 +5158,10 @@ pub struct RoomMemberWithSenderInfo {
     pub sender_info: Option<RoomMember>,
 }
 
-/// Whether a room update reports state events of the given type, in the state
-/// section of the sync response (state events found in the timeline are not
-/// considered).
-fn has_state_events_of_type(update: &RoomUpdate, event_type: &StateEventType) -> bool {
+/// Whether a room update reports state events of any of the given types, in the
+/// state section of the sync response (state events found in the timeline are
+/// not considered).
+fn has_state_events_of_types(update: &RoomUpdate, event_types: &[StateEventType]) -> bool {
     // We only care about the state of rooms we are in.
     let RoomUpdate::Joined { updates, .. } = update else {
         return false;
@@ -5097,7 +5173,7 @@ fn has_state_events_of_type(update: &RoomUpdate, event_type: &StateEventType) ->
         raw.get_field::<StateEventType>("type")
             .ok()
             .flatten()
-            .is_some_and(|received_type| received_type == *event_type)
+            .is_some_and(|received_type| event_types.contains(&received_type))
     })
 }
 
@@ -5107,7 +5183,8 @@ mod tests {
 
     use matrix_sdk_base::{ComposerDraft, DraftAttachment, store::ComposerDraftType};
     use matrix_sdk_test::{
-        JoinedRoomBuilder, SyncResponseBuilder, TestRoom, async_test, event_factory::EventFactory,
+        JoinedRoomBuilder, SyncResponseBuilder, TestRoom, User, async_test,
+        event_factory::EventFactory,
     };
     use ruma::{
         RoomVersionId,
@@ -5120,11 +5197,7 @@ mod tests {
             relation::RelationType,
             room::{member::MembershipState, retention::RoomRetentionEventContent},
         },
-        owned_event_id, room_id, user_id,
-    };
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{header, method, path_regex},
+        owned_event_id,
     };
 
     use crate::{
@@ -5132,8 +5205,7 @@ mod tests {
         config::RequestConfig,
         room::messages::{IncludeRelations, ListThreadsOptions, RelationsOptions},
         test_utils::{
-            client::mock_matrix_session,
-            logged_in_client,
+            client::MockClientBuilder,
             mocks::{MatrixMockServer, RoomRelationsResponseTemplate},
         },
     };
@@ -5141,55 +5213,34 @@ mod tests {
     #[cfg(all(feature = "sqlite", feature = "e2e-encryption"))]
     #[async_test]
     async fn test_cache_invalidation_while_encrypt() {
-        use matrix_sdk_base::store::RoomLoadSettings;
-        use matrix_sdk_test::{TestRoom, message_like_event_content};
+        use matrix_sdk_test::message_like_event_content;
 
         let tmp_dir = tempfile::tempdir().unwrap();
         let sqlite_path = tmp_dir.path().join("cache_invalidation_while_encrypt.db");
-        let session = mock_matrix_session();
 
-        let client = Client::builder()
-            .homeserver_url("http://localhost:1234")
-            .request_config(RequestConfig::new().disable_retry())
-            .sqlite_store(&sqlite_path, None)
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.sqlite_store(&sqlite_path, None))
             .build()
-            .await
-            .unwrap();
-        client
-            .matrix_auth()
-            .restore_session(session.clone(), RoomLoadSettings::default())
-            .await
-            .unwrap();
+            .await;
 
         client.encryption().enable_cross_process_store_lock("client1".to_owned()).await.unwrap();
 
         // Mock receiving an event to create an internal room.
-        let server = MockServer::start().await;
-        {
-            Mock::given(method("GET"))
-                .and(path_regex(r"^/_matrix/client/r0/rooms/.*/state/m.*room.*encryption.?"))
-                .and(header("authorization", "Bearer 1234"))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(EventFactory::new().room_encryption().into_content()),
-                )
-                .mount(&server)
-                .await;
-            let f = EventFactory::new().sender(user_id!("@example:localhost"));
-            let response = SyncResponseBuilder::default()
-                .add_joined_room(
+        let room = {
+            server.mock_room_state_encryption().encrypted().mount().await;
+            let f = EventFactory::new().sender(User::Default);
+            server
+                .sync_room(
+                    &client,
                     JoinedRoomBuilder::default()
-                        .add_state_event(
-                            f.member(user_id!("@example:localhost")).display_name("example"),
-                        )
+                        .add_state_event(f.member(User::Default).display_name("example"))
                         .add_state_event(f.power_levels())
                         .add_state_event(f.room_encryption()),
                 )
-                .build_sync_response();
-            client.base_client().receive_sync_response(response).await.unwrap();
-        }
-
-        let room = client.get_room(TestRoom::Default.into()).expect("Room should exist");
+                .await
+        };
 
         // Step 1, preshare the room keys.
         room.preshare_room_key().await.unwrap();
@@ -5197,18 +5248,11 @@ mod tests {
         // Step 2, force lock invalidation by pretending another client obtained
         // the lock.
         {
-            let client = Client::builder()
-                .homeserver_url("http://localhost:1234")
-                .request_config(RequestConfig::new().disable_retry())
-                .sqlite_store(&sqlite_path, None)
+            let client = server
+                .client_builder()
+                .on_builder(|builder| builder.sqlite_store(&sqlite_path, None))
                 .build()
-                .await
-                .unwrap();
-            client
-                .matrix_auth()
-                .restore_session(session.clone(), RoomLoadSettings::default())
-                .await
-                .unwrap();
+                .await;
             client
                 .encryption()
                 .enable_cross_process_store_lock("client2".to_owned())
@@ -5237,7 +5281,7 @@ mod tests {
 
     #[async_test]
     async fn test_composer_draft() {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
 
         let response = SyncResponseBuilder::default()
             .add_joined_room(JoinedRoomBuilder::default())
@@ -5308,13 +5352,12 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let event_id = event_id!("$a:b.c");
-        let room_id = room_id!("!a:b.c");
-        let user_id = user_id!("@alice:b.c");
+        let user_id = User::Alice;
 
-        let f = EventFactory::new().room(room_id);
-        let joined_room_builder = JoinedRoomBuilder::new(room_id).add_state_bulk(vec![
-            f.member(user_id).membership(MembershipState::Knock).event_id(event_id).into(),
-        ]);
+        let f = EventFactory::new();
+        let joined_room_builder = JoinedRoomBuilder::default().add_state_event(
+            f.member(user_id).membership(MembershipState::Knock).event_id(event_id),
+        );
         let room = server.sync_room(&client, joined_room_builder).await;
 
         // When loading the initial seen ids, there are none
@@ -5323,7 +5366,7 @@ mod tests {
         assert!(seen_ids.is_empty());
 
         // We mark a random event id as seen
-        room.mark_knock_requests_as_seen(&[user_id.to_owned()])
+        room.mark_knock_requests_as_seen(&[user_id.into()])
             .await
             .expect("Couldn't mark join request as seen");
 
@@ -5333,7 +5376,7 @@ mod tests {
         assert_eq!(seen_ids.len(), 1);
         assert_eq!(
             seen_ids.into_iter().next().expect("No next value"),
-            (event_id.to_owned(), user_id.to_owned())
+            (event_id.to_owned(), user_id.into())
         )
     }
 
@@ -5341,9 +5384,8 @@ mod tests {
     async fn test_own_room_membership_with_no_own_member_event() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
 
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         // Since there is no member event for the own user, the method fails.
         // This should never happen in an actual room.
@@ -5355,17 +5397,15 @@ mod tests {
     async fn test_own_room_membership_with_own_member_event_but_unknown_sender() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
-        let user_id = user_id!("@example:localhost");
+        let user_id = client.user_id().unwrap();
 
-        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:b.c"));
-        let joined_room_builder =
-            JoinedRoomBuilder::new(room_id).add_state_bulk(vec![f.member(user_id).into()]);
+        let f = EventFactory::new().sender(User::Alice);
+        let joined_room_builder = JoinedRoomBuilder::default().add_state_event(f.member(user_id));
         let room = server.sync_room(&client, joined_room_builder).await;
 
         // When we load the membership details
         let ret = room
-            .member_with_sender_info(client.user_id().unwrap())
+            .member_with_sender_info(user_id)
             .await
             .expect("Room member info should be available");
 
@@ -5380,17 +5420,15 @@ mod tests {
     async fn test_own_room_membership_with_own_member_event_and_own_sender() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
-        let user_id = user_id!("@example:localhost");
+        let user_id = client.user_id().unwrap();
 
-        let f = EventFactory::new().room(room_id).sender(user_id);
-        let joined_room_builder =
-            JoinedRoomBuilder::new(room_id).add_state_bulk(vec![f.member(user_id).into()]);
+        let f = EventFactory::new().sender(user_id);
+        let joined_room_builder = JoinedRoomBuilder::default().add_state_event(f.member(user_id));
         let room = server.sync_room(&client, joined_room_builder).await;
 
         // When we load the membership details
         let ret = room
-            .member_with_sender_info(client.user_id().unwrap())
+            .member_with_sender_info(user_id)
             .await
             .expect("Room member info should be available");
 
@@ -5406,12 +5444,11 @@ mod tests {
     async fn test_own_room_membership_with_own_member_event_and_known_sender() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
-        let user_id = user_id!("@example:localhost");
-        let sender_id = user_id!("@alice:b.c");
+        let user_id = client.user_id().unwrap();
+        let sender_id = User::Alice;
 
-        let f = EventFactory::new().room(room_id).sender(sender_id);
-        let joined_room_builder = JoinedRoomBuilder::new(room_id).add_state_bulk(vec![
+        let f = EventFactory::new().sender(sender_id);
+        let joined_room_builder = JoinedRoomBuilder::default().add_state_bulk(vec![
             f.member(user_id).into(),
             // The sender info comes from the sync
             f.member(sender_id).into(),
@@ -5420,7 +5457,7 @@ mod tests {
 
         // When we load the membership details
         let ret = room
-            .member_with_sender_info(client.user_id().unwrap())
+            .member_with_sender_info(user_id)
             .await
             .expect("Room member info should be available");
 
@@ -5436,26 +5473,19 @@ mod tests {
     async fn test_own_room_membership_with_own_member_event_and_unknown_but_available_sender() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
-        let user_id = user_id!("@example:localhost");
-        let sender_id = user_id!("@alice:b.c");
+        let user_id = client.user_id().unwrap();
+        let sender_id = User::Alice;
 
-        let f = EventFactory::new().room(room_id).sender(sender_id);
-        let joined_room_builder =
-            JoinedRoomBuilder::new(room_id).add_state_bulk(vec![f.member(user_id).into()]);
+        let f = EventFactory::new().default_room().sender(sender_id);
+        let joined_room_builder = JoinedRoomBuilder::default().add_state_event(f.member(user_id));
         let room = server.sync_room(&client, joined_room_builder).await;
 
         // We'll receive the member info through the /members endpoint
-        server
-            .mock_get_members()
-            .ok(vec![f.member(sender_id).into_raw()])
-            .mock_once()
-            .mount()
-            .await;
+        server.mock_get_members().ok(vec![f.member(sender_id).into()]).mock_once().mount().await;
 
         // We get the current user's member info
         let ret = room
-            .member_with_sender_info(client.user_id().unwrap())
+            .member_with_sender_info(user_id)
             .await
             .expect("Room member info should be available");
 
@@ -5472,9 +5502,8 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let sender_id = user_id!("@alice:b.c");
-        let f = EventFactory::new().room(room_id).sender(sender_id);
+        let sender_id = User::Alice;
+        let f = EventFactory::new().default_room().sender(sender_id);
 
         let eid1 = event_id!("$1");
         let eid2 = event_id!("$2");
@@ -5495,7 +5524,7 @@ mod tests {
             .mount()
             .await;
 
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
         let result =
             room.list_threads(ListThreadsOptions::default()).await.expect("Failed to list threads");
         assert_eq!(result.chunk.len(), 1);
@@ -5514,9 +5543,8 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let sender_id = user_id!("@alice:b.c");
-        let f = EventFactory::new().room(room_id).sender(sender_id);
+        let sender_id = User::Alice;
+        let f = EventFactory::new().default_room().sender(sender_id);
 
         let target_event_id = owned_event_id!("$target");
         let eid1 = event_id!("$1");
@@ -5541,7 +5569,7 @@ mod tests {
             .mount()
             .await;
 
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         // Main endpoint: no relation type filtered out.
         let mut opts = RelationsOptions {
@@ -5575,9 +5603,8 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
-        let sender_id = user_id!("@alice:b.c");
-        let f = EventFactory::new().room(room_id).sender(sender_id);
+        let sender_id = User::Alice;
+        let f = EventFactory::new().default_room().sender(sender_id);
 
         let target_event_id = owned_event_id!("$target");
         let eid1 = event_id!("$1");
@@ -5604,7 +5631,7 @@ mod tests {
             .mount()
             .await;
 
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         // Reltype-filtered endpoint, for threads \o/
         let mut opts = RelationsOptions {
@@ -5638,9 +5665,8 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
-        let room_id = room_id!("!a:b.c");
         let sender_id = client.user_id().expect("No session id");
-        let f = EventFactory::new().room(room_id).sender(sender_id);
+        let f = EventFactory::new().sender(sender_id);
 
         // Computing the power levels will need these 3 state events:
         let room_create_event = f.create(sender_id, RoomVersionId::V1).into();
@@ -5649,7 +5675,7 @@ mod tests {
 
         // With only the room member event
         let room = server
-            .sync_room(&client, JoinedRoomBuilder::new(room_id).add_state_bulk([room_member_event]))
+            .sync_room(&client, JoinedRoomBuilder::default().add_state_bulk([room_member_event]))
             .await;
         let ctx = room
             .push_condition_room_ctx()
@@ -5662,7 +5688,7 @@ mod tests {
 
         // Adding the room creation event
         let room = server
-            .sync_room(&client, JoinedRoomBuilder::new(room_id).add_state_bulk([room_create_event]))
+            .sync_room(&client, JoinedRoomBuilder::default().add_state_bulk([room_create_event]))
             .await;
         let ctx = room
             .push_condition_room_ctx()
@@ -5675,10 +5701,7 @@ mod tests {
 
         // With the room member, room creation and the power levels events
         let room = server
-            .sync_room(
-                &client,
-                JoinedRoomBuilder::new(room_id).add_state_bulk([power_levels_event]),
-            )
+            .sync_room(&client, JoinedRoomBuilder::default().add_state_bulk([power_levels_event]))
             .await;
         let ctx = room
             .push_condition_room_ctx()
@@ -5696,10 +5719,6 @@ mod tests {
     const ONE_WEEK: Duration = Duration::from_secs(86_400 * 7);
     const ONE_HOUR: Duration = Duration::from_secs(3_600);
 
-    fn retention_room_id() -> &'static ruma::RoomId {
-        room_id!("!a:b.c")
-    }
-
     async fn room_with_retention(
         server: &MatrixMockServer,
         client: &Client,
@@ -5708,8 +5727,8 @@ mod tests {
         server
             .sync_room(
                 client,
-                JoinedRoomBuilder::new(retention_room_id()).add_state_event(
-                    EventFactory::new().sender(user_id!("@alice:b.c")).event(content).state_key(""),
+                JoinedRoomBuilder::default().add_state_event(
+                    EventFactory::new().sender(User::Alice).event(content).state_key(""),
                 ),
             )
             .await
@@ -5719,7 +5738,7 @@ mod tests {
     async fn test_effective_retention_no_policy_anywhere() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room = server.sync_joined_room(&client, retention_room_id()).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         let _mock = server.mock_get_retention_configuration().ok_empty().mount_as_scoped().await;
 
@@ -5752,7 +5771,7 @@ mod tests {
     async fn test_effective_retention_without_refresh() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room = server.sync_joined_room(&client, retention_room_id()).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         // Nothing is cached and we can't refresh: no request is made, and there
         // is no effective retention policy.
@@ -5801,7 +5820,7 @@ mod tests {
     async fn test_effective_retention_server_default_only() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room = server.sync_joined_room(&client, retention_room_id()).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         let _mock = server
             .mock_get_retention_configuration()
@@ -5830,8 +5849,8 @@ mod tests {
 
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room = server.sync_joined_room(&client, retention_room_id()).await;
-        let f = EventFactory::new().sender(user_id!("@alice:b.c"));
+        let room = server.sync_default_joined_room(&client).await;
+        let f = EventFactory::new().sender(User::Alice);
 
         let stream = room.subscribe_to_effective_retention();
         let mut stream = pin!(stream);
@@ -5866,7 +5885,7 @@ mod tests {
         server
             .sync_room(
                 &client,
-                JoinedRoomBuilder::new(retention_room_id()).add_state_event(
+                JoinedRoomBuilder::default().add_state_event(
                     f.event(RoomRetentionEventContent::new().at_most(ONE_DAY).unwrap())
                         .state_key(""),
                 ),
@@ -5880,10 +5899,7 @@ mod tests {
 
         // A room info change unrelated to the retention doesn't yield anything.
         server
-            .sync_room(
-                &client,
-                JoinedRoomBuilder::new(retention_room_id()).add_state_event(f.room_name("Name")),
-            )
+            .sync_room(&client, JoinedRoomBuilder::default().add_state_event(f.room_name("Name")))
             .await;
 
         assert_pending!(stream);
@@ -5895,7 +5911,7 @@ mod tests {
                 .mock_get_retention_configuration()
                 .ok(
                     BTreeMap::from([(
-                        RoomIdOrAllRooms::RoomId(retention_room_id().to_owned()),
+                        RoomIdOrAllRooms::RoomId(TestRoom::Default.into()),
                         RoomRetentionEventContent::new().at_most(ONE_HOUR).unwrap(),
                     )]),
                     RetentionLimits::default(),
@@ -5934,7 +5950,7 @@ mod tests {
                         RoomRetentionEventContent::new().at_most(ONE_WEEK).unwrap(),
                     ),
                     (
-                        RoomIdOrAllRooms::RoomId(retention_room_id().to_owned()),
+                        RoomIdOrAllRooms::RoomId(TestRoom::Default.into()),
                         RoomRetentionEventContent::new().at_most(ONE_HOUR).unwrap(),
                     ),
                 ]),
@@ -6103,7 +6119,7 @@ mod tests {
             .on_builder(|builder| builder.request_config(RequestConfig::new().retry_limit(3)))
             .build()
             .await;
-        let room = server.sync_joined_room(&client, room_id!("!a:b.c")).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         server.mock_room_send_state().error500().expect(1).mount().await;
 

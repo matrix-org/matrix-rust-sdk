@@ -71,7 +71,7 @@ use ruma::{
             filter::{FilterDefinition, create_filter::v3::Request as FilterUploadRequest},
             knock::knock_room,
             media,
-            membership::{join_room_by_id, join_room_by_id_or_alias},
+            membership::{get_mutual_rooms, join_room_by_id, join_room_by_id_or_alias},
             presence::{get_presence, set_presence as set_presence_status},
             reporting::report_user,
             retention::get_retention_configuration,
@@ -113,7 +113,7 @@ use self::{
 use crate::client::global_profiles::GlobalProfileFetcher;
 use crate::{
     Account, AuthApi, AuthSession, Error, HttpError, Media, Pusher, RefreshTokenError, Result,
-    Room, SessionTokens, TransmissionProgress,
+    Room, SessionTokens,
     authentication::{
         AuthCtx, AuthData, ReloadSessionCallback, SaveSessionCallback, matrix::MatrixAuth,
         oauth::OAuth,
@@ -130,7 +130,7 @@ use crate::{
         EventHandler, EventHandlerContext, EventHandlerDropGuard, EventHandlerHandle,
         EventHandlerStore, ObservableEventHandler, SyncEvent,
     },
-    http_client::{HttpClient, SupportedAuthScheme, SupportedPathBuilder},
+    http_client::{HttpClient, RequestObserver, SupportedAuthScheme, SupportedPathBuilder},
     latest_events::LatestEvents,
     live_locations_observer::BeaconInfoUpdate,
     media::{MediaError, MediaFetcher},
@@ -2397,19 +2397,14 @@ impl Client {
         for<'a> <Request::PathBuilder as PathBuilder>::Input<'a>: SendOutsideWasm + SyncOutsideWasm,
         HttpError: From<FromHttpResponseError<Request::EndpointError>>,
     {
-        SendRequest {
-            client: self.clone(),
-            request,
-            config: None,
-            send_progress: Default::default(),
-        }
+        SendRequest { client: self.clone(), request, config: None, observer: Default::default() }
     }
 
     pub(crate) async fn send_inner<Request>(
         &self,
         request: Request,
         config: Option<RequestConfig>,
-        send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
     ) -> HttpResult<Request::IncomingResponse>
     where
         Request: OutgoingRequest + Debug,
@@ -2434,7 +2429,7 @@ impl Client {
                 homeserver,
                 access_token.as_deref(),
                 path_builder_input,
-                send_progress,
+                observer,
             )
             .await;
 
@@ -4320,6 +4315,34 @@ impl Client {
         Ok(self.send(request).await?)
     }
 
+    /// Gets the rooms the current user shares with another user.
+    ///
+    /// Sends a request to `/_matrix/client/v1/mutual_rooms`. The homeserver
+    /// may split the list into batches: pass the `next_batch` of a response as
+    /// `from` to get the next one.
+    ///
+    /// # Arguments
+    ///
+    /// - `user_id` - The ID of the other user.
+    /// - `from` - The `next_batch` token of a previous response, or `None` for
+    ///   the first batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails. If the homeserver supports
+    /// neither Matrix 1.19 nor the stable MSC2666 feature, it returns an error
+    /// without sending the request.
+    pub async fn get_mutual_rooms(
+        &self,
+        user_id: &UserId,
+        from: Option<&str>,
+    ) -> Result<get_mutual_rooms::v1::Response> {
+        let request = assign!(get_mutual_rooms::v1::Request::new(user_id.to_owned()), {
+            from: from.map(ToOwned::to_owned),
+        });
+        Ok(self.send(request).await?)
+    }
+
     /// Gets the `max_upload_size` value from the homeserver, getting either a
     /// cached value or with a `/_matrix/client/v1/media/config` request if it's
     /// missing.
@@ -4728,7 +4751,6 @@ pub(crate) mod tests {
     };
 
     use assert_matches::assert_matches;
-    use eyeball::SharedObservable;
     use futures_util::{FutureExt, StreamExt};
     use js_int::{UInt, uint};
     use matrix_sdk_base::{
@@ -4784,7 +4806,7 @@ pub(crate) mod tests {
 
     use super::Client;
     use crate::{
-        Error, Result, TransmissionProgress, assert_next_eq_with_timeout,
+        Error, Result, assert_next_eq_with_timeout,
         client::{caches::CachedValue, futures::SendMediaUploadRequest},
         config::{RequestConfig, SyncSettings},
         futures::SendRequest,
@@ -6291,7 +6313,7 @@ pub(crate) mod tests {
             client: client.clone(),
             request: upload_request,
             config: None,
-            send_progress: SharedObservable::new(TransmissionProgress::default()),
+            observer: Default::default(),
         };
         let media_request = SendMediaUploadRequest::new(request);
 

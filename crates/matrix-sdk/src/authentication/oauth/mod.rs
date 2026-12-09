@@ -395,28 +395,184 @@ impl OAuth {
     /// Check if the homeserver supports the [MSC4388] variant of the rendezvous
     /// server.
     ///
-    /// Returns `Ok(true)` if the rendezvous discovery endpoint returns a 200 OK
-    /// HTTP response, `Ok(false)` if the endpoint returns a 404 NOT_FOUND or
-    /// 403 FORBIDDEN HTTP response, otherwise an error is returned.
+    /// If the rendezvous discovery endpoint returns a 200 OK HTTP response,
+    /// returns the value of its `create_available` field, which says whether
+    /// we can create a rendezvous session. Returns `Ok(false)` if the endpoint
+    /// returns a 404 NOT_FOUND or 403 FORBIDDEN HTTP response or an
+    /// `M_UNRECOGNIZED` error code, otherwise an error is returned.
     ///
     /// [MSC4388]: https://github.com/matrix-org/matrix-spec-proposals/pull/4388
     #[cfg(feature = "unstable-msc4388")]
     pub async fn msc_4388_rendezvous_server_supported(&self) -> Result<bool, crate::HttpError> {
         use http::StatusCode;
-        use ruma::api::client::rendezvous::discover_rendezvous;
+        use ruma::api::{client::rendezvous::discover_rendezvous, error::ErrorKind};
 
         match self.client.send(discover_rendezvous::msc4388::Request::new()).await {
             Ok(response) => Ok(response.create_available),
             Err(e) => {
+                // A homeserver that doesn't implement the endpoint responds
+                // with a 404 or an `M_UNRECOGNIZED` error code, which some
+                // servers or reverse proxies send with another status code
+                // like 400 or 405. A 403 means that the homeserver doesn't let
+                // us use the endpoint, which isn't a failure to check either.
                 if e.as_client_api_error().is_some_and(|err| {
                     matches!(err.status_code, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
-                }) {
+                }) || matches!(e.client_api_error_kind(), Some(ErrorKind::Unrecognized))
+                {
                     Ok(false)
                 } else {
                     Err(e)
                 }
             }
         }
+    }
+
+    /// Check which modes of QR code login this client supports to log in.
+    ///
+    /// This is meant for a new client that isn't logged in yet. For an
+    /// existing client that wants to grant a login to a new client, use
+    /// [`OAuth::check_qr_grant_login_support()`] instead.
+    ///
+    /// Call this before offering to log in with a QR code, to only offer the
+    /// supported modes to the user.
+    ///
+    /// - Scanning a QR code is always supported, because the homeserver to log
+    ///   in with and the rendezvous server are provided by the other client. So
+    ///   this never returns [`QrCodeLoginSupport::Unsupported`].
+    /// - Generating a QR code is supported if the homeserver supports creating
+    ///   rendezvous sessions with either [MSC4388] (only with the
+    ///   `unstable-msc4388` feature) or [MSC4108]. The other client provides
+    ///   the homeserver to log in with, so this homeserver doesn't need to
+    ///   support the OAuth 2.0 API. In that case this returns
+    ///   [`QrCodeLoginSupport::ScanAndGenerate`], otherwise
+    ///   [`QrCodeLoginSupport::ScanOnly`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the support for the rendezvous server can't be
+    /// fetched from the homeserver, so that the caller can distinguish it from
+    /// the rendezvous server not being supported, and retry later.
+    ///
+    /// [MSC4108]: https://github.com/matrix-org/matrix-spec-proposals/pull/4108
+    /// [MSC4388]: https://github.com/matrix-org/matrix-spec-proposals/pull/4388
+    /// [`QrCodeLoginSupport::ScanAndGenerate`]: qrcode::QrCodeLoginSupport::ScanAndGenerate
+    /// [`QrCodeLoginSupport::ScanOnly`]: qrcode::QrCodeLoginSupport::ScanOnly
+    /// [`QrCodeLoginSupport::Unsupported`]: qrcode::QrCodeLoginSupport::Unsupported
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn check_qr_login_support(&self) -> Result<qrcode::QrCodeLoginSupport> {
+        Ok(self.qr_code_login_support_with_rendezvous_server().await?)
+    }
+
+    /// Check which modes of QR code login this client supports to grant a
+    /// login to a new client.
+    ///
+    /// This is meant for an existing client that is logged in. For a new
+    /// client that wants to log in, use
+    /// [`OAuth::check_qr_login_support()`] instead.
+    ///
+    /// Call this before offering to grant a login with a QR code, to only offer
+    /// the supported modes to the user. For example, this avoids the
+    /// [`QRCodeGrantLoginError::NoSupportedProtocols`] error when the
+    /// authorization server doesn't support the device authorization grant.
+    ///
+    /// This returns [`QrCodeLoginSupport::Unsupported`] unless this client is
+    /// logged in with the OAuth 2.0 API, and the authorization server supports
+    /// the device authorization grant. Otherwise:
+    ///
+    /// - Scanning a QR code is supported, because the rendezvous server is
+    ///   provided by the other client.
+    /// - Generating a QR code is supported if the homeserver supports creating
+    ///   rendezvous sessions with either [MSC4388] (only with the
+    ///   `unstable-msc4388` feature) or [MSC4108]. In that case this returns
+    ///   [`QrCodeLoginSupport::ScanAndGenerate`], otherwise
+    ///   [`QrCodeLoginSupport::ScanOnly`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the authorization server metadata or the support for
+    /// the rendezvous server can't be fetched, so that the caller can
+    /// distinguish it from the modes not being supported, and retry later.
+    ///
+    /// Granting a login also requires this device to have the private
+    /// cross-signing keys, to share them with the new client. This isn't
+    /// checked here, because it depends on the state of this device rather
+    /// than on what the servers support, and can change when this device is
+    /// verified. Use [`Encryption::cross_signing_status()`] to check it,
+    /// otherwise granting a login fails with
+    /// [`QRCodeGrantLoginError::MissingSecretsBackup`].
+    ///
+    /// [MSC4108]: https://github.com/matrix-org/matrix-spec-proposals/pull/4108
+    /// [MSC4388]: https://github.com/matrix-org/matrix-spec-proposals/pull/4388
+    /// [`Encryption::cross_signing_status()`]: crate::encryption::Encryption::cross_signing_status
+    /// [`QRCodeGrantLoginError::MissingSecretsBackup`]: qrcode::QRCodeGrantLoginError::MissingSecretsBackup
+    /// [`QRCodeGrantLoginError::NoSupportedProtocols`]: qrcode::QRCodeGrantLoginError::NoSupportedProtocols
+    /// [`QrCodeLoginSupport::ScanAndGenerate`]: qrcode::QrCodeLoginSupport::ScanAndGenerate
+    /// [`QrCodeLoginSupport::ScanOnly`]: qrcode::QrCodeLoginSupport::ScanOnly
+    /// [`QrCodeLoginSupport::Unsupported`]: qrcode::QrCodeLoginSupport::Unsupported
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn check_qr_grant_login_support(&self) -> Result<qrcode::QrCodeLoginSupport> {
+        use qrcode::QrCodeLoginSupport;
+
+        // We need to be logged in with the OAuth 2.0 API. The auth data alone
+        // isn't enough, because it is also set when the client is registered
+        // with the authorization server but doesn't have a session yet.
+        if self.data().is_none() || self.client.session_meta().is_none() {
+            return Ok(QrCodeLoginSupport::Unsupported);
+        }
+
+        // Fetch the authorization server metadata and check the support for the
+        // rendezvous server concurrently, since they are independent requests.
+        let (server_metadata, support) = futures_util::future::join(
+            self.cached_server_metadata(),
+            self.qr_code_login_support_with_rendezvous_server(),
+        )
+        .await;
+
+        // We need the authorization server to support the device authorization
+        // grant.
+        match server_metadata {
+            Ok(metadata) => {
+                if !supports_device_authorization_grant(&metadata) {
+                    return Ok(QrCodeLoginSupport::Unsupported);
+                }
+            }
+            Err(error) if error.is_not_supported() => {
+                return Ok(QrCodeLoginSupport::Unsupported);
+            }
+            Err(error) => return Err(OAuthError::from(error).into()),
+        }
+
+        Ok(support?)
+    }
+
+    /// Check which modes of QR code login are supported, once the
+    /// requirements that are specific to logging in or granting a login are
+    /// met.
+    ///
+    /// Scanning a QR code is always supported, because the rendezvous server
+    /// is provided by the other client. Generating a QR code is supported if
+    /// the homeserver supports creating rendezvous sessions.
+    ///
+    /// This matches the variant used when generating a QR code: [MSC4388] if
+    /// it's supported (only with the `unstable-msc4388` feature), otherwise
+    /// [MSC4108]. Like the generation path, if the MSC4388 support check fails
+    /// we only fall back to MSC4108 if it's supported, otherwise we return the
+    /// error rather than reporting that generating a QR code isn't supported.
+    ///
+    /// [MSC4108]: https://github.com/matrix-org/matrix-spec-proposals/pull/4108
+    /// [MSC4388]: https://github.com/matrix-org/matrix-spec-proposals/pull/4388
+    #[cfg(feature = "e2e-encryption")]
+    async fn qr_code_login_support_with_rendezvous_server(
+        &self,
+    ) -> Result<qrcode::QrCodeLoginSupport, crate::HttpError> {
+        let generate = qrcode::use_msc_4388_for_generated_qr_code(&self.client).await?
+            || self.client.unstable_features().await?.contains(&ruma::api::FeatureFlag::Msc4108);
+
+        Ok(if generate {
+            qrcode::QrCodeLoginSupport::ScanAndGenerate
+        } else {
+            qrcode::QrCodeLoginSupport::ScanOnly
+        })
     }
 
     /// Log in this device using a QR code.
@@ -1977,6 +2133,18 @@ struct AuthorizationError {
 
 fn hash_str(x: &str) -> String {
     hex::encode(sha2::Sha256::new().chain_update(x).finalize())
+}
+
+/// Whether the authorization server supports the device authorization grant.
+///
+/// It needs to advertise the grant type, and the endpoint that the new device
+/// uses to start the grant.
+#[cfg(feature = "e2e-encryption")]
+fn supports_device_authorization_grant(metadata: &AuthorizationServerMetadata) -> bool {
+    use ruma::api::client::discovery::get_authorization_server_metadata::v1::GrantType;
+
+    metadata.grant_types_supported.contains(&GrantType::DeviceCode)
+        && metadata.device_authorization_endpoint.is_some()
 }
 
 /// Data to register or restore a client.

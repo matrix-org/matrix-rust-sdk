@@ -27,8 +27,8 @@ pub enum DehydrationError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Store(#[from] matrix_sdk_crypto::CryptoStoreError),
-    #[error("The pickle key has an invalid length, expected 32 bytes, got {0}")]
-    PickleKeyLength(usize),
+    #[error(transparent)]
+    PickleKey(#[from] matrix_sdk_crypto::vodozemac::KeyError),
 }
 
 impl From<matrix_sdk_crypto::dehydrated_devices::DehydrationError> for DehydrationError {
@@ -43,8 +43,8 @@ impl From<matrix_sdk_crypto::dehydrated_devices::DehydrationError> for Dehydrati
                 Self::MissingSigningKey(e)
             }
             matrix_sdk_crypto::dehydrated_devices::DehydrationError::Store(e) => Self::Store(e),
-            matrix_sdk_crypto::dehydrated_devices::DehydrationError::PickleKeyLength(l) => {
-                Self::PickleKeyLength(l)
+            matrix_sdk_crypto::dehydrated_devices::DehydrationError::PickleKey(e) => {
+                Self::PickleKey(e)
             }
         }
     }
@@ -102,7 +102,7 @@ impl DehydratedDevices {
         Ok(ret)
     }
 
-    /// Get the cached dehydrated device pickle key if any.
+    /// Get the cached dehydration key if any.
     ///
     /// None if the key was not previously cached (via
     /// [`Self::save_dehydrated_device_pickle_key`]).
@@ -118,7 +118,7 @@ impl DehydratedDevices {
             .map(crate::DehydratedDeviceKey::from))
     }
 
-    /// Store the dehydrated device pickle key in the crypto store.
+    /// Store the dehydration key in the crypto store.
     ///
     /// This is useful if the client wants to periodically rotate dehydrated
     /// devices to avoid OTK exhaustion and accumulated to_device problems.
@@ -126,11 +126,11 @@ impl DehydratedDevices {
         &self,
         pickle_key: &crate::DehydratedDeviceKey,
     ) -> Result<(), CryptoStoreError> {
-        let pickle_key = InnerDehydratedDeviceKey::from_slice(&pickle_key.inner)?;
-        Ok(self.runtime.block_on(self.inner.save_dehydrated_device_pickle_key(&pickle_key))?)
+        let dehydration_key = InnerDehydratedDeviceKey::from_slice(&pickle_key.inner)?;
+        Ok(self.runtime.block_on(self.inner.save_dehydrated_device_pickle_key(&dehydration_key))?)
     }
 
-    /// Deletes the previously stored dehydrated device pickle key.
+    /// Deletes the previously stored dehydration key.
     pub fn delete_dehydrated_device_key(&self) -> Result<(), CryptoStoreError> {
         Ok(self.runtime.block_on(self.inner.delete_dehydrated_device_pickle_key())?)
     }
@@ -228,6 +228,8 @@ impl From<dehydrated_device::put_dehydrated_device::msc3814::Request>
 
 #[cfg(test)]
 mod tests {
+    use matrix_sdk_crypto::vodozemac::KeyError;
+
     use crate::{DehydratedDeviceKey, dehydrated_devices::DehydrationError};
 
     #[test]
@@ -245,13 +247,13 @@ mod tests {
     fn test_creating_dehydrated_key_failure() {
         let bytes = [0u8; 24];
 
-        let pickle_key = DehydratedDeviceKey::from_slice(&bytes);
+        let dehydration_key = DehydratedDeviceKey::from_slice(&bytes);
 
-        assert!(pickle_key.is_err());
+        assert!(dehydration_key.is_err());
 
-        match pickle_key {
-            Err(DehydrationError::PickleKeyLength(pickle_key_length)) => {
-                assert_eq!(bytes.len(), pickle_key_length);
+        match dehydration_key {
+            Err(DehydrationError::PickleKey(KeyError::InvalidKeyLength { length, .. })) => {
+                assert_eq!(bytes.len(), length);
             }
             _ => panic!("Should have failed!"),
         }

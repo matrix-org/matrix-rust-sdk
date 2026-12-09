@@ -1412,11 +1412,11 @@ macro_rules! cryptostore_integration_tests {
             }
 
             #[async_test]
-            async fn test_dehydration_pickle_key_saving() {
-                let (_account, store) = get_loaded_store("dehydration_pickle_key_saving").await;
+            async fn test_dehydration_key_saving() {
+                let (_account, store) = get_loaded_store("dehydration_key_saving").await;
 
                 let restored = store.load_dehydrated_device_pickle_key().await.unwrap();
-                assert!(restored.is_none(), "Initially no pickle key should be present");
+                assert!(restored.is_none(), "Initially no dehydration key should be present");
 
                 let dehydrated_device_pickle_key = Some(DehydratedDeviceKey::new());
                 let exported_base64 = dehydrated_device_pickle_key.clone().unwrap().to_base64();
@@ -1425,7 +1425,7 @@ macro_rules! cryptostore_integration_tests {
                 store.save_changes(changes).await.unwrap();
 
                 let restored = store.load_dehydrated_device_pickle_key().await.unwrap();
-                assert!(restored.is_some(), "We should be able to restore a pickle key");
+                assert!(restored.is_some(), "We should be able to restore a dehydration key");
                 assert_eq!(restored.unwrap().to_base64(), exported_base64);
 
                 // If None, should not clear the existing saved key
@@ -1433,14 +1433,14 @@ macro_rules! cryptostore_integration_tests {
                 store.save_changes(changes).await.unwrap();
 
                 let restored = store.load_dehydrated_device_pickle_key().await.unwrap();
-                assert!(restored.is_some(), "We should be able to restore a pickle key");
+                assert!(restored.is_some(), "We should be able to restore a dehydration key");
                 assert_eq!(restored.unwrap().to_base64(), exported_base64);
 
             }
 
              #[async_test]
-            async fn test_delete_dehydration_pickle_key() {
-                let (_account, store) = get_loaded_store("delete_dehydration_pickle_key").await;
+            async fn test_delete_dehydration_key() {
+                let (_account, store) = get_loaded_store("delete_dehydration_key").await;
 
                 let dehydrated_device_pickle_key = DehydratedDeviceKey::new();
 
@@ -1448,7 +1448,7 @@ macro_rules! cryptostore_integration_tests {
                 store.save_changes(changes).await.unwrap();
 
                 let restored = store.load_dehydrated_device_pickle_key().await.unwrap();
-                assert!(restored.is_some(), "We should be able to restore a pickle key");
+                assert!(restored.is_some(), "We should be able to restore a dehydration key");
 
                 store.delete_dehydrated_device_pickle_key().await.unwrap();
 
@@ -1631,7 +1631,11 @@ macro_rules! cryptostore_integration_tests_time {
         mod cryptostore_integration_tests_time {
             use std::time::Duration;
 
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            use gloo_timers::future::sleep;
             use matrix_sdk_test::async_test;
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            use tokio::time::sleep;
             use $crate::store::CryptoStore as _;
 
             use super::cryptostore_integration_tests::*;
@@ -1662,26 +1666,26 @@ macro_rules! cryptostore_integration_tests_time {
                 assert!(acquired5.is_none());
 
                 // That's a nice test we got here, go take a little nap.
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                sleep(Duration::from_millis(50)).await;
 
                 // Still too early.
                 let acquired55 = store.try_take_leased_lock(300, "key", "bob").await.unwrap();
                 assert!(acquired55.is_none()); // not acquired
 
                 // Ok you can take another nap then.
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                sleep(Duration::from_millis(250)).await;
 
                 // At some point, we do get the lock.
                 let acquired6 = store.try_take_leased_lock(0, "key", "bob").await.unwrap();
                 assert_eq!(acquired6, Some(2)); // new lock generation!
 
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(1)).await;
 
                 // The other gets it almost immediately too.
                 let acquired7 = store.try_take_leased_lock(0, "key", "alice").await.unwrap();
                 assert_eq!(acquired7, Some(3)); // new lock generation!
 
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(1)).await;
 
                 // But when we take a longer lease…
                 let acquired8 = store.try_take_leased_lock(300, "key", "bob").await.unwrap();

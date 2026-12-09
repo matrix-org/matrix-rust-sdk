@@ -18,17 +18,17 @@
 //! behalf while no live device is online. Senders can encrypt to it using the
 //! same Olm session establishment as for any other device. When a new device
 //! comes online it rehydrates: it pulls the private parts of the virtual
-//! device back down, decrypts them with a pickle key, drains the queued
+//! device back down, decrypts them with a dehydration key, drains the queued
 //! to-device events, and imports the room keys they carry.
 //!
 //! # Lifecycle
 //!
 //! 1. `is_supported`: cheap probe of the homeserver.
-//! 2. `create`: build a fresh dehydrated device and upload it. The pickle key
-//!    is supplied by the caller; storage and rotation of the pickle key are an
-//!    application concern.
-//! 3. `rehydrate`: pull the existing dehydrated device, decrypt with the pickle
-//!    key, absorb queued to-device events, and delete the device.
+//! 2. `create`: build a fresh dehydrated device and upload it. The dehydration
+//!    key is supplied by the caller; storage and rotation of the dehydration
+//!    key are an application concern.
+//! 3. `rehydrate`: pull the existing dehydrated device, decrypt with the
+//!    dehydration key, absorb queued to-device events, and delete the device.
 //! 4. `delete`: remove the current dehydrated device without rehydrating.
 //!
 //! # Example
@@ -36,7 +36,7 @@
 //! ```no_run
 //! # use matrix_sdk::Client;
 //! # use matrix_sdk_base::crypto::store::types::DehydratedDeviceKey;
-//! # async fn example(client: Client, pickle_key: DehydratedDeviceKey)
+//! # async fn example(client: Client, dehydration_key: DehydratedDeviceKey)
 //! # -> anyhow::Result<()> {
 //! let dehydrated = client.encryption().dehydrated_devices();
 //!
@@ -44,10 +44,10 @@
 //!     return Ok(());
 //! }
 //!
-//! // The pickle key comes from Secret Storage: only the key that encrypted
+//! // The dehydration key comes from Secret Storage: only the key that encrypted
 //! // the existing device can rehydrate it. `start` manages that round trip.
-//! dehydrated.rehydrate(&pickle_key).await?;
-//! dehydrated.create(None, &pickle_key).await?;
+//! dehydrated.rehydrate(&dehydration_key).await?;
+//! dehydrated.create(None, &dehydration_key).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -61,7 +61,7 @@ use futures_core::Stream;
 use matrix_sdk_base::crypto::{
     OlmError,
     dehydrated_devices::{DehydrationError, RehydratedDevice},
-    store::types::DehydratedDeviceKey,
+    store::types::{DEHYDRATION_KEY_SECRET_NAME, DehydratedDeviceKey},
     vodozemac::base64_decode,
 };
 use matrix_sdk_common::{
@@ -91,13 +91,6 @@ use crate::{
 
 /// The default display name uploaded for a freshly created dehydrated device.
 const DEFAULT_DEVICE_DISPLAY_NAME: &str = "Dehydrated device";
-
-/// The name used to store the dehydrated-device pickle key in Secret Storage.
-///
-/// MSC3814 reserves `m.dehydrated_device` for the stable name; this is the
-/// unstable equivalent the implementation will publish until the MSC
-/// stabilizes.
-const PICKLE_KEY_SECRET_NAME: &str = "org.matrix.msc3814";
 
 /// How often the rotation task started by [`DehydratedDevices::start`]
 /// re-creates the dehydrated device. Fixed at one week.
@@ -148,8 +141,8 @@ pub enum DehydratedDeviceError {
     #[error(transparent)]
     SecretStorage(#[from] crate::encryption::secret_storage::SecretStorageError),
 
-    /// The pickle key stored in Secret Storage was not valid base64.
-    #[error("the dehydrated-device pickle key in Secret Storage is not valid base64: {0}")]
+    /// The dehydration key stored in Secret Storage was not valid base64.
+    #[error("the dehydration key in Secret Storage is not valid base64: {0}")]
     PickleKeyDecode(#[from] vodozemac::Base64DecodeError),
 
     /// The client is not logged in; the Olm machine is not available.
@@ -157,9 +150,9 @@ pub enum DehydratedDeviceError {
     NotLoggedIn,
 }
 
-/// Return a [`SecretName`] for the dehydrated-device pickle key entry.
-fn pickle_key_secret_name() -> SecretName {
-    SecretName::from(PICKLE_KEY_SECRET_NAME)
+/// Return a [`SecretName`] for the dehydration key entry.
+fn dehydration_key_secret_name() -> SecretName {
+    SecretName::from(DEHYDRATION_KEY_SECRET_NAME)
 }
 
 /// Lifecycle events emitted by [`DehydratedDevices`].
@@ -185,7 +178,7 @@ pub enum DehydratedDeviceEvent {
     },
     /// The dehydrated device currently on the server was deleted.
     Deleted,
-    /// A pickle key was cached in the local crypto store.
+    /// A dehydration key was cached in the local crypto store.
     KeyCached,
     /// Rehydration of a dehydrated device began.
     RehydrationStarted {
@@ -323,17 +316,17 @@ impl DehydratedDevices {
 
     /// Create a fresh dehydrated device and upload it to the homeserver.
     ///
-    /// The pickle key is used by [vodozemac] to encrypt the private parts of
-    /// the device. The application is responsible for safely storing the pickle
-    /// key (typically in Secret Storage so future sessions can rehydrate the
-    /// device).
+    /// The dehydration key is used by [vodozemac] to encrypt the private parts
+    /// of the device. The application is responsible for safely storing the
+    /// dehydration key (typically in Secret Storage so future sessions can
+    /// rehydrate the device).
     ///
     /// # Arguments
     ///
     /// - `display_name` - Optional human-readable name uploaded as the
     ///   dehydrated device's `initial_device_display_name`. Defaults to
     ///   `"Dehydrated device"`.
-    /// - `pickle_key` - 32-byte key used to encrypt the dehydrated device.
+    /// - `dehydration_key` - 32-byte key used to encrypt the dehydrated device.
     ///
     /// # Example
     ///
@@ -341,11 +334,11 @@ impl DehydratedDevices {
     /// # use matrix_sdk::Client;
     /// # use matrix_sdk_base::crypto::store::types::DehydratedDeviceKey;
     /// # async fn example(client: Client) -> anyhow::Result<()> {
-    /// let pickle_key = DehydratedDeviceKey::new();
+    /// let dehydration_key = DehydratedDeviceKey::new();
     /// let device_id = client
     ///     .encryption()
     ///     .dehydrated_devices()
-    ///     .create(Some("Offline catcher"), &pickle_key)
+    ///     .create(Some("Offline catcher"), &dehydration_key)
     ///     .await?;
     /// println!("Uploaded dehydrated device {device_id}");
     /// # Ok(()) }
@@ -356,7 +349,7 @@ impl DehydratedDevices {
     pub async fn create(
         &self,
         display_name: Option<&str>,
-        pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
     ) -> Result<OwnedDeviceId, DehydratedDeviceError> {
         let olm = self.client.olm_machine().await;
         let machine = olm.as_ref().ok_or(DehydratedDeviceError::NotLoggedIn)?;
@@ -366,7 +359,7 @@ impl DehydratedDevices {
 
         let display_name = display_name.unwrap_or(DEFAULT_DEVICE_DISPLAY_NAME);
         let request =
-            dehydrated_device.keys_for_upload(display_name.to_owned(), pickle_key).await?;
+            dehydrated_device.keys_for_upload(display_name.to_owned(), dehydration_key).await?;
         let device_id = request.device_id.clone();
         self.emit(DehydratedDeviceEvent::Created { device_id: device_id.clone() });
 
@@ -381,9 +374,9 @@ impl DehydratedDevices {
 
     /// Rehydrate the dehydrated device currently on the server, if any.
     ///
-    /// Downloads the dehydrated device, decrypts it with `pickle_key`, drains
-    /// all queued to-device events to import their room keys, and finally
-    /// deletes the device from the server.
+    /// Downloads the dehydrated device, decrypts it with `dehydration_key`,
+    /// drains all queued to-device events to import their room keys, and
+    /// finally deletes the device from the server.
     ///
     /// Returns `Ok(false)` if the server reports no dehydrated device
     /// (`M_NOT_FOUND`) or does not implement the endpoint (`M_UNRECOGNIZED`).
@@ -400,10 +393,10 @@ impl DehydratedDevices {
     /// ```no_run
     /// # use matrix_sdk::Client;
     /// # use matrix_sdk_base::crypto::store::types::DehydratedDeviceKey;
-    /// # async fn example(client: Client, pickle_key: DehydratedDeviceKey)
+    /// # async fn example(client: Client, dehydration_key: DehydratedDeviceKey)
     /// # -> anyhow::Result<()> {
     /// let rehydrated =
-    ///     client.encryption().dehydrated_devices().rehydrate(&pickle_key).await?;
+    ///     client.encryption().dehydrated_devices().rehydrate(&dehydration_key).await?;
     /// if rehydrated {
     ///     println!("Caught up on offline room keys");
     /// }
@@ -412,7 +405,7 @@ impl DehydratedDevices {
     #[instrument(skip_all)]
     pub async fn rehydrate(
         &self,
-        pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
     ) -> Result<bool, DehydratedDeviceError> {
         let Some(downloaded) = self.download_device().await? else { return Ok(false) };
         info!(device_id = ?downloaded.device_id, "Dehydrated device found");
@@ -436,7 +429,7 @@ impl DehydratedDevices {
             device_id: downloaded.device_id.clone(),
         });
 
-        let rehydrated = self.rehydrate_device(&downloaded, pickle_key).await?;
+        let rehydrated = self.rehydrate_device(&downloaded, dehydration_key).await?;
         let drained = self.absorb_events(&downloaded.device_id, &rehydrated).await?;
 
         // The server keeps undelivered events queued until the device is
@@ -464,24 +457,24 @@ impl DehydratedDevices {
         Ok(true)
     }
 
-    /// Cache the pickle key in the local crypto store.
+    /// Cache the dehydration key in the local crypto store.
     ///
     /// Subsequent rehydration attempts can then resolve the key from the cache
     /// without an account-data round-trip.
     #[instrument(skip_all)]
     pub(crate) async fn cache_key(
         &self,
-        pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
     ) -> Result<(), DehydratedDeviceError> {
         let olm = self.client.olm_machine().await;
         let machine = olm.as_ref().ok_or(DehydratedDeviceError::NotLoggedIn)?;
 
-        machine.dehydrated_devices().save_dehydrated_device_pickle_key(pickle_key).await?;
+        machine.dehydrated_devices().save_dehydrated_device_pickle_key(dehydration_key).await?;
         self.emit(DehydratedDeviceEvent::KeyCached);
         Ok(())
     }
 
-    /// Return the pickle key currently cached in the local crypto store.
+    /// Return the dehydration key currently cached in the local crypto store.
     ///
     /// `Ok(None)` if no key has been cached. The returned key matches the last
     /// value persisted via [`cache_key`](Self::cache_key) or
@@ -508,7 +501,8 @@ impl DehydratedDevices {
         Ok(machine.store().get_value(LAST_UPLOADED_DEVICE_ID_KEY).await?)
     }
 
-    /// Return whether the pickle key is stored in the given Secret Storage.
+    /// Return whether the dehydration key is stored in the given Secret
+    /// Storage.
     ///
     /// The key is looked up by the account-data event type `org.matrix.msc3814`
     /// (the unstable name reserved by MSC3814).
@@ -528,10 +522,10 @@ impl DehydratedDevices {
         &self,
         secret_store: &SecretStore,
     ) -> Result<bool, DehydratedDeviceError> {
-        Ok(secret_store.get_secret(pickle_key_secret_name()).await?.is_some())
+        Ok(secret_store.get_secret(dehydration_key_secret_name()).await?.is_some())
     }
 
-    /// Generate a new random pickle key, persist it in Secret Storage, and
+    /// Generate a new random dehydration key, persist it in Secret Storage, and
     /// cache it in the local crypto store.
     ///
     /// The previous key (if any) is overwritten in both places. Any dehydrated
@@ -555,12 +549,12 @@ impl DehydratedDevices {
         secret_store: &SecretStore,
     ) -> Result<DehydratedDeviceKey, DehydratedDeviceError> {
         let key = DehydratedDeviceKey::new();
-        secret_store.put_secret(pickle_key_secret_name(), &key.to_base64()).await?;
+        secret_store.put_secret(dehydration_key_secret_name(), &key.to_base64()).await?;
         self.cache_key(&key).await?;
         Ok(key)
     }
 
-    /// Resolve the pickle key.
+    /// Resolve the dehydration key.
     ///
     /// Looks for the key in this order:
     ///
@@ -582,7 +576,7 @@ impl DehydratedDevices {
             return Ok(Some(cached));
         }
 
-        let Some(base64) = secret_store.get_secret(pickle_key_secret_name()).await? else {
+        let Some(base64) = secret_store.get_secret(dehydration_key_secret_name()).await? else {
             return if create_if_missing {
                 Ok(Some(self.reset_key(secret_store).await?))
             } else {
@@ -611,23 +605,23 @@ impl DehydratedDevices {
     /// Awaiting the future performs the following steps:
     ///
     /// 1. If [`StartDehydration::only_if_key_cached`] was set, return early
-    ///    when no pickle key is cached locally.
+    ///    when no dehydration key is cached locally.
     /// 2. Stop any previously scheduled rotation.
     /// 3. Unless [`StartDehydration::skip_rehydration`] was set, attempt to
     ///    rehydrate the existing dehydrated device. Failures are logged and
     ///    emitted as [`DehydratedDeviceEvent::RehydrationError`] but do not
     ///    abort the start.
     /// 4. If [`StartDehydration::create_new_key`] was set and the rehydration
-    ///    step succeeded (or was skipped), replace the pickle key in Secret
-    ///    Storage with a fresh random one. A failed rehydration suppresses the
-    ///    reset so the stored key can still recover the existing dehydrated
-    ///    device on another client.
+    ///    step succeeded (or was skipped), replace the dehydration key in
+    ///    Secret Storage with a fresh random one. A failed rehydration
+    ///    suppresses the reset so the stored key can still recover the existing
+    ///    dehydrated device on another client.
     /// 5. Create a new dehydrated device now and schedule rotation once a week.
     ///
-    /// The rotation task resolves the pickle key from the local crypto store on
-    /// each tick. The local cache is the only key source available to the task
-    /// because reopening Secret Storage requires the recovery key, which is not
-    /// retained. Per-tick failures emit
+    /// The rotation task resolves the dehydration key from the local crypto
+    /// store on each tick. The local cache is the only key source available
+    /// to the task because reopening Secret Storage requires the recovery
+    /// key, which is not retained. Per-tick failures emit
     /// [`DehydratedDeviceEvent::RotationError`] without aborting the schedule.
     ///
     /// # Example
@@ -687,21 +681,21 @@ impl DehydratedDevices {
         Ok(())
     }
 
-    /// One iteration of the rotation timer: resolve the cached pickle key and
-    /// upload a fresh dehydrated device, emitting a
+    /// One iteration of the rotation timer: resolve the cached dehydration key
+    /// and upload a fresh dehydrated device, emitting a
     /// [`DehydratedDeviceEvent::RotationError`] on failure.
     async fn rotate_tick(&self) {
         let key = match self.cached_key().await {
             Ok(Some(key)) => key,
             Ok(None) => {
-                let msg = "no cached pickle key for dehydrated-device rotation".to_owned();
+                let msg = "no cached dehydration key for dehydrated-device rotation".to_owned();
                 warn!("{msg}; skipping this rotation");
                 self.emit(DehydratedDeviceEvent::RotationError { error: msg });
                 return;
             }
             Err(e) => {
                 let msg = e.to_string();
-                warn!(error = %e, "Failed to load cached pickle key for rotation");
+                warn!(error = %e, "Failed to load cached dehydration key for rotation");
                 self.emit(DehydratedDeviceEvent::RotationError { error: msg });
                 return;
             }
@@ -774,14 +768,14 @@ impl DehydratedDevices {
     async fn rehydrate_device(
         &self,
         downloaded: &DownloadedDevice,
-        pickle_key: &DehydratedDeviceKey,
+        dehydration_key: &DehydratedDeviceKey,
     ) -> Result<RehydratedDevice, DehydratedDeviceError> {
         let olm = self.client.olm_machine().await;
         let machine = olm.as_ref().ok_or(DehydratedDeviceError::NotLoggedIn)?;
 
         Ok(machine
             .dehydrated_devices()
-            .rehydrate(pickle_key, &downloaded.device_id, downloaded.device_data.clone())
+            .rehydrate(dehydration_key, &downloaded.device_id, downloaded.device_data.clone())
             .await?)
     }
 
@@ -883,7 +877,7 @@ impl<'a> StartDehydration<'a> {
         }
     }
 
-    /// Generate a fresh random pickle key on start, replacing any existing
+    /// Generate a fresh random dehydration key on start, replacing any existing
     /// entry in Secret Storage and the local cache.
     ///
     /// The reset is suppressed if a rehydration attempt in the same start
@@ -903,7 +897,7 @@ impl<'a> StartDehydration<'a> {
         self
     }
 
-    /// Do nothing unless a pickle key is already cached locally.
+    /// Do nothing unless a dehydration key is already cached locally.
     ///
     /// Useful for an opportunistic start on a freshly opened client without
     /// forcing a Secret Storage unlock.
@@ -946,13 +940,14 @@ impl<'a> IntoFuture for StartDehydration<'a> {
             }
 
             // Refuse to clobber Secret Storage after a failed rehydration: the
-            // stored pickle key is the only one that can decrypt the existing
-            // dehydrated device, and overwriting it would discard that recovery
-            // chance for every other client signed in to this account.
+            // stored dehydration key is the only one that can decrypt the
+            // existing dehydrated device, and overwriting it would
+            // discard that recovery chance for every other client
+            // signed in to this account.
             if create_new_key {
                 if rehydrate_failed {
                     warn!(
-                        "Skipping pickle-key reset after failed rehydration to preserve the chance of recovering the existing dehydrated device on another client"
+                        "Skipping dehydration-key reset after failed rehydration to preserve the chance of recovering the existing dehydrated device on another client"
                     );
                 } else {
                     devices.reset_key(secret_store).await?;

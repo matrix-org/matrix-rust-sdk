@@ -78,6 +78,7 @@ impl RustRawX509Signer {
         certificate_chain_pem: &str,
         private_key_pem: &str,
     ) -> Result<Self, RustX509SignError> {
+        #[allow(deprecated)]
         let provider = ring::default_provider();
 
         let private_key = PrivateKeyDer::from_pem_slice(private_key_pem.as_bytes())

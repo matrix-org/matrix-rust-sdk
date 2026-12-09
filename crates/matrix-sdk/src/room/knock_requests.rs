@@ -107,10 +107,8 @@ impl KnockRequestMemberInfo {
 // The http mocking library is not supported for wasm32
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
-    use ruma::{
-        EventId, event_id, events::room::member::MembershipState, owned_user_id, room_id, user_id,
-    };
+    use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
+    use ruma::{EventId, event_id, events::room::member::MembershipState};
 
     use crate::{
         Room,
@@ -122,14 +120,13 @@ mod tests {
     async fn test_mark_as_seen() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
         let event_id = event_id!("$a:b.c");
-        let user_id = user_id!("@alice:b.c");
+        let user_id = User::Alice;
 
-        let f = EventFactory::new().room(room_id);
-        let joined_room_builder = JoinedRoomBuilder::new(room_id).add_state_bulk(vec![
-            f.member(user_id).membership(MembershipState::Knock).event_id(event_id).into(),
-        ]);
+        let f = EventFactory::new();
+        let joined_room_builder = JoinedRoomBuilder::default().add_state_event(
+            f.member(user_id).membership(MembershipState::Knock).event_id(event_id),
+        );
         let room = server.sync_room(&client, joined_room_builder).await;
 
         let knock_request = make_knock_request(&room, Some(event_id));
@@ -143,7 +140,7 @@ mod tests {
         assert_eq!(seen_ids.len(), 1);
         assert_eq!(
             seen_ids.into_iter().next().expect("Couldn't load next item"),
-            (event_id.to_owned(), user_id.to_owned())
+            (event_id.to_owned(), user_id.into())
         );
     }
 
@@ -151,9 +148,8 @@ mod tests {
     async fn test_accept() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
 
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         let knock_request = make_knock_request(&room, None);
 
@@ -168,9 +164,8 @@ mod tests {
     async fn test_decline() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
 
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         let knock_request = make_knock_request(&room, None);
 
@@ -185,9 +180,8 @@ mod tests {
     async fn test_decline_and_ban() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room_id = room_id!("!a:b.c");
 
-        let room = server.sync_joined_room(&client, room_id).await;
+        let room = server.sync_default_joined_room(&client).await;
 
         let knock_request = make_knock_request(&room, None);
 
@@ -207,7 +201,7 @@ mod tests {
             event_id.unwrap_or(event_id!("$a:b.c")),
             None,
             KnockRequestMemberInfo {
-                user_id: owned_user_id!("@alice:b.c"),
+                user_id: User::Alice.into(),
                 display_name: None,
                 avatar_url: None,
                 reason: None,

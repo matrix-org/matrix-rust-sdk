@@ -127,7 +127,8 @@ mod keys {
     /// with SSSS.
     pub const RECOVERY_KEY_V1: &str = "recovery_key_v1";
 
-    /// Indexeddb key for the dehydrated device pickle key.
+    /// Indexeddb key for the dehydrated device pickle key, also known as the
+    /// dehydration key. The value is persisted, so it keeps the old name.
     pub const DEHYDRATION_PICKLE_KEY: &str = "dehydration_pickle_key";
 }
 
@@ -578,7 +579,7 @@ impl IndexeddbCryptoStore {
 
         let decryption_key_pickle = &changes.backup_decryption_key;
         let backup_version = &changes.backup_version;
-        let dehydration_pickle_key = &changes.dehydrated_device_pickle_key;
+        let dehydration_key = &changes.dehydrated_device_pickle_key;
 
         let mut core = indexeddb_changes.get(keys::CORE);
         if let Some(next_batch) = &changes.next_batch_token {
@@ -595,7 +596,7 @@ impl IndexeddbCryptoStore {
             );
         }
 
-        if let Some(i) = &dehydration_pickle_key {
+        if let Some(i) = &dehydration_key {
             core.put(
                 JsValue::from_str(keys::DEHYDRATION_PICKLE_KEY),
                 self.serializer.serialize_value(i)?,
@@ -1706,7 +1707,6 @@ impl_crypto_store! {
         key: &str,
         holder: &str,
     ) -> Result<Option<CrossProcessLockGeneration>> {
-        // As of 2023-06-23, the code below hasn't been tested yet.
         let key = JsValue::from_str(key);
         let txn = self
             .inner
@@ -1762,6 +1762,8 @@ impl_crypto_store! {
 
         Ok(if let Some(lease) = lease {
             object_store.put(&self.serializer.serialize_value(&lease)?).with_key(key).build()?;
+
+            txn.commit().await?;
 
             Some(lease.generation)
         } else {
@@ -2296,7 +2298,7 @@ mod tests {
 #[cfg(all(test, target_family = "wasm"))]
 mod encrypted_tests {
     use matrix_sdk_crypto::{
-        cryptostore_integration_tests,
+        cryptostore_integration_tests, cryptostore_integration_tests_time,
         olm::Account,
         store::{CryptoStore, types::PendingChanges},
         vodozemac::base64_encode,
@@ -2323,6 +2325,7 @@ mod encrypted_tests {
             .expect("Can't create a passphrase protected store")
     }
     cryptostore_integration_tests!();
+    cryptostore_integration_tests_time!();
 
     /// Test that we can migrate a store created with a passphrase, to being
     /// encrypted with a key instead.

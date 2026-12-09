@@ -24,18 +24,17 @@ use matrix_sdk_base::event_cache::{
     store::{EventCacheStore, MemoryStore},
 };
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
-use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
+use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory};
 use ruma::{
     EventId, event_id,
     events::{
-        AnySyncMessageLikeEvent, AnySyncTimelineEvent, AnyTimelineEvent, TimelineEventType,
+        AnySyncMessageLikeEvent, AnySyncTimelineEvent, TimelineEventType,
         room::message::{RoomMessageEventContent, RoomMessageEventContentWithoutRelation},
     },
-    room_id,
     room_version_rules::RedactionRules,
     serde::Raw,
-    user_id,
 };
+use serde_json::json;
 use strass::assert_let;
 use tokio::{spawn, sync::broadcast, task::yield_now, time::sleep};
 
@@ -54,20 +53,20 @@ async fn test_event_cache_receives_events() {
     let client = server.client_builder().build().await;
 
     // If I sync and get informed I've joined The Room, but with no events,
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
     server.sync_joined_room(&client, room_id).await;
 
     // If I create a room event subscriber,
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (events, mut subscriber) = room_event_cache.subscribe().await.unwrap();
 
     // Then at first it's empty, and the subscriber doesn't yield anything.
     assert!(events.is_empty());
     assert!(subscriber.is_empty());
 
-    let f = EventFactory::new().sender(user_id!("@dexter:lab.org"));
+    let f = EventFactory::new().sender(User::Default);
 
     // And after a sync, yielding updates to two rooms,
     server
@@ -77,7 +76,7 @@ async fn test_event_cache_receives_events() {
                 JoinedRoomBuilder::new(room_id).add_timeline_event(f.text_msg("bonjour monde")),
             );
             sync_builder.add_joined_room(
-                JoinedRoomBuilder::new(room_id!("!parallel:universe.uk"))
+                JoinedRoomBuilder::new(TestRoom::Other)
                     .add_timeline_event(f.text_msg("hi i'm learning French")),
             );
         })
@@ -104,11 +103,11 @@ async fn test_ignored_unignored() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
-    let other_room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Default;
+    let other_room_id = TestRoom::Other;
 
-    let dexter = user_id!("@dexter:lab.org");
-    let ivan = user_id!("@ivan:lab.ch");
+    let alice = User::Alice;
+    let bob = User::Bob;
     let f = EventFactory::new();
 
     // Given two known rooms with initial items,
@@ -116,8 +115,8 @@ async fn test_ignored_unignored() {
         .sync_room(
             &client,
             JoinedRoomBuilder::new(room_id).add_timeline_bulk(vec![
-                f.text_msg("hey there").sender(dexter).into_raw_sync(),
-                f.text_msg("hoy!").sender(ivan).into_raw_sync(),
+                f.text_msg("hey there").sender(alice).into_raw_sync(),
+                f.text_msg("hoy!").sender(bob).into_raw_sync(),
             ]),
         )
         .await;
@@ -126,13 +125,13 @@ async fn test_ignored_unignored() {
         .sync_room(
             &client,
             JoinedRoomBuilder::new(other_room_id)
-                .add_timeline_bulk(vec![f.text_msg("demat!").sender(ivan).into_raw_sync()]),
+                .add_timeline_bulk(vec![f.text_msg("demat!").sender(bob).into_raw_sync()]),
         )
         .await;
 
     // And subscribe to the room,
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
     // Then at first it contains the two initial events.
@@ -144,7 +143,7 @@ async fn test_ignored_unignored() {
     server
         .mock_sync()
         .ok_and_run(&client, |sync_builder| {
-            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+            sync_builder.add_global_account_data(f.ignored_user_list([alice.into()]));
         })
         .await;
 
@@ -154,7 +153,7 @@ async fn test_ignored_unignored() {
         .ok_and_run(&client, |sync_builder| {
             sync_builder.add_joined_room(
                 JoinedRoomBuilder::new(room_id)
-                    .add_timeline_event(f.text_msg("i don't like this dexter").sender(ivan)),
+                    .add_timeline_event(f.text_msg("i don't like this dexter").sender(bob)),
             );
         })
         .await;
@@ -185,7 +184,7 @@ async fn test_ignored_unignored() {
     // The other room has been cleared too.
     {
         let (room_event_cache, _drop_handles) =
-            client.event_cache().unwrap().room(other_room_id).await.unwrap();
+            client.event_cache().unwrap().room(other_room_id.into()).await.unwrap();
         let events = room_event_cache.events().await.unwrap();
         assert!(events.is_empty());
     }
@@ -218,8 +217,8 @@ async fn test_backpaginate_once() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // If I sync and get informed I've joined The Room, and get a previous batch
     // token,
@@ -236,7 +235,7 @@ async fn test_backpaginate_once() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -306,9 +305,9 @@ async fn test_backpaginate_many_times_with_many_iterations() {
 
     // If I sync and get informed I've joined The Room, and get a previous batch
     // token,
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server
         .sync_room(
@@ -323,7 +322,7 @@ async fn test_backpaginate_many_times_with_many_iterations() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -426,9 +425,9 @@ async fn test_backpaginate_many_times_with_one_iteration() {
 
     // If I sync and get informed I've joined The Room, and get a previous batch
     // token,
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server
         .sync_room(
@@ -443,7 +442,7 @@ async fn test_backpaginate_many_times_with_one_iteration() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -543,9 +542,9 @@ async fn test_reset_while_backpaginating() {
 
     // If I sync and get informed I've joined The Room, and get a previous batch
     // token,
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server
         .sync_room(
@@ -560,7 +559,7 @@ async fn test_reset_while_backpaginating() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -670,12 +669,12 @@ async fn test_backpaginating_without_token() {
 
     // If I sync and get informed I've joined The Room, without a previous batch
     // token,
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     server.sync_joined_room(&client, room_id).await;
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -724,12 +723,12 @@ async fn test_limited_timeline_resets_pagination() {
 
     // If I sync and get informed I've joined The Room, without a previous batch
     // token,
-    let room_id = room_id!("!omelette:fromage.fr");
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     server.sync_joined_room(&client, room_id).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -808,13 +807,13 @@ async fn test_limited_timeline_with_storage() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Default;
     server.sync_joined_room(&client, room_id).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // First sync: get a message.
     server
@@ -873,15 +872,15 @@ async fn test_backpaginate_with_no_initial_events() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Start with an empty room.
     server.sync_joined_room(&client, room_id).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     // The first back-pagination will return these two events.
     //
@@ -967,9 +966,9 @@ async fn test_backpaginate_replace_empty_gap() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Start with a room with an event, limited timeline and prev-batch token.
     server
@@ -983,7 +982,7 @@ async fn test_backpaginate_replace_empty_gap() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
     wait_for_initial_events(events, &mut stream).await;
@@ -1027,9 +1026,9 @@ async fn test_no_gap_stored_after_deduplicated_sync() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     let initial_events = vec![
         f.text_msg("hello").event_id(event_id!("$1")).into_raw_sync(),
@@ -1050,7 +1049,7 @@ async fn test_no_gap_stored_after_deduplicated_sync() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -1130,9 +1129,9 @@ async fn test_no_gap_stored_after_deduplicated_backpagination() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Start with a room with a single event, limited timeline and prev-batch
     // token.
@@ -1147,7 +1146,7 @@ async fn test_no_gap_stored_after_deduplicated_backpagination() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -1255,9 +1254,9 @@ async fn test_dont_delete_gap_that_wasnt_inserted() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Start with a room with a single event, limited timeline and prev-batch
     // token.
@@ -1272,7 +1271,7 @@ async fn test_dont_delete_gap_that_wasnt_inserted() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
     if events.is_empty() {
@@ -1329,9 +1328,9 @@ async fn test_apply_redaction_when_redaction_comes_later() {
         .build()
         .await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Start with a room with one event.
     server
@@ -1344,7 +1343,7 @@ async fn test_apply_redaction_when_redaction_comes_later() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     // Wait for the event.
     let (events, mut subscriber) = room_event_cache.subscribe().await.unwrap();
@@ -1405,7 +1404,7 @@ async fn test_apply_redaction_when_redaction_comes_later() {
         .on_builder(|builder| builder.store_config(store_config))
         .build()
         .await;
-    let (cache, _drop_handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+    let (cache, _drop_handles) = client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let events = cache.events().await.unwrap();
 
@@ -1425,7 +1424,7 @@ async fn test_apply_redaction_when_redaction_comes_later() {
 
 #[async_test]
 async fn test_apply_redaction_on_an_in_store_event() {
-    let room_id = room_id!("!foo:bar.baz");
+    let room_id = TestRoom::Default;
     let event_factory = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Set up the event cache store.
@@ -1437,7 +1436,7 @@ async fn test_apply_redaction_on_an_in_store_event() {
     // 2. a chunk of 1 item, the chunk that is going to be loaded.
     event_cache_store
         .handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 // chunk #1
                 Update::NewItemsChunk { previous: None, new: ChunkIdentifier::new(0), next: None },
@@ -1482,7 +1481,7 @@ async fn test_apply_redaction_on_an_in_store_event() {
 
     server.sync_joined_room(&client, room_id).await;
     let (room_event_cache, _room_event_cache_drop_handle) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (initial_updates, mut updates_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -1567,13 +1566,13 @@ async fn test_apply_redaction_when_redacted_and_redaction_are_in_same_sync() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
     server.sync_joined_room(&client, room_id).await;
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (_events, mut subscriber) = room_event_cache.subscribe().await.unwrap();
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Now include a sync with both the original event *and* the redacted one.
     server
@@ -1629,7 +1628,7 @@ async fn test_apply_redaction_when_redacted_and_redaction_are_in_same_sync() {
 
 #[async_test]
 async fn test_lazy_loading() {
-    let room_id = room_id!("!foo:bar.baz");
+    let room_id = TestRoom::Default;
     let event_factory = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Set up the event cache store.
@@ -1643,7 +1642,7 @@ async fn test_lazy_loading() {
     // 1. a chunk of 6 items
     event_cache_store
         .handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 // chunk #1
                 Update::NewItemsChunk { previous: None, new: ChunkIdentifier::new(0), next: None },
@@ -1723,7 +1722,7 @@ async fn test_lazy_loading() {
 
     server.sync_joined_room(&client, room_id).await;
     let (room_event_cache, _room_event_cache_drop_handle) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (initial_updates, mut updates_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -2002,7 +2001,7 @@ async fn test_lazy_loading() {
 
 #[async_test]
 async fn test_deduplication() {
-    let room_id = room_id!("!foo:bar.baz");
+    let room_id = TestRoom::Default;
     let event_factory = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Set up the event cache store.
@@ -2013,7 +2012,7 @@ async fn test_deduplication() {
     // 1. a chunk of 3 items
     event_cache_store
         .handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 // chunk #0
                 Update::NewItemsChunk { previous: None, new: ChunkIdentifier::new(0), next: None },
@@ -2068,7 +2067,7 @@ async fn test_deduplication() {
 
     mock_server.sync_joined_room(&client, room_id).await;
     let (room_event_cache, _room_event_cache_drop_handle) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (initial_updates, mut updates_stream) = room_event_cache.subscribe().await.unwrap();
 
@@ -2176,8 +2175,9 @@ async fn test_deduplication() {
 
 #[async_test]
 async fn test_deduplication_after_event_without_event_type() {
-    let room_id = room_id!("!foo:bar.baz");
-    let event_factory = EventFactory::new().room(room_id).sender(User::Alice);
+    let room_id = TestRoom::Default;
+    let sender = User::Alice;
+    let event_factory = EventFactory::new().room(room_id).sender(sender);
 
     let event_cache_store = Arc::new(MemoryStore::new());
 
@@ -2209,7 +2209,7 @@ async fn test_deduplication_after_event_without_event_type() {
         .await;
 
     let (room_event_cache, _room_event_cache_drop_handle) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     // An event with an ID, but no event type. The stores never persist such an
     // event, so it must not reach the in-memory linked chunk either, otherwise
@@ -2217,17 +2217,15 @@ async fn test_deduplication_after_event_without_event_type() {
     //
     // Note: it's received via a back-pagination, since a sync containing it
     // would fail in the event handlers.
-    let event_without_event_type = Raw::<AnyTimelineEvent>::from_json_string(
-        r#"{
-            "event_id": "$no_type",
-            "room_id": "!foo:bar.baz",
-            "sender": "@alice:example.org",
-            "origin_server_ts": 0,
-            "content": {}
-        }"#
-        .to_owned(),
-    )
-    .unwrap();
+    let event_without_event_type = Raw::new(&json!({
+        "event_id": "$no_type",
+        "room_id": room_id,
+        "sender": sender,
+        "origin_server_ts": 0,
+        "content": {}
+    }))
+    .unwrap()
+    .cast_unchecked();
 
     // Note: events must be presented in reversed order, since this is
     // back-pagination.
@@ -2289,7 +2287,7 @@ async fn test_deduplication_after_event_without_event_type() {
 
     // The store must agree with the in-memory linked chunk.
     let stored_linked_chunk = from_all_chunks::<10, _, _>(
-        event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id)).await.unwrap(),
+        event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id.into())).await.unwrap(),
     )
     .unwrap()
     .unwrap();
@@ -2306,10 +2304,10 @@ async fn test_timeline_then_empty_timeline_then_deduplication_with_storage() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Default;
     server.sync_joined_room(&client, room_id).await;
 
-    let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Previous batch of events which will be received via /messages, in
     // chronological order.
@@ -2327,7 +2325,7 @@ async fn test_timeline_then_empty_timeline_then_deduplication_with_storage() {
     ];
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (initial_events, mut subscriber) = room_event_cache.subscribe().await.unwrap();
     assert!(initial_events.is_empty());
 
@@ -2417,7 +2415,7 @@ async fn test_dont_remove_only_gap() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Default;
     server
         .sync_room(
             &client,
@@ -2428,7 +2426,7 @@ async fn test_dont_remove_only_gap() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     server
         .mock_room_messages()
@@ -2445,7 +2443,7 @@ async fn test_dont_remove_only_gap() {
 
 #[async_test]
 async fn test_clear_all_rooms() {
-    let sleeping_room_id = room_id!("!dodo:saucisse.bzh");
+    let sleeping_room_id = TestRoom::Default;
     let event_cache_store = Arc::new(MemoryStore::new());
 
     let f = EventFactory::new().room(sleeping_room_id);
@@ -2457,7 +2455,7 @@ async fn test_clear_all_rooms() {
         let cid = ChunkIdentifier::new(0);
         event_cache_store
             .handle_linked_chunk_updates(
-                LinkedChunkId::Room(sleeping_room_id),
+                LinkedChunkId::Room(sleeping_room_id.into()),
                 vec![
                     Update::NewItemsChunk { previous: None, new: cid, next: None },
                     Update::PushItems { at: Position::new(cid, 0), items: vec![ev0] },
@@ -2481,7 +2479,7 @@ async fn test_clear_all_rooms() {
 
     // Another room gets a live event: it's loaded in the event cache now, while
     // sleeping_room_id is not.
-    let room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Other;
     server
         .sync_room(
             &client,
@@ -2492,7 +2490,7 @@ async fn test_clear_all_rooms() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (initial, mut room_updates) = room_event_cache.subscribe().await.unwrap();
 
     let mut initial = Vector::from(initial);
@@ -2522,8 +2520,10 @@ async fn test_clear_all_rooms() {
     assert_let!(VectorDiff::Clear = &diffs[0]);
 
     // The sleeping room should have been cleared too.
-    let (maybe_last_chunk, _chunk_id_gen) =
-        event_cache_store.load_last_chunk(LinkedChunkId::Room(sleeping_room_id)).await.unwrap();
+    let (maybe_last_chunk, _chunk_id_gen) = event_cache_store
+        .load_last_chunk(LinkedChunkId::Room(sleeping_room_id.into()))
+        .await
+        .unwrap();
     assert!(maybe_last_chunk.is_none());
 }
 
@@ -2544,8 +2544,8 @@ async fn test_forget_room_keeps_other_rooms() {
         .await;
 
     // Two rooms, each with one live event, both loaded in the event cache.
-    let forgotten_room_id = room_id!("!dodo:saucisse.bzh");
-    let kept_room_id = room_id!("!galette:saucisse.bzh");
+    let forgotten_room_id = TestRoom::Other;
+    let kept_room_id = TestRoom::Default;
     let f = EventFactory::new().sender(User::Bob);
 
     server
@@ -2566,19 +2566,22 @@ async fn test_forget_room_keeps_other_rooms() {
         .await;
 
     let event_cache = client.event_cache().unwrap();
-    let (_forgotten_room_cache, _drop_handles) = event_cache.room(forgotten_room_id).await.unwrap();
-    let (kept_room_cache, _drop_handles) = event_cache.room(kept_room_id).await.unwrap();
+    let (_forgotten_room_cache, _drop_handles) =
+        event_cache.room(forgotten_room_id.into()).await.unwrap();
+    let (kept_room_cache, _drop_handles) = event_cache.room(kept_room_id.into()).await.unwrap();
 
     let events = kept_room_cache.events().await.unwrap();
     assert_eq!(events.len(), 1);
     assert_event_id!(events[0], "$ev1");
 
     // Forget one room.
-    event_cache.forget_room(forgotten_room_id).await.unwrap();
+    event_cache.forget_room(forgotten_room_id.into()).await.unwrap();
 
     // The forgotten room is gone from the store.
-    let (maybe_last_chunk, _) =
-        event_cache_store.load_last_chunk(LinkedChunkId::Room(forgotten_room_id)).await.unwrap();
+    let (maybe_last_chunk, _) = event_cache_store
+        .load_last_chunk(LinkedChunkId::Room(forgotten_room_id.into()))
+        .await
+        .unwrap();
     assert!(maybe_last_chunk.is_none());
 
     // The other room still has its event, in memory and in the store.
@@ -2587,7 +2590,7 @@ async fn test_forget_room_keeps_other_rooms() {
     assert_event_id!(events[0], "$ev1");
 
     let (maybe_last_chunk, _) =
-        event_cache_store.load_last_chunk(LinkedChunkId::Room(kept_room_id)).await.unwrap();
+        event_cache_store.load_last_chunk(LinkedChunkId::Room(kept_room_id.into())).await.unwrap();
     assert!(maybe_last_chunk.is_some(), "the other room's events were cleared from the store");
 }
 
@@ -2607,7 +2610,7 @@ async fn test_recreate_room_cache_after_forget() {
         .build()
         .await;
 
-    let room_id = room_id!("!dodo:saucisse.bzh");
+    let room_id = TestRoom::Default;
     let f = EventFactory::new().sender(User::Bob);
 
     // Sync a room with an event.
@@ -2621,7 +2624,7 @@ async fn test_recreate_room_cache_after_forget() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let (room_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (room_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
     // Verify that the cache contains the event.
     let events = room_cache.events().await.unwrap();
@@ -2629,18 +2632,18 @@ async fn test_recreate_room_cache_after_forget() {
     assert_event_id!(events[0], "$ev0");
 
     // Forget the room.
-    event_cache.forget_room(room_id).await.unwrap();
+    event_cache.forget_room(room_id.into()).await.unwrap();
 
     // The room's event cache should be recreatable.
-    let (_room_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (_room_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 }
 
 #[async_test]
 async fn test_sync_while_back_paginate() {
     let server = MatrixMockServer::new().await;
 
-    let room_id = room_id!("!galette:saucisse.bzh");
-    let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Previous batch of events which will be received via /messages, in reverse
     // chronological order.
@@ -2682,7 +2685,7 @@ async fn test_sync_while_back_paginate() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (initial_events, mut subscriber) = room_event_cache.subscribe().await.unwrap();
     assert!(initial_events.is_empty());
 
@@ -2755,7 +2758,7 @@ async fn test_sync_while_back_paginate() {
 async fn test_relations_ordering() {
     let server = MatrixMockServer::new().await;
 
-    let room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Default;
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     let target_event_id = event_id!("$1");
@@ -2766,7 +2769,7 @@ async fn test_relations_ordering() {
     let event_cache_store = Arc::new(MemoryStore::new());
     event_cache_store
         .handle_linked_chunk_updates(
-            LinkedChunkId::Room(room_id),
+            LinkedChunkId::Room(room_id.into()),
             vec![
                 // An empty items chunk.
                 Update::NewItemsChunk { previous: None, new: ChunkIdentifier::new(0), next: None },
@@ -2793,7 +2796,7 @@ async fn test_relations_ordering() {
     server.sync_joined_room(&client, room_id).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (initial_events, mut listener) = room_event_cache.subscribe().await.unwrap();
     assert_eq!(initial_events.len(), 1);
@@ -2893,8 +2896,8 @@ async fn test_concurrent_backpagination() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!concurrent:test.com");
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Limited sync with a room that has a prev_batch token.
     server
@@ -2908,7 +2911,7 @@ async fn test_concurrent_backpagination() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
     wait_for_initial_events(events, &mut room_stream).await;
@@ -2982,8 +2985,8 @@ async fn test_sequential_backpagination_after_concurrent() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!sequential:test.com");
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server
         .sync_room(
@@ -2996,7 +2999,7 @@ async fn test_sequential_backpagination_after_concurrent() {
         .await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
     wait_for_initial_events(events, &mut room_stream).await;
@@ -3058,8 +3061,8 @@ async fn test_send_queue_does_insert_event_in_the_event_cache() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // Inject a first event via the sync so that the Event Cache is _not_ empty,
     // and the Send Queue can insert its event inside the Event Cache.
@@ -3075,7 +3078,7 @@ async fn test_send_queue_does_insert_event_in_the_event_cache() {
     sleep(Duration::from_secs(1)).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
 
     assert_eq!(events.len(), 1);
@@ -3110,12 +3113,12 @@ async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_room_is_emp
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
     let room = server.sync_joined_room(&client, room_id).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (events, room_stream) = room_event_cache.subscribe().await.unwrap();
 
     assert!(events.is_empty());
@@ -3140,13 +3143,13 @@ async fn test_backpaginate_on_a_single_event_inserted_via_send_queue_from_an_emp
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
-    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     let room = server.sync_joined_room(&client, room_id).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
     let (events, room_stream) = room_event_cache.subscribe().await.unwrap();
 
     assert!(events.is_empty());
@@ -3193,7 +3196,7 @@ async fn test_backpaginate_on_a_single_event_inserted_via_send_queue_from_an_emp
 async fn test_order_tracker_is_reset_when_cross_process_is_dirty() {
     let server = MatrixMockServer::new().await;
 
-    let room_id = room_id!("!r0");
+    let room_id = TestRoom::Default;
     let event_factory = EventFactory::new().room(room_id).sender(User::Alice);
 
     let event_id_4 = event_id!("$ev4");
@@ -3244,7 +3247,7 @@ async fn test_order_tracker_is_reset_when_cross_process_is_dirty() {
         .await;
 
     let (room_event_cache_a, _drop_handles_a) =
-        client_a.event_cache().unwrap().room(room_id).await.unwrap();
+        client_a.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     server
         .sync_room(

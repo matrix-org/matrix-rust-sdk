@@ -246,13 +246,15 @@ impl SqliteEventCacheStore {
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
     ) -> Result<Self, OpenStoreError> {
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+
         let conn = pool.get().await?;
+
+        conn.enable_incremental_auto_vacuum().await?;
 
         let version = conn.db_version().await?;
 
         run_migrations(&conn, version).await?;
-
-        conn.wal_checkpoint().await;
 
         let cipher = match secret {
             Some(s) => Some(conn.get_or_create_store_cipher(s).await?),
@@ -1992,7 +1994,16 @@ impl EventCacheStore for SqliteEventCacheStore {
     }
 
     async fn optimize(&self) -> Result<(), Self::Error> {
-        Ok(self.vacuum().await?)
+        // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
+        // the database in memory, or doubling the size of the WAL file.
+        Ok(crate::vacuum::compact_store(
+            &self.connections,
+            self.db_path.clone(),
+            self.pool_config,
+            self.runtime_config,
+            "Event cache store",
+        )
+        .await?)
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {

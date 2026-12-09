@@ -999,6 +999,10 @@ impl Store {
                     None
                 }
             }
+            #[cfg(feature = "unstable-msc3814")]
+            name if name.as_ref() == types::DEHYDRATION_KEY_SECRET_NAME => {
+                self.load_dehydrated_device_pickle_key().await?.map(|key| key.to_base64())
+            }
             name => {
                 warn!(secret = ?name, "Unknown secret was requested");
                 None
@@ -1205,6 +1209,33 @@ impl Store {
                 // server. We instead put the secret into a secret inbox where
                 // it will stay until it either gets overwritten or the user
                 // accepts the secret.
+            }
+            #[cfg(feature = "unstable-msc3814")]
+            name if name.as_str() == types::DEHYDRATION_KEY_SECRET_NAME => {
+                use crate::store::types::DehydratedDeviceKey;
+
+                // Decode the dehydration key. TODO: we could return `KeyError`
+                // directly to avoid the `unreachable!()`
+                let dehydration_key = match DehydratedDeviceKey::from_base64(
+                    &secret.event.content.secret,
+                ) {
+                    Ok(key) => key,
+                    Err(DehydrationError::PickleKey(error)) => {
+                        return Err(SecretImportError::Key { name: name.clone(), error });
+                    }
+                    Err(_) => {
+                        unreachable!(
+                            "Decoding a dehydration key cannot return a non-`PickleKey` error variant"
+                        )
+                    }
+                };
+
+                // Save the changes to the store.
+                let changes = Changes {
+                    dehydrated_device_pickle_key: Some(dehydration_key),
+                    ..Default::default()
+                };
+                self.save_changes(changes).await?;
             }
             name => {
                 warn!(secret = ?name, "Tried to import an unknown secret");
@@ -1991,12 +2022,12 @@ mod tests {
         events::room::{EncryptedFile, EncryptedFileHashes, V2EncryptedFileInfo},
         owned_device_id, owned_mxc_uri, room_id, user_id,
     };
+    #[cfg(feature = "unstable-msc3814")]
+    use ruma::{TransactionId, events::secret::request::SecretName};
     use serde_json::json;
     use strass::assert_let;
     use vodozemac::{Ed25519Keypair, megolm::SessionKey};
 
-    #[cfg(feature = "unstable-msc3814")]
-    use crate::store::types::DehydratedDeviceKey;
     use crate::{
         Account, OlmMachine,
         machine::test_helpers::get_machine_pair,
@@ -2009,6 +2040,20 @@ mod tests {
                 room_key_withheld::{MegolmV1AesSha2WithheldContent, RoomKeyWithheldContent},
             },
         },
+    };
+    #[cfg(feature = "unstable-msc3814")]
+    use crate::{
+        GossipRequest, GossippedSecret,
+        store::Changes,
+        types::events::{
+            olm_v1::{DecryptedSecretSendEvent, OlmV1Keys},
+            secret_send::SecretSendContent,
+        },
+    };
+    #[cfg(feature = "unstable-msc3814")]
+    use crate::{
+        SecretImportError,
+        store::types::{DEHYDRATION_KEY_SECRET_NAME, DehydratedDeviceKey},
     };
 
     #[async_test]
@@ -2286,27 +2331,111 @@ mod tests {
     #[cfg(feature = "unstable-msc3814")]
     #[async_test]
     async fn test_create_dehydrated_device_key() {
-        let pickle_key = DehydratedDeviceKey::new();
+        let dehydration_key = DehydratedDeviceKey::new();
 
-        let to_vec = pickle_key.inner.to_vec();
-        let pickle_key_from_slice = DehydratedDeviceKey::from_slice(to_vec.as_slice())
+        let to_vec = dehydration_key.inner.to_vec();
+        let dehydration_key_from_slice = DehydratedDeviceKey::from_slice(to_vec.as_slice())
             .expect("Should be able to create a dehydrated device key from slice");
 
-        assert_eq!(pickle_key_from_slice.to_base64(), pickle_key.to_base64());
+        assert_eq!(dehydration_key_from_slice.to_base64(), dehydration_key.to_base64());
     }
 
     #[cfg(feature = "unstable-msc3814")]
     #[async_test]
     async fn test_create_dehydrated_errors() {
         let too_small = [0u8; 22];
-        let pickle_key = DehydratedDeviceKey::from_slice(&too_small);
+        let dehydration_key = DehydratedDeviceKey::from_slice(&too_small);
 
-        assert!(pickle_key.is_err());
+        assert!(dehydration_key.is_err());
 
         let too_big = [0u8; 40];
-        let pickle_key = DehydratedDeviceKey::from_slice(&too_big);
+        let dehydration_key = DehydratedDeviceKey::from_slice(&too_big);
 
-        assert!(pickle_key.is_err());
+        assert!(dehydration_key.is_err());
+    }
+
+    #[async_test]
+    #[cfg(feature = "unstable-msc3814")]
+    async fn test_dehydration_key_can_be_exported_and_imported() {
+        let alice = OlmMachine::new(user_id!("@alice:localhost"), device_id!("ALICE")).await;
+        let secret_name = SecretName::from(DEHYDRATION_KEY_SECRET_NAME);
+
+        // With no key stored, the secret cannot be exported.
+        assert!(alice.store().export_secret(&secret_name).await.unwrap().is_none());
+
+        // Once stored, it is exported as base64 so a requesting device can be
+        // given it.
+        let key = DehydratedDeviceKey::new();
+
+        alice
+            .store()
+            .save_changes(Changes {
+                dehydrated_device_pickle_key: Some(key.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            alice.store().export_secret(&secret_name).await.unwrap().as_deref(),
+            Some(key.to_base64().as_str()),
+        );
+
+        // A gossiped copy is imported straight into storage, not parked in the
+        // secret inbox (because the user doesn't need to make a decision).
+        let bob = OlmMachine::new(user_id!("@bob:localhost"), device_id!("BOB")).await;
+        assert!(bob.store().load_dehydrated_device_pickle_key().await.unwrap().is_none());
+
+        bob.store().import_secret(&gossiped_dehydration_key(key.to_base64())).await.unwrap();
+
+        assert_eq!(
+            bob.store().load_dehydrated_device_pickle_key().await.unwrap().map(|k| k.to_base64()),
+            Some(key.to_base64()),
+        );
+
+        assert!(
+            bob.store().get_secrets_from_inbox(&secret_name).await.unwrap().is_empty(),
+            "the dehydration key should be stored directly, not put in the secret inbox"
+        );
+
+        // An invalid payload is ignored rather than stored.
+        let eve = OlmMachine::new(user_id!("@eve:localhost"), device_id!("EVE")).await;
+
+        let err = eve
+            .store()
+            .import_secret(&gossiped_dehydration_key("not a valid key".to_owned()))
+            .await
+            .unwrap_err();
+
+        assert_matches!(err, SecretImportError::Key { .. });
+        assert!(eve.store().load_dehydrated_device_pickle_key().await.unwrap().is_none());
+    }
+
+    // Build a secret using the secret name for dehydration key.
+    #[cfg(feature = "unstable-msc3814")]
+    fn gossiped_dehydration_key(secret: String) -> GossippedSecret {
+        let secret_name = SecretName::from(DEHYDRATION_KEY_SECRET_NAME);
+        let request_id = TransactionId::new();
+        let user = user_id!("@alice:localhost").to_owned();
+        let ed25519 = Ed25519Keypair::new().public_key();
+
+        GossippedSecret {
+            secret_name: secret_name.clone(),
+            gossip_request: GossipRequest {
+                request_recipient: user.clone(),
+                request_id: request_id.clone(),
+                info: secret_name.into(),
+                sent_out: true,
+            },
+            event: DecryptedSecretSendEvent {
+                sender: user.clone(),
+                recipient: user,
+                keys: OlmV1Keys { ed25519 },
+                recipient_keys: OlmV1Keys { ed25519 },
+                sender_device_keys: None,
+                content: SecretSendContent::new(request_id, secret),
+            },
+        }
     }
 
     #[async_test]

@@ -71,7 +71,10 @@ mod sqlite {
         pool_max_size: Option<usize>,
         cache_size: Option<u32>,
         journal_size_limit: Option<u32>,
-        system_is_memory_constrained: bool,
+        /// Whether the client using this store is memory constrained and the
+        /// SQLite DB should be set up with
+        /// [`SqliteStoreConfig::with_low_memory_config`].
+        pub(crate) system_is_memory_constrained: bool,
     }
 
     impl SqliteStoreBuilder {
@@ -194,18 +197,6 @@ mod sqlite {
             builder.journal_size_limit = limit;
             Arc::new(builder)
         }
-
-        /// Tell the client that the system is memory constrained, like in a
-        /// push notification process for example.
-        ///
-        /// So far, at the time of writing (2025-04-07), it changes the defaults
-        /// of [`SqliteStoreConfig`]. Please check
-        /// [`SqliteStoreConfig::with_low_memory_config`].
-        pub fn system_is_memory_constrained(self: Arc<Self>) -> Arc<Self> {
-            let mut builder = unwrap_or_clone_arc(self);
-            builder.system_is_memory_constrained = true;
-            Arc::new(builder)
-        }
     }
 
     impl SqliteStoreBuilder {
@@ -251,6 +242,13 @@ mod sqlite {
             if let Some(limit) = self.journal_size_limit {
                 sqlite_store_config = sqlite_store_config.journal_size_limit(limit);
             }
+
+            // Converting existing databases to incremental auto-vacuum rewrites
+            // each database file once, which is too costly for a
+            // memory constrained process, like a push notification
+            // process.
+            sqlite_store_config = sqlite_store_config
+                .convert_to_incremental_auto_vacuum(!self.system_is_memory_constrained);
 
             Ok(StoreBuilderOutcome::Sqlite {
                 config: sqlite_store_config,

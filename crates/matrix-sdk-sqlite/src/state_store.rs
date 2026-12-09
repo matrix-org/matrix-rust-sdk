@@ -132,7 +132,7 @@ impl SqliteStateStore {
 
         let this =
             Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
-        this.read().await?.apply_runtime_config(runtime_config).await?;
+        this.write().await?.apply_runtime_config(runtime_config).await?;
 
         Ok(this)
     }
@@ -146,7 +146,11 @@ impl SqliteStateStore {
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
         let db_path = pool.manager().database_path.clone();
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+
         let conn = pool.get().await?;
+
+        conn.enable_incremental_auto_vacuum().await?;
 
         let mut version = conn.db_version().await?;
 
@@ -173,8 +177,6 @@ impl SqliteStateStore {
             runtime_config,
         };
         this.run_migrations(version, None).await?;
-
-        this.read().await?.wal_checkpoint().await;
 
         Ok(this)
     }
@@ -2185,7 +2187,11 @@ impl StateStore for SqliteStateStore {
 
             Ok(())
         })
-        .await
+        .await?;
+
+        // Free space on the filesystem. An incremental vacuum avoids the
+        // temporary doubling of the storage used by a full `VACUUM`.
+        conn.incremental_vacuum().await
     }
 
     async fn save_send_queue_request(
@@ -2653,7 +2659,16 @@ impl StateStore for SqliteStateStore {
     }
 
     async fn optimize(&self) -> Result<(), Self::Error> {
-        Ok(self.vacuum().await?)
+        // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
+        // the database in memory, or doubling the size of the WAL file.
+        Ok(crate::vacuum::compact_store(
+            &self.connections,
+            self.db_path.clone(),
+            self.pool_config,
+            self.runtime_config,
+            "State store",
+        )
+        .await?)
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
@@ -2846,8 +2861,12 @@ mod encrypted_tests {
         },
     };
 
+    use assert_matches::assert_matches;
     use base64::Engine as _;
-    use matrix_sdk_base::{StateStore, StoreError, statestore_integration_tests};
+    use matrix_sdk_base::{
+        StateStore, StoreError, statestore_integration_tests,
+        store::{StateStoreDataKey, StateStoreDataValue},
+    };
     use matrix_sdk_test::async_test;
     use tempfile::{TempDir, tempdir};
 
@@ -3000,6 +3019,352 @@ mod encrypted_tests {
                 assert_eq!(value, expected);
             }
         }
+    }
+
+    async fn query_auto_vacuum(store: &SqliteStateStore) -> u8 {
+        // Use the write connection, a read connection might report a stale
+        // value after a `VACUUM` on another connection.
+        store
+            .write()
+            .await
+            .unwrap()
+            .query_row("PRAGMA auto_vacuum", (), |row| row.get::<_, u8>(0))
+            .await
+            .unwrap()
+    }
+
+    #[async_test]
+    async fn test_incremental_auto_vacuum_on_new_database() {
+        let tmpdir_path = new_state_store_workspace();
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+
+        // `2` is `INCREMENTAL`.
+        assert_eq!(query_auto_vacuum(&store).await, 2);
+    }
+
+    #[async_test]
+    async fn test_incremental_auto_vacuum_on_existing_database() {
+        let tmpdir_path = new_state_store_workspace();
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        // Simulate a database created before incremental auto-vacuum was
+        // enabled.
+        {
+            let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+            store
+                .write()
+                .await
+                .unwrap()
+                .execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
+                .await
+                .unwrap();
+            // `0` is `NONE`.
+            assert_eq!(query_auto_vacuum(&store).await, 0);
+
+            store
+                .set_kv_data(
+                    StateStoreDataKey::SyncToken,
+                    StateStoreDataValue::SyncToken("foo".to_owned()),
+                )
+                .await
+                .unwrap();
+            store.close().await.unwrap();
+        }
+
+        // By default, opening it again doesn't convert it, and the store keeps
+        // working.
+        {
+            let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+            assert_eq!(query_auto_vacuum(&store).await, 0);
+            assert_matches!(
+                store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap(),
+                Some(StateStoreDataValue::SyncToken(token)) => {
+                    assert_eq!(token, "foo");
+                }
+            );
+            store.close().await.unwrap();
+        }
+
+        // When enabled, opening it again converts it to incremental
+        // auto-vacuum, and keeps the data.
+        let store_open_config = store_open_config.convert_to_incremental_auto_vacuum(true);
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        assert_eq!(query_auto_vacuum(&store).await, 2);
+        assert_matches!(
+            store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap(),
+            Some(StateStoreDataValue::SyncToken(token)) => {
+                assert_eq!(token, "foo");
+            }
+        );
+    }
+
+    #[async_test]
+    async fn test_incremental_vacuum_shrinks_database_file_on_open() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let freelist_count = async |store: &SqliteStateStore| {
+            store
+                .write()
+                .await
+                .unwrap()
+                .query_row("PRAGMA freelist_count", (), |row| row.get::<_, u32>(0))
+                .await
+                .unwrap()
+        };
+
+        // Write a lot of data, then remove it, so the database has a lot of
+        // free pages.
+        let size_with_free_pages = {
+            let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+
+            for i in 0..10 {
+                store
+                    .set_custom_value(format!("key{i}").as_bytes(), vec![42; 100_000])
+                    .await
+                    .unwrap();
+            }
+            for i in 0..10 {
+                store.remove_custom_value(format!("key{i}").as_bytes()).await.unwrap();
+            }
+
+            assert!(freelist_count(&store).await > 0);
+
+            store.close().await.unwrap();
+            std::fs::metadata(&db_path).unwrap().len()
+        };
+
+        // Opening the store again gives the free pages back to the filesystem.
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        assert_eq!(freelist_count(&store).await, 0);
+
+        let size_after_open = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            size_after_open < size_with_free_pages,
+            "{size_after_open} should be smaller than {size_with_free_pages}"
+        );
+    }
+
+    #[async_test]
+    async fn test_incremental_vacuum_only_checkpoints_if_pages_were_freed() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let wal_path = tmpdir_path.join(format!("{}-wal", super::DATABASE_NAME));
+        let store =
+            SqliteStateStore::open_with_config(&SqliteStoreConfig::new(tmpdir_path)).await.unwrap();
+        assert!(db_path.exists());
+
+        let wal_size = || std::fs::metadata(&wal_path).unwrap().len();
+
+        // Without any free page, the WAL isn't checkpointed.
+        store.set_custom_value(b"key", vec![42; 100_000]).await.unwrap();
+        assert!(wal_size() > 0);
+        store.write().await.unwrap().incremental_vacuum().await.unwrap();
+        assert!(wal_size() > 0, "the WAL shouldn't have been checkpointed");
+
+        // With free pages, it is.
+        store.remove_custom_value(b"key").await.unwrap();
+        store.write().await.unwrap().incremental_vacuum().await.unwrap();
+        assert_eq!(wal_size(), 0, "the WAL should have been checkpointed");
+    }
+
+    #[async_test]
+    async fn test_open_truncates_leftover_wal_without_free_pages() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let wal_path = tmpdir_path.join(format!("{}-wal", super::DATABASE_NAME));
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let wal_size = || std::fs::metadata(&wal_path).unwrap().len();
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+
+        // Another connection keeps the database open, so the WAL isn't
+        // checkpointed and removed when the store's connections are dropped.
+        let other_conn = rusqlite::Connection::open(&db_path).unwrap();
+
+        // Leave data in the WAL, without any free page.
+        store.set_custom_value(b"key", vec![42; 100_000]).await.unwrap();
+        drop(store);
+        assert!(wal_size() > 0);
+
+        // Opening the store again truncates the WAL.
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        assert_eq!(wal_size(), 0, "the WAL should have been checkpointed");
+        assert_eq!(store.get_custom_value(b"key").await.unwrap(), Some(vec![42; 100_000]));
+
+        drop(other_conn);
+    }
+
+    #[async_test]
+    async fn test_incremental_vacuum_does_not_fail_if_database_is_busy() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let store =
+            SqliteStateStore::open_with_config(&SqliteStoreConfig::new(tmpdir_path)).await.unwrap();
+
+        store.set_custom_value(b"key", vec![42; 100_000]).await.unwrap();
+        store.remove_custom_value(b"key").await.unwrap();
+
+        let conn = store.write().await.unwrap();
+        // Don't wait for the lock, to keep the test fast.
+        conn.query_row("PRAGMA busy_timeout = 0", (), |row| row.get::<_, i64>(0)).await.unwrap();
+
+        // Another connection, e.g. from another process, holds the write lock.
+        let other_conn = rusqlite::Connection::open(&db_path).unwrap();
+        other_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        conn.incremental_vacuum().await.unwrap();
+
+        other_conn.execute_batch("COMMIT;").unwrap();
+
+        let freelist_count =
+            conn.query_row("PRAGMA freelist_count", (), |row| row.get::<_, u32>(0)).await.unwrap();
+        assert!(freelist_count > 0, "the free pages should be reclaimed later");
+    }
+
+    #[async_test]
+    async fn test_optimize_compacts_database() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+
+        let pragma = async |store: &SqliteStateStore, name: &'static str| {
+            store
+                .write()
+                .await
+                .unwrap()
+                .query_row(format!("PRAGMA {name}"), (), |row| {
+                    row.get::<_, rusqlite::types::Value>(0)
+                })
+                .await
+                .unwrap()
+        };
+
+        // Keep some data, and create a lot of free pages.
+        store
+            .set_kv_data(
+                StateStoreDataKey::SyncToken,
+                StateStoreDataValue::SyncToken("foo".to_owned()),
+            )
+            .await
+            .unwrap();
+        for i in 0..10 {
+            store.set_custom_value(format!("key{i}").as_bytes(), vec![42; 100_000]).await.unwrap();
+        }
+        for i in 0..10 {
+            store.remove_custom_value(format!("key{i}").as_bytes()).await.unwrap();
+        }
+        assert_ne!(pragma(&store, "freelist_count").await, 0.into());
+
+        // Move the content of the WAL into the database file before measuring
+        // it.
+        store.write().await.unwrap().wal_checkpoint().await;
+        let metadata_before = std::fs::metadata(&db_path).unwrap();
+
+        store.optimize().await.unwrap();
+
+        // The database file was replaced by a compacted copy, and kept its
+        // modes.
+        let metadata_after = std::fs::metadata(&db_path).unwrap();
+        assert!(metadata_after.len() < metadata_before.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(metadata_after.ino(), metadata_before.ino());
+        }
+        assert_eq!(pragma(&store, "freelist_count").await, 0.into());
+        assert_eq!(pragma(&store, "auto_vacuum").await, 2.into());
+        assert_eq!(pragma(&store, "journal_mode").await, "wal".to_owned().into());
+
+        // The store was reopened, and still has the data.
+        assert_matches!(
+            store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap(),
+            Some(StateStoreDataValue::SyncToken(token)) => {
+                assert_eq!(token, "foo");
+            }
+        );
+        store.set_custom_value(b"after", b"optimize".to_vec()).await.unwrap();
+        assert_eq!(store.get_custom_value(b"after").await.unwrap().unwrap(), b"optimize");
+    }
+
+    #[async_test]
+    async fn test_optimize_does_not_reopen_closed_store() {
+        let tmpdir_path = new_state_store_workspace();
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        store.close().await.unwrap();
+
+        store.optimize().await.unwrap_err();
+
+        // The store is still closed.
+        store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap_err();
+    }
+
+    #[async_test]
+    async fn test_store_calls_wait_during_optimize() {
+        let tmpdir_path = new_state_store_workspace();
+        let db_path = tmpdir_path.join(super::DATABASE_NAME);
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        store.set_custom_value(b"before", b"optimize".to_vec()).await.unwrap();
+
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&db_path).unwrap().ino()
+        };
+
+        let optimize_task = tokio::spawn({
+            let store = store.clone();
+            async move { store.optimize().await }
+        });
+
+        // Wait for the compaction to hold the connections.
+        while store.connections.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        // Calls made during the compaction wait for it, instead of failing.
+        store.set_custom_value(b"during", b"optimize".to_vec()).await.unwrap();
+        assert_eq!(store.get_custom_value(b"before").await.unwrap().unwrap(), b"optimize");
+        assert!(optimize_task.is_finished());
+        optimize_task.await.unwrap().unwrap();
+
+        // The compaction did happen.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(std::fs::metadata(&db_path).unwrap().ino(), inode_before);
+        }
+
+        assert_eq!(store.get_custom_value(b"during").await.unwrap().unwrap(), b"optimize");
+    }
+
+    #[async_test]
+    async fn test_optimize_gives_up_if_a_write_does_not_finish() {
+        let tmpdir_path = new_state_store_workspace();
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path);
+
+        let store = SqliteStateStore::open_with_config(&store_open_config).await.unwrap();
+        store.set_custom_value(b"before", b"optimize".to_vec()).await.unwrap();
+
+        // An in-flight write holds the write connection during the whole
+        // compaction.
+        let write_guard = store.write().await.unwrap();
+        store.optimize().await.unwrap_err();
+        drop(write_guard);
+
+        // The store kept working.
+        assert_eq!(store.get_custom_value(b"before").await.unwrap().unwrap(), b"optimize");
+        store.set_custom_value(b"after", b"optimize".to_vec()).await.unwrap();
     }
 
     statestore_integration_tests!();
