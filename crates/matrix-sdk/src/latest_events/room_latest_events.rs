@@ -331,7 +331,7 @@ impl RoomLatestEventsWriteGuard {
             priority: back_pagination_queue::Priority::High,
             stop: Box::new(stop),
             batch_size: back_pagination_queue::BATCH_SIZE,
-            max_batches: None,
+            limit: None,
         }) {
             // Nobody awaits the result, so detach the handle to let the request
             // run to completion instead of cancelling it on drop.

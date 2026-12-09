@@ -27,8 +27,8 @@ use tracing::{debug, info, trace, warn};
 use super::{
     EventCache,
     back_pagination_queue::{
-        BATCH_SIZE, BackPaginationQueue, BackPaginationRequest, BackPaginationStopReason, BatchCap,
-        Priority,
+        BATCH_SIZE, BackPaginationLimit, BackPaginationQueue, BackPaginationRequest,
+        BackPaginationStopReason, Priority,
     },
     caches::pagination::BackPaginationOutcome,
 };
@@ -269,7 +269,7 @@ fn enqueue(
         batch_size: BATCH_SIZE,
         // Every run reloads the room's stored history: counting that would
         // keep a room with enough of it from ever reaching the network.
-        max_batches: Some(BatchCap::Network(SEARCH_MAX_BATCHES_PER_ROOM)),
+        limit: Some(BackPaginationLimit::NetworkOnly(SEARCH_MAX_BATCHES_PER_ROOM)),
     })
 }
 
