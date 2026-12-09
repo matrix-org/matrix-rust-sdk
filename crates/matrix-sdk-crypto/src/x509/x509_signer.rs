@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use cms::cert::x509::der::DateTime;
+use matrix_sdk_common::BoxFuture;
 use ruma::{DeviceKeyId, UserId, canonical_json::to_canonical_value};
 use thiserror::Error;
 use tracing::info;
@@ -186,19 +187,7 @@ impl X509Signer {
 /// and platform-specific implementations.
 pub trait RawX509Signer: std::fmt::Debug + Send + Sync {
     /// Create a signature for the given message using our private key
-    #[cfg(not(target_family = "wasm"))]
-    fn sign(
-        &self,
-        message: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>> + Send>>;
-
-    // (On WASM this is identical except the return value is not Send)
-    /// Create a signature for the given message using our private key
-    #[cfg(target_family = "wasm")]
-    fn sign(
-        &self,
-        message: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>>>>;
+    fn sign(&self, message: Vec<u8>) -> BoxFuture<'_, Result<RawX509Signature, SignatureError>>;
 
     /// Return the "not after" time for the certificate's validity period as a
     /// duration since the unix epoch.

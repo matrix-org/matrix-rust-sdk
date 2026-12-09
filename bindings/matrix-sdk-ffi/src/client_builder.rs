@@ -641,9 +641,10 @@ impl ClientBuilder {
 
         #[cfg(feature = "experimental-x509-identity-verification")]
         if let Some(x509_sign) = builder.raw_x509_signer {
-            use std::{future::ready, pin::Pin};
+            use std::future::ready;
 
             use matrix_sdk_base::crypto::x509::X509SignatureSigningError;
+            use matrix_sdk_common::BoxFuture;
 
             // Wrap the provided RawX509Signer impl in a shim which converts the
             // arguments and results.
@@ -654,8 +655,7 @@ impl ClientBuilder {
                 fn sign(
                     &self,
                     message: Vec<u8>,
-                ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>> + Send>>
-                {
+                ) -> BoxFuture<'_, Result<RawX509Signature, SignatureError>> {
                     let result = self.0.sign(message.to_vec()).map_err(|e| {
                         SignatureError::X509SigningError(X509SignatureSigningError::Custom(
                             e.into(),
