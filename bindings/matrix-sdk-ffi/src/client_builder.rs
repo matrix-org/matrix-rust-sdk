@@ -641,8 +641,6 @@ impl ClientBuilder {
 
         #[cfg(feature = "experimental-x509-identity-verification")]
         if let Some(x509_sign) = builder.raw_x509_signer {
-            use std::future::ready;
-
             use matrix_sdk_base::crypto::x509::X509SignatureSigningError;
             use matrix_sdk_common::BoxFuture;
 
@@ -659,13 +657,14 @@ impl ClientBuilder {
                     '_,
                     Result<matrix_sdk_base::crypto::x509::RawX509Signature, SignatureError>,
                 > {
-                    let result = self.0.sign(message.to_vec()).map(Into::into).map_err(|e| {
-                        SignatureError::X509SigningError(X509SignatureSigningError::Custom(
-                            e.into(),
-                        ))
-                    });
-
-                    Box::pin(ready(result))
+                    let inner = self.0.clone();
+                    Box::pin(async move {
+                        inner.sign(message).await.map(Into::into).map_err(|e| {
+                            SignatureError::X509SigningError(X509SignatureSigningError::Custom(
+                                e.into(),
+                            ))
+                        })
+                    })
                 }
 
                 fn validity_not_after(&self) -> Result<Duration, ValidityError> {

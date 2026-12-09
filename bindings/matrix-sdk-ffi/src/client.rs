@@ -361,12 +361,11 @@ pub trait SyncNotificationListener: SyncOutsideWasm + SendOutsideWasm {
 /// X.509-certified key pair.
 #[cfg(feature = "experimental-x509-identity-verification")]
 #[matrix_sdk_ffi_macros::export(with_foreign)]
+#[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
 pub trait RawX509Signer: SyncOutsideWasm + SendOutsideWasm + Debug {
     /// Create a signature for the given message using our private key
-    ///
-    /// Note: the matrix-rust-sdk implementation supports asynchronous signing,
-    /// but (for now) in this FFI we only support synchronous.
-    fn sign(&self, message: Vec<u8>) -> Result<RawX509Signature, ClientError>;
+    async fn sign(&self, message: Vec<u8>) -> Result<RawX509Signature, ClientError>;
 
     /// Return the "not after" time for the certificate's validity period as a
     /// number of milliseconds since the UNIX epoch.
