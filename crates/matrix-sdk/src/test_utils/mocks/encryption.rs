@@ -431,12 +431,15 @@ impl MatrixMockServer {
     /// Utility to capture all the `/toDevice` upload traffic and store it in a
     /// queue to be later used with
     /// [`MatrixMockServer::sync_back_pending_to_device_messages`].
+    ///
+    /// The sender of the captured messages is determined from the access
+    /// token, so the clients need to be created using
+    /// [`MatrixMockServer::client_builder_for_crypto_end_to_end`].
     pub async fn capture_put_to_device_traffic(
         &self,
-        sender_user_id: &UserId,
         to_device_queue: Arc<Mutex<PendingToDeviceMessages>>,
     ) -> MockGuard {
-        let sender = sender_user_id.to_owned();
+        let token_to_user_id_map = self.token_to_user_id_map.clone();
 
         Mock::given(method("PUT"))
             .and(path_regex(r"^/_matrix/client/.*/sendToDevice/([^/]+)/.*"))
@@ -445,6 +448,18 @@ impl MatrixMockServer {
                 struct Parameters {
                     messages: Messages,
                 }
+
+                let bearer_token = req
+                    .headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|header| header.to_str().ok())
+                    .expect("This call should be authenticated");
+                let sender = token_to_user_id_map
+                    .lock()
+                    .unwrap()
+                    .get(bearer_token)
+                    .expect("The access token should be known, ensure you use `MatrixMockServer::client_builder_for_crypto_end_to_end`")
+                    .to_owned();
 
                 let params: Parameters = req.body_json().unwrap();
                 let messages = params.messages;
