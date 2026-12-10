@@ -1294,13 +1294,11 @@ impl BaseClient {
 
         // Nudge `RoomInfo` so hero status/call fields are re-read.
         #[cfg(feature = "unstable-msc4426")]
-        for room in self.state_store.rooms() {
-            if room.hero_user_ids().iter().any(|hero| user_ids.contains(hero)) {
-                room.update_room_info_with_store_guard(state_store_guard, |room_info| {
-                    (room_info, RoomInfoNotableUpdateReasons::HEROES)
-                })
-                .map_err(crate::StoreError::from)?;
-            }
+        for room in self.state_store.rooms_matching(|room| room.has_hero_in(&user_ids)) {
+            room.update_room_info_with_store_guard(state_store_guard, |room_info| {
+                (room_info, RoomInfoNotableUpdateReasons::HEROES)
+            })
+            .map_err(crate::StoreError::from)?;
         }
 
         let _ = self.global_profile_updates_sender.send(user_ids);

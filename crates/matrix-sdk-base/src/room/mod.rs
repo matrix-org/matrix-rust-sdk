@@ -503,11 +503,13 @@ impl Room {
         self.store.get_user_ids(self.room_id(), RoomMemberships::JOIN).await
     }
 
-    /// The user IDs of this room's heroes, as stored, for cheaply checking hero
-    /// membership without loading their global profiles.
+    /// Whether the room has a hero in the given set of user IDs.
+    ///
+    /// This only checks the stored heroes, so it's cheap and doesn't load their
+    /// global profiles.
     #[cfg(feature = "unstable-msc4426")]
-    pub(crate) fn hero_user_ids(&self) -> Vec<OwnedUserId> {
-        self.info.read().heroes().iter().map(|hero| hero.user_id.clone()).collect()
+    pub(crate) fn has_hero_in(&self, user_ids: &BTreeSet<OwnedUserId>) -> bool {
+        self.info.read().heroes().iter().any(|hero| user_ids.contains(&hero.user_id))
     }
 
     /// Get the heroes for this room.
