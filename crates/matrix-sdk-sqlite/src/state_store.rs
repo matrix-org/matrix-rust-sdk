@@ -2126,6 +2126,12 @@ impl StateStore for SqliteStateStore {
         let conn = self.write().await?;
         let key = self.encode_custom_key(key);
         let previous = conn.get_kv_blob(key.clone()).await?;
+
+        // We want this method/future to be pending at some point in a test
+        // (`test_client_pause_waits_for_held_state_store_write`).
+        #[cfg(feature = "testing")]
+        tokio::task::yield_now().await;
+
         conn.set_kv_blob(key, value).await?;
         Ok(previous)
     }
