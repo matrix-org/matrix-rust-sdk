@@ -1,10 +1,7 @@
-// TODO: Remove this once all tests are re-enabled.
-#![allow(unused)]
-
 use std::{
     collections::BTreeMap,
     pin::pin,
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
@@ -46,7 +43,7 @@ use matrix_sdk::{
         uint,
     },
     sliding_sync::VersionBuilder,
-    test_utils::{logged_in_client_with_server, mocks::MatrixMockServer},
+    test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_base::ruma::{
     api::client::sync::sync_events::msc4186 as http, owned_room_id, room_alias_id,
@@ -56,7 +53,7 @@ use matrix_sdk_ui::{
     RoomListService, room_list_service::filters::new_filter_all, sync_service::SyncService,
     timeline::RoomExt,
 };
-use rand::{Rng as _, RngExt};
+use rand::RngExt;
 use serde_json::Value;
 use stream_assert::assert_pending;
 use tokio::{
@@ -65,7 +62,6 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tracing::{debug, error, info, trace, warn};
-use wiremock::{Mock, MockServer, matchers::AnyMatcher};
 
 use crate::helpers::{TestClientBuilder, wait_for_room};
 
@@ -517,7 +513,7 @@ async fn test_room_notification_count() -> Result<()> {
 
     {
         debug!("Bob sent a non-mention message");
-        let update = update_observer
+        let _update = update_observer
             .next()
             .await
             .expect("we should get an update when Bob sent a non-mention message");
@@ -675,12 +671,6 @@ fn drop_todevice_events(response: &mut Bytes) {
 struct CustomResponder {
     client: reqwest::Client,
     drop_todevice: Arc<StdMutex<bool>>,
-}
-
-impl CustomResponder {
-    fn new() -> Self {
-        Self { client: reqwest::Client::new(), drop_todevice: Arc::new(StdMutex::new(true)) }
-    }
 }
 
 impl wiremock::Respond for &CustomResponder {
@@ -900,7 +890,7 @@ async fn test_room_info_notable_update_deduplication() -> Result<()> {
     assert_pending!(alice_rooms);
 
     // Send a message, it should arrive.
-    let event = bob_room.send(RoomMessageEventContent::text_plain("hello world")).await?;
+    let _event = bob_room.send(RoomMessageEventContent::text_plain("hello world")).await?;
 
     // Wait the message from Bob to be sent.
     sleep(Duration::from_secs(2)).await;
@@ -940,8 +930,8 @@ async fn test_room_preview() -> Result<()> {
             SlidingSyncList::builder("all")
                 .sync_mode(SlidingSyncMode::new_selective().range(0..=20))
                 .required_state(vec![
-                    // Explicitly request all the state events we need to get a preview for a known
-                    // room.
+                    // Explicitly request all the state events we need to get a
+                    // preview for a known room.
                     (StateEventType::RoomName, "".to_owned()),
                     (StateEventType::RoomCanonicalAlias, "".to_owned()),
                     (StateEventType::RoomTopic, "".to_owned()),
@@ -1259,7 +1249,6 @@ async fn test_todevice_when_switching_sync() -> Result<()> {
     let alice = TestClientBuilder::new("alice").use_sqlite().build().await?;
     let alice_user_id = alice.user_id().unwrap().to_owned();
     let bob = TestClientBuilder::new("bob").use_sqlite().build().await?;
-    let bob_user_id = bob.user_id().unwrap().to_owned();
 
     let received_events = Arc::new(Mutex::new(vec![]));
     {
