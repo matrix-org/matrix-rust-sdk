@@ -459,6 +459,14 @@ impl SecretStore {
             }
         }
 
+        // If enabled, attempt to import the dehydration key.
+        #[cfg(feature = "unstable-msc3814")]
+        if let Err(error) =
+            self.client.encryption().dehydrated_devices().import_key_from_secret_storage(self).await
+        {
+            warn!(%error, "Could not import the dehydration key from secret storage");
+        }
+
         // Import the backup decryption key and attempt to enable backups.
         self.maybe_enable_backups().await?;
 
