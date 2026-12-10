@@ -225,6 +225,14 @@ impl EventCacheStore for ControlledMemoryStore {
         self.inner.load_thread_info(room_id, thread_id, insert_default_if_missing).await
     }
 
+    async fn load_thread_infos(
+        &self,
+        room_id: &RoomId,
+        thread_ids: Vec<OwnedEventId>,
+    ) -> Result<Vec<(OwnedEventId, ThreadInfo)>, Self::Error> {
+        self.inner.load_thread_infos(room_id, thread_ids).await
+    }
+
     async fn update_thread_info(
         &self,
         room_id: &RoomId,
@@ -277,6 +285,15 @@ impl EventCacheStore for ControlledMemoryStore {
         filters: Option<&[RelationType]>,
     ) -> Result<Vec<(Event, Option<Position>)>, Self::Error> {
         self.inner.find_event_relations(room_id, event_id, filters).await
+    }
+
+    async fn filter_events_with_relations(
+        &self,
+        room_id: &RoomId,
+        event_ids: Vec<OwnedEventId>,
+        filter: Option<&[RelationType]>,
+    ) -> Result<Vec<OwnedEventId>, Self::Error> {
+        self.inner.filter_events_with_relations(room_id, event_ids, filter).await
     }
 
     async fn get_room_events(
