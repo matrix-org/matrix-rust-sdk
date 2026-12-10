@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     fmt,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, RwLock},
 };
 
@@ -52,7 +52,7 @@ use vodozemac::Curve25519PublicKey;
 use zeroize::Zeroizing;
 
 use crate::{
-    OpenStoreError, RuntimeConfig, Secret, SqliteStoreConfig,
+    OpenStoreError, PathConfig, RuntimeConfig, Secret, SqliteStoreConfig,
     connection::{self, Connection, Connections, MaybeConnections, Pool, PoolConfig},
     error::{Error, Result},
     utils::{
@@ -112,9 +112,9 @@ impl SqliteCryptoStore {
         secret: Option<Secret>,
         pool: Pool,
         conn: Connection,
-        pool_config: &PoolConfig,
+        pool_config: PoolConfig,
         runtime_config: RuntimeConfig,
-        full_database_path: PathBuf,
+        path_config: PathConfig,
     ) -> Result<Self, OpenStoreError> {
         let store_cipher = match secret {
             Some(s) => Some(Arc::new(conn.get_or_create_store_cipher(s).await?)),
@@ -126,11 +126,11 @@ impl SqliteCryptoStore {
             connections: Arc::new(
                 MaybeConnections::new(
                     Connections { pool, write_connection: Arc::new(Mutex::new(conn)) },
-                    full_database_path,
+                    path_config.full_database_path(),
                 )
                 .await,
             ),
-            pool_config: pool_config.clone(),
+            pool_config,
             runtime_config,
             static_account: Arc::new(RwLock::new(None)),
             save_changes_lock: Default::default(),
@@ -143,10 +143,7 @@ impl SqliteCryptoStore {
         path: impl AsRef<Path>,
         passphrase: Option<&str>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(
-            &SqliteStoreConfig::new(path).name(DATABASE_NAME).passphrase(passphrase),
-        )
-        .await
+        Self::open_with_config(&SqliteStoreConfig::new(path).passphrase(passphrase)).await
     }
 
     /// Open the SQLite-based crypto store at the given path using the given key
@@ -155,28 +152,28 @@ impl SqliteCryptoStore {
         path: impl AsRef<Path>,
         key: Option<&[u8]>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).name(DATABASE_NAME).key(key)).await
+        Self::open_with_config(&SqliteStoreConfig::new(path).key(key)).await
     }
 
     /// Open the SQLite-based crypto store with the config open config.
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
-        fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir)?;
+        let path_config = config.path_config(DATABASE_NAME);
 
-        let runtime_config = config.runtime_config();
-        let full_database_path = config.full_database_path();
+        fs::create_dir_all(path_config.database_path()).await.map_err(OpenStoreError::CreateDir)?;
 
-        vacuum::convert_to_incremental_auto_vacuum(full_database_path.clone(), &runtime_config)
-            .await;
-
-        let pool = config.build_pool_of_connections();
         let pool_config = config.pool_config();
+        let runtime_config = config.runtime_config();
+
+        vacuum::convert_to_incremental_auto_vacuum(&path_config, &runtime_config).await;
+
+        let pool = connection::build_pool_of_connections(pool_config, &path_config, runtime_config);
 
         let this = Self::open_with_pool(
             pool,
             config.secret.clone(),
             pool_config,
             runtime_config,
-            full_database_path,
+            path_config,
         )
         .await?;
 
@@ -192,7 +189,7 @@ impl SqliteCryptoStore {
         secret: Option<Secret>,
         pool_config: &PoolConfig,
         runtime_config: RuntimeConfig,
-        full_database_path: PathBuf,
+        path_config: PathConfig,
     ) -> Result<Self, OpenStoreError> {
         let conn = pool.get().await?;
 
@@ -204,7 +201,7 @@ impl SqliteCryptoStore {
         let version = initialize_store(&conn, version).await?;
 
         let store =
-            Self::create_raw(secret, pool, conn, pool_config, runtime_config, full_database_path)
+            Self::create_raw(secret, pool, conn, pool_config.clone(), runtime_config, path_config)
                 .await?;
 
         run_migrations(&store, version, None).await?;
@@ -1957,8 +1954,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use tokio::fs;
 
-    use super::SqliteCryptoStore;
-    use crate::SqliteStoreConfig;
+    use super::{DATABASE_NAME, SqliteCryptoStore, SqliteStoreConfig, connection};
 
     static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
 
@@ -1970,7 +1966,7 @@ mod tests {
     }
 
     fn copy_db(data_path: &str) -> TempDir {
-        let db_name = super::DATABASE_NAME;
+        let db_name = DATABASE_NAME;
 
         let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let database_path = manifest_path.join(data_path).join(db_name);
@@ -1997,9 +1993,8 @@ mod tests {
 
     #[async_test]
     async fn test_pool_size() {
-        let store_open_config = SqliteStoreConfig::new(TMP_DIR.path().join("test_pool_size"))
-            .name("test")
-            .pool_desired_size(42);
+        let store_open_config =
+            SqliteStoreConfig::new(TMP_DIR.path().join("test_pool_size")).pool_desired_size(42);
 
         let store = SqliteCryptoStore::open_with_config(&store_open_config).await.unwrap();
 
@@ -2369,17 +2364,24 @@ mod tests {
 
         // Create a database with version 16
         let tmpdir = tempdir().unwrap();
-        let config = SqliteStoreConfig::new(tmpdir.path()).name(super::DATABASE_NAME);
-        let pool = config.build_pool_of_connections();
+        let config = SqliteStoreConfig::new(tmpdir.path());
+
+        let pool_config = config.pool_config();
+        let runtime_config = config.runtime_config();
+        let path_config = config.path_config(DATABASE_NAME);
+
+        let pool = connection::build_pool_of_connections(pool_config, &path_config, runtime_config);
+
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
+
         let old_data_store = SqliteCryptoStore::create_raw(
             config.secret.clone(),
             pool,
             conn,
-            config.pool_config(),
-            config.runtime_config(),
-            config.full_database_path(),
+            pool_config.clone(),
+            runtime_config,
+            path_config,
         )
         .await
         .unwrap();
@@ -2443,17 +2445,24 @@ mod tests {
 
         // Create a database with version 16
         let tmpdir = tempdir().unwrap();
-        let config = SqliteStoreConfig::new(tmpdir.path()).name(super::DATABASE_NAME);
-        let pool = config.build_pool_of_connections();
+        let config = SqliteStoreConfig::new(tmpdir.path());
+
+        let pool_config = config.pool_config();
+        let runtime_config = config.runtime_config();
+        let path_config = config.path_config(DATABASE_NAME);
+
+        let pool = connection::build_pool_of_connections(pool_config, &path_config, runtime_config);
+
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
+
         let old_data_store = SqliteCryptoStore::create_raw(
             config.secret.clone(),
             pool,
             conn,
-            config.pool_config(),
-            config.runtime_config(),
-            config.full_database_path(),
+            pool_config.clone(),
+            runtime_config,
+            path_config,
         )
         .await
         .unwrap();

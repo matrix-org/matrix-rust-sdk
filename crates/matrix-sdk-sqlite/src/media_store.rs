@@ -17,7 +17,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -43,7 +43,7 @@ use tokio::{
 use tracing::{debug, instrument};
 
 use crate::{
-    OpenStoreError, RuntimeConfig, Secret, SqliteStoreConfig,
+    OpenStoreError, PathConfig, RuntimeConfig, Secret, SqliteStoreConfig,
     connection::{self, Connection, Connections, MaybeConnections, Pool, PoolConfig},
     error::{Error, Result},
     utils::{
@@ -102,10 +102,7 @@ impl SqliteMediaStore {
         path: impl AsRef<Path>,
         passphrase: Option<&str>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(
-            &SqliteStoreConfig::new(path).name(DATABASE_NAME).passphrase(passphrase),
-        )
-        .await
+        Self::open_with_config(&SqliteStoreConfig::new(path).passphrase(passphrase)).await
     }
 
     /// Open the SQLite-based media store at the given path using the given key
@@ -114,7 +111,7 @@ impl SqliteMediaStore {
         path: impl AsRef<Path>,
         key: Option<&[u8]>,
     ) -> Result<Self, OpenStoreError> {
-        Self::open_with_config(&SqliteStoreConfig::new(path).name(DATABASE_NAME).key(key)).await
+        Self::open_with_config(&SqliteStoreConfig::new(path).key(key)).await
     }
 
     /// Open the SQLite-based media store with the config open config.
@@ -124,24 +121,23 @@ impl SqliteMediaStore {
 
         let _timer = timer!("open_with_config");
 
-        fs::create_dir_all(&config.database_path).await.map_err(OpenStoreError::CreateDir)?;
+        let path_config = config.path_config(DATABASE_NAME);
 
-        let runtime_config = config.runtime_config();
-        let full_database_path = config.full_database_path();
-
-        vacuum::convert_to_incremental_auto_vacuum(full_database_path.clone(), &runtime_config)
-            .await;
+        fs::create_dir_all(path_config.database_path()).await.map_err(OpenStoreError::CreateDir)?;
 
         let pool_config = config.pool_config();
+        let runtime_config = config.runtime_config();
 
-        let pool = config.build_pool_of_connections();
+        vacuum::convert_to_incremental_auto_vacuum(&path_config, &runtime_config).await;
+
+        let pool = connection::build_pool_of_connections(pool_config, &path_config, runtime_config);
 
         let this = Self::open_with_pool(
             pool,
             pool_config,
             runtime_config,
             config.secret.clone(),
-            full_database_path,
+            path_config,
         )
         .await?;
 
@@ -158,7 +154,7 @@ impl SqliteMediaStore {
         pool_config: &PoolConfig,
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
-        full_database_path: PathBuf,
+        path_config: PathConfig,
     ) -> Result<Self, OpenStoreError> {
         let conn = pool.get().await?;
 
@@ -185,7 +181,9 @@ impl SqliteMediaStore {
 
         Ok(Self {
             store_cipher,
-            connections: Arc::new(MaybeConnections::new(connections, full_database_path).await),
+            connections: Arc::new(
+                MaybeConnections::new(connections, path_config.full_database_path()).await,
+            ),
             pool_config: pool_config.clone(),
             runtime_config,
             media_service,
@@ -822,8 +820,7 @@ mod tests {
     #[async_test]
     async fn test_pool_size() {
         let tmpdir_path = new_media_store_workspace();
-        let store_open_config =
-            SqliteStoreConfig::new(tmpdir_path).name("test").pool_desired_size(42);
+        let store_open_config = SqliteStoreConfig::new(tmpdir_path).pool_desired_size(42);
 
         let store = SqliteMediaStore::open_with_config(&store_open_config).await.unwrap();
 

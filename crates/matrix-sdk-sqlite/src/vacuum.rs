@@ -35,7 +35,7 @@ use std::{
 use tracing::{info, warn};
 
 use crate::{
-    PoolConfig, RuntimeConfig,
+    PathConfig, PoolConfig, RuntimeConfig,
     connection::{self, MaybeConnections},
     error::{Error, Result},
 };
@@ -70,12 +70,14 @@ const MIN_REMAINING_DISK_SPACE: u64 = 50 * 1024 * 1024;
 /// without auto-vacuum, and the conversion will be tried again the next time
 /// the store is opened.
 pub(crate) async fn convert_to_incremental_auto_vacuum(
-    db_path: PathBuf,
+    path_config: &PathConfig,
     runtime_config: &RuntimeConfig,
 ) {
     if !runtime_config.convert_to_incremental_auto_vacuum {
         return;
     }
+
+    let db_path = path_config.full_database_path();
 
     let result = tokio::task::spawn_blocking(move || -> Result<bool> {
         // A copy might have been left behind if the process was killed during a
@@ -144,7 +146,7 @@ pub(crate) async fn compact_store(
     // Don't reopen a store that was closed on purpose.
     if maybe_connections.lock().await.is_none() {
         return Err(Error::StoreClosed);
-    };
+    }
 
     connection::close_connections(maybe_connections).await;
 

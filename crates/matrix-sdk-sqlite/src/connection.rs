@@ -18,7 +18,7 @@ use std::{ops::Deref, path::PathBuf, sync::Arc};
 
 use tokio::sync::Mutex;
 
-use crate::utils::ConnectionExt;
+use crate::{PathConfig, RuntimeConfig, utils::ConnectionExt};
 
 pub type SqliteConnection = rusqlite::Connection;
 pub type LockedSqliteConnection = Mutex<SqliteConnection>;
@@ -33,13 +33,13 @@ pub struct PoolConfig {
 #[derive(Debug)]
 pub struct SqliteConnectionBuilder {
     pub(crate) full_database_path: PathBuf,
-    runtime_config: crate::RuntimeConfig,
+    runtime_config: RuntimeConfig,
 }
 
 impl SqliteConnectionBuilder {
     /// Creates a new [`ObjectBuilder`] for a database.
     #[must_use]
-    pub(crate) fn new(full_database_path: PathBuf, runtime_config: crate::RuntimeConfig) -> Self {
+    pub(crate) fn new(full_database_path: PathBuf, runtime_config: RuntimeConfig) -> Self {
         Self { full_database_path, runtime_config }
     }
 }
@@ -100,6 +100,18 @@ impl Deref for MaybeConnections {
     }
 }
 
+/// Build a pool of active connections to a particular database.
+pub(crate) fn build_pool_of_connections(
+    pool_config: &PoolConfig,
+    path_config: &PathConfig,
+    runtime_config: RuntimeConfig,
+) -> Pool {
+    flaque::Pool::new(
+        pool_config.desired_size,
+        SqliteConnectionBuilder::new(path_config.full_database_path(), runtime_config),
+    )
+}
+
 /// Close a store by taking its connections out.
 ///
 /// After this returns, any new call to `read()` or `write()` through the store
@@ -146,7 +158,7 @@ pub(crate) async fn close_connections(connections: &MaybeConnections) {
 pub(crate) async fn reopen_connections(
     maybe_connections: &MaybeConnections,
     pool_config: PoolConfig,
-    runtime_config: crate::RuntimeConfig,
+    runtime_config: RuntimeConfig,
 ) -> crate::error::Result<()> {
     let mut connections = maybe_connections.lock().await;
 

@@ -97,8 +97,6 @@ pub enum Base64Variant {
 pub struct SqliteStoreConfig {
     /// Path to the database, without the file name.
     database_path: PathBuf,
-    /// Filename of the database.
-    database_name: Option<OsString>,
     /// Secret to open the store, if any
     secret: Option<Secret>,
     /// The pool configuration for [`flaque`].
@@ -112,7 +110,6 @@ impl fmt::Debug for SqliteStoreConfig {
         formatter
             .debug_struct("SqliteStoreConfig")
             .field("database_path", &self.database_path)
-            .field("database_name", &self.database_name)
             .field("pool_config", &self.pool_config)
             .field("runtime_config", &self.runtime_config)
             .finish_non_exhaustive()
@@ -132,11 +129,8 @@ impl SqliteStoreConfig {
     where
         P: AsRef<Path>,
     {
-        let database_path = database_path.as_ref().to_path_buf();
-
         Self {
-            database_path: database_path.clone(),
-            database_name: None,
+            database_path: database_path.as_ref().to_path_buf(),
             pool_config: PoolConfig {
                 desired_size: max(POOL_MINIMUM_SIZE, num_cpus::get_physical() * 4),
             },
@@ -173,17 +167,6 @@ impl SqliteStoreConfig {
         P: AsRef<Path>,
     {
         self.database_path = path.as_ref().to_path_buf();
-        self
-    }
-
-    /// Override the database name.
-    ///
-    /// This is an internal API, to use by the stores themselves.
-    fn name<N>(mut self, name: N) -> Self
-    where
-        N: AsRef<OsStr>,
-    {
-        self.database_name = Some(name.as_ref().to_owned());
         self
     }
 
@@ -331,6 +314,17 @@ impl SqliteStoreConfig {
         self
     }
 
+    /// Computes a path configuration.
+    pub(crate) fn path_config<N>(&self, database_name: N) -> PathConfig
+    where
+        N: AsRef<OsStr>,
+    {
+        PathConfig {
+            database_path: self.database_path.clone(),
+            database_name: database_name.as_ref().to_owned(),
+        }
+    }
+
     /// Returns the pool configuration.
     pub(crate) fn pool_config(&self) -> &PoolConfig {
         &self.pool_config
@@ -339,27 +333,6 @@ impl SqliteStoreConfig {
     /// Returns the runtime configuration.
     pub(crate) fn runtime_config(&self) -> RuntimeConfig {
         self.runtime_config
-    }
-
-    /// Calculates the full database path.
-    ///
-    /// # Panics
-    ///
-    /// It panics if [`Self::name`] has not been called to set a database name.
-    fn full_database_path(&self) -> PathBuf {
-        self.database_path
-            .join(self.database_name.as_ref().expect("`database_name` must be set at this point"))
-    }
-
-    /// Build a pool of active connections to a particular database.
-    fn build_pool_of_connections(&self) -> connection::Pool {
-        flaque::Pool::new(
-            self.pool_config().desired_size,
-            connection::SqliteConnectionBuilder::new(
-                self.full_database_path(),
-                self.runtime_config,
-            ),
-        )
     }
 }
 
@@ -396,6 +369,28 @@ impl Synchronous {
             Self::Full => "FULL",
             Self::Extra => "EXTRA",
         }
+    }
+}
+
+/// This type represents the database path, name and full path.
+#[derive(Clone)]
+pub(crate) struct PathConfig {
+    /// Path to the database, without the file name.
+    database_path: PathBuf,
+
+    /// Name of the database.
+    database_name: OsString,
+}
+
+impl PathConfig {
+    /// Returns the database path, without the file name.
+    fn database_path(&self) -> &Path {
+        self.database_path.as_ref()
+    }
+
+    /// Calculates the full database path.
+    fn full_database_path(&self) -> PathBuf {
+        self.database_path.join(&self.database_name)
     }
 }
 
