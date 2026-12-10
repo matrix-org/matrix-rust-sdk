@@ -51,11 +51,9 @@ pub async fn collect(
     if !state_changes.global_profiles.is_empty() {
         // Only look at the rooms someone is listening to, to avoid reading the
         // member events of every room.
-        for room in state_store.rooms() {
-            if room.room_member_updates_sender.receiver_count() == 0 {
-                continue;
-            }
-
+        for room in
+            state_store.rooms_matching(|room| room.room_member_updates_sender.receiver_count() > 0)
+        {
             for user_id in state_changes.global_profiles.keys() {
                 match state_store.get_member_event(room.room_id(), user_id).await {
                     Ok(Some(_)) => {

@@ -347,6 +347,14 @@ impl BaseStateStore {
             .collect()
     }
 
+    /// Get the rooms this store knows about that match the given predicate.
+    ///
+    /// Only the matching rooms are cloned, unlike when filtering the result of
+    /// [`BaseStateStore::rooms`].
+    pub(crate) fn rooms_matching(&self, predicate: impl Fn(&Room) -> bool) -> Vec<Room> {
+        self.rooms.read().unwrap().iter().filter(|room| predicate(room)).cloned().collect()
+    }
+
     /// Get a stream of all the rooms changes, in addition to the existing
     /// rooms.
     pub fn rooms_stream(
