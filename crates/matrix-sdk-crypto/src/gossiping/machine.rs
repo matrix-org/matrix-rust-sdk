@@ -2738,4 +2738,71 @@ mod tests {
             "device 1 tried to push the dehydration key despite device 2 being untrusted"
         )
     }
+
+    #[async_test]
+    #[cfg(feature = "unstable-msc3814")]
+    async fn test_dehydration_key_push_claims_olm_session() {
+        use std::iter;
+
+        use assert_matches::assert_matches;
+
+        use crate::{
+            OlmError,
+            machine::test_helpers::{build_session_for_pair, get_machine_pair},
+            store::types::{DEHYDRATION_KEY_SECRET_NAME, DehydratedDeviceKey},
+        };
+
+        // Set up two devices that each have the other's device data, but do not
+        // share an Olm session.
+        let (device1_machine, device2_machine, one_time_keys) =
+            get_machine_pair(User::Alice.into(), User::Alice.into(), false).await;
+
+        let device2 = device1_machine
+            .get_device(device1_machine.user_id(), device2_machine.device_id(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let device1 = device2_machine
+            .get_device(device1_machine.user_id(), device1_machine.device_id(), None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Create a new dehydration key in device 1's machine.
+        let key = DehydratedDeviceKey::new();
+        device1_machine.dehydrated_devices().save_dehydrated_device_pickle_key(&key).await.unwrap();
+
+        // Make both devices trust each other so device 1 will push the key to
+        // device 2, and device 2 receive it.
+        device2.set_trust_state(LocalTrust::Verified);
+        device1_machine.store().save_device_data(&[device2.inner]).await.unwrap();
+        device1.set_trust_state(LocalTrust::Verified);
+        device2_machine.store().save_device_data(&[device1.inner]).await.unwrap();
+
+        // Without an Olm session, pushing the secret from device 1 to device 2
+        // should raise a missing session error.
+        let errors = device1_machine
+            .push_secret_to_verified_devices(SecretName::from(DEHYDRATION_KEY_SECRET_NAME))
+            .await
+            .unwrap();
+        assert_matches!(errors.get(device2_machine.device_id()), Some(OlmError::MissingSession));
+
+        // Device 1 then asks to claim a one-time key for device 2 ...
+        let (_, _) = device1_machine
+            .get_missing_sessions(iter::once(device1_machine.user_id()))
+            .await
+            .unwrap()
+            .expect("device 1 should want a session with device 2");
+
+        // ... and the claim response creates the session.
+        let (device1_machine, device2_machine) =
+            build_session_for_pair(device1_machine, device2_machine, one_time_keys).await;
+
+        // Pushing the dehydration key from device 1 ...
+        push_dehydration_key(&device1_machine, &device2_machine).await;
+
+        // ... should then be received on device 2.
+        let stored = device2_machine.store().load_dehydrated_device_pickle_key().await.unwrap();
+        assert_eq!(stored.map(|k| k.to_base64()), Some(key.to_base64()));
+    }
 }
