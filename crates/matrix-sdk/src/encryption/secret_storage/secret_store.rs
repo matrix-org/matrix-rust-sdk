@@ -459,6 +459,7 @@ impl SecretStore {
             }
         }
 
+        // Import the backup decryption key and attempt to enable backups.
         self.maybe_enable_backups().await?;
 
         Ok(())
