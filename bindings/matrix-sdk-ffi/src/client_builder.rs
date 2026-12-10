@@ -37,7 +37,7 @@ use matrix_sdk::{
     },
 };
 #[cfg(feature = "experimental-x509-identity-verification")]
-use matrix_sdk_base::crypto::x509::{RawX509Signature, ValidityError};
+use matrix_sdk_base::crypto::x509::ValidityError;
 use matrix_sdk_base::{
     DmRoomDefinition,
     crypto::{CollectStrategy, DecryptionSettings, TrustRequirement},
@@ -655,8 +655,11 @@ impl ClientBuilder {
                 fn sign(
                     &self,
                     message: Vec<u8>,
-                ) -> BoxFuture<'_, Result<RawX509Signature, SignatureError>> {
-                    let result = self.0.sign(message.to_vec()).map_err(|e| {
+                ) -> BoxFuture<
+                    '_,
+                    Result<matrix_sdk_base::crypto::x509::RawX509Signature, SignatureError>,
+                > {
+                    let result = self.0.sign(message.to_vec()).map(Into::into).map_err(|e| {
                         SignatureError::X509SigningError(X509SignatureSigningError::Custom(
                             e.into(),
                         ))
@@ -689,9 +692,9 @@ impl ClientBuilder {
                 fn verify(
                     &self,
                     message: &[u8],
-                    sig: &RawX509Signature,
+                    sig: &matrix_sdk_base::crypto::x509::RawX509Signature,
                 ) -> Result<(), X509SignatureVerificationError> {
-                    if self.0.verify(message.to_vec(), sig.clone()) {
+                    if self.0.verify(message.to_vec(), sig.clone().into()) {
                         Ok(())
                     } else {
                         Err(X509SignatureVerificationError::Custom(

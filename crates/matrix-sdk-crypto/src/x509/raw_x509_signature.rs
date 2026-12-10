@@ -46,7 +46,6 @@ use crate::{
 /// [`RawX509Verifier`].
 ///
 /// A simplified representation of the data in the signature object.
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[derive(Debug, Clone)]
 pub struct RawX509Signature {
     /// The raw bytes of the signature.
