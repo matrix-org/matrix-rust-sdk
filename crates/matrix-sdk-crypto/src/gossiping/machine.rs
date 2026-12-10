@@ -2359,7 +2359,8 @@ mod tests {
         assert_eq!(session.session_id(), group_session.session_id())
     }
 
-    /// Set up OlmMachines for the secret-pushing tests
+    /// Set up two `OlmMachine`s belonging to the same account for the
+    /// secret-pushing tests.
     #[cfg(feature = "experimental-push-secrets")]
     async fn set_up_secret_push() -> (
         crate::machine::OlmMachine,
@@ -2370,85 +2371,85 @@ mod tests {
     ) {
         use crate::machine::test_helpers::get_machine_pair_with_setup_sessions_test_helper;
 
-        let (alice_machine, bob_machine) = get_machine_pair_with_setup_sessions_test_helper(
+        let (device1_machine, device2_machine) = get_machine_pair_with_setup_sessions_test_helper(
             User::Alice.into(),
             User::Alice.into(),
             false,
         )
         .await;
 
-        let bob_device = alice_machine
-            .get_device(alice_machine.user_id(), bob_machine.device_id(), None)
+        let device2 = device1_machine
+            .get_device(device1_machine.user_id(), device2_machine.device_id(), None)
             .await
             .unwrap()
             .unwrap();
-        let alice_device = bob_machine
-            .get_device(alice_machine.user_id(), alice_machine.device_id(), None)
+        let device1 = device2_machine
+            .get_device(device1_machine.user_id(), device1_machine.device_id(), None)
             .await
             .unwrap()
             .unwrap();
 
         let decryption_key = crate::store::types::BackupDecryptionKey::new();
-        alice_machine
+        device1_machine
             .backup_machine()
             .save_decryption_key(Some(decryption_key.clone()), None)
             .await
             .unwrap();
 
-        (alice_machine, alice_device, bob_machine, bob_device, decryption_key)
+        (device1_machine, device1, device2_machine, device2, decryption_key)
     }
 
     #[async_test]
     #[cfg(feature = "experimental-push-secrets")]
     async fn test_secret_pushing() {
-        let (alice_machine, _alice_device, _bob_machine, bob_device, _decryption_key) =
+        let (device1_machine, _device1, _device2_machine, device2, _decryption_key) =
             set_up_secret_push().await;
 
         // try to push a secret, but the other device isn't verified, so nothing
         // should happen
-        alice_machine
+        device1_machine
             .inner
             .key_request_machine
             .push_secret_to_verified_devices(SecretName::RecoveryKey)
             .await
             .unwrap();
         {
-            let alice_cache = alice_machine.store().cache().await.unwrap();
-            alice_machine
+            let device1_cache = device1_machine.store().cache().await.unwrap();
+            device1_machine
                 .inner
                 .key_request_machine
-                .collect_incoming_key_requests(&alice_cache)
+                .collect_incoming_key_requests(&device1_cache)
                 .await
                 .unwrap();
         }
 
         let requests =
-            alice_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
+            device1_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
 
         assert_eq!(requests.len(), 0);
 
         // Now the device is trusted, so the secret should be pushed
-        bob_device.set_trust_state(LocalTrust::Verified);
-        alice_machine.store().save_device_data(&[bob_device.inner]).await.unwrap();
+        device2.set_trust_state(LocalTrust::Verified);
+        device1_machine.store().save_device_data(&[device2.inner]).await.unwrap();
 
-        alice_machine
+        device1_machine
             .inner
             .key_request_machine
             .push_secret_to_verified_devices(SecretName::RecoveryKey)
             .await
             .unwrap();
         {
-            let alice_cache = alice_machine.store().cache().await.unwrap();
-            alice_machine
+            let device1_cache = device1_machine.store().cache().await.unwrap();
+            device1_machine
                 .inner
                 .key_request_machine
-                .collect_incoming_key_requests(&alice_cache)
+                .collect_incoming_key_requests(&device1_cache)
                 .await
                 .unwrap();
         }
 
         let requests =
-            alice_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
+            device1_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
 
         assert_eq!(requests.len(), 1);
     }
@@ -2464,49 +2465,49 @@ mod tests {
 
         use crate::EncryptionSyncChanges;
 
-        let (alice_machine, alice_device, bob_machine, bob_device, decryption_key) =
+        let (device1_machine, device1, device2_machine, device2, decryption_key) =
             set_up_secret_push().await;
 
-        // Push the secret to Bob
-        bob_device.set_trust_state(LocalTrust::Verified);
-        alice_machine.store().save_device_data(&[bob_device.inner]).await.unwrap();
+        // Push the secret to the second device.
+        device2.set_trust_state(LocalTrust::Verified);
+        device1_machine.store().save_device_data(&[device2.inner]).await.unwrap();
 
-        alice_machine
+        device1_machine
             .inner
             .key_request_machine
             .push_secret_to_verified_devices(SecretName::RecoveryKey)
             .await
             .unwrap();
         {
-            let alice_cache = alice_machine.store().cache().await.unwrap();
-            alice_machine
+            let device1_cache = device1_machine.store().cache().await.unwrap();
+            device1_machine
                 .inner
                 .key_request_machine
-                .collect_incoming_key_requests(&alice_cache)
+                .collect_incoming_key_requests(&device1_cache)
                 .await
                 .unwrap();
         }
 
         let requests =
-            alice_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
+            device1_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
 
         assert_eq!(requests.len(), 1);
         let request = requests.first().expect("We should have an outgoing to-device request");
 
-        // Since Alice is trusted, we should get the secret
-        alice_device.set_trust_state(LocalTrust::Verified);
-        bob_machine.store().save_device_data(&[alice_device.inner]).await.unwrap();
+        // Since device 1 is trusted, device 2 should receive the secret
+        device1.set_trust_state(LocalTrust::Verified);
+        device2_machine.store().save_device_data(&[device1.inner]).await.unwrap();
         let event: EncryptedToDeviceEvent =
-            request_to_event(bob_machine.user_id(), alice_machine.user_id(), request);
+            request_to_event(device2_machine.user_id(), device1_machine.user_id(), request);
         let event = Raw::from_json(to_raw_value(&event).unwrap());
 
-        let stream = bob_machine.store().secrets_stream();
+        let stream = device2_machine.store().secrets_stream();
         let mut stream = pin!(stream);
 
         let decryption_settings =
             DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
 
-        bob_machine
+        device2_machine
             .receive_sync_changes(
                 EncryptionSyncChanges {
                     to_device_events: vec![event],
@@ -2540,48 +2541,48 @@ mod tests {
 
         use crate::EncryptionSyncChanges;
 
-        let (alice_machine, _alice_device, bob_machine, bob_device, _decryption_key) =
+        let (device1_machine, _device1, device2_machine, device2, _decryption_key) =
             set_up_secret_push().await;
 
-        // Push the secret to Bob
-        bob_device.set_trust_state(LocalTrust::Verified);
-        alice_machine.store().save_device_data(&[bob_device.inner]).await.unwrap();
+        // Push the secret to device 2
+        device2.set_trust_state(LocalTrust::Verified);
+        device1_machine.store().save_device_data(&[device2.inner]).await.unwrap();
 
-        alice_machine
+        device1_machine
             .inner
             .key_request_machine
             .push_secret_to_verified_devices(SecretName::RecoveryKey)
             .await
             .unwrap();
         {
-            let alice_cache = alice_machine.store().cache().await.unwrap();
-            alice_machine
+            let device1_cache = device1_machine.store().cache().await.unwrap();
+            device1_machine
                 .inner
                 .key_request_machine
-                .collect_incoming_key_requests(&alice_cache)
+                .collect_incoming_key_requests(&device1_cache)
                 .await
                 .unwrap();
         }
 
         let requests =
-            alice_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
+            device1_machine.inner.key_request_machine.outgoing_to_device_requests().await.unwrap();
 
         assert_eq!(requests.len(), 1);
         let request = requests.first().expect("We should have an outgoing to-device request");
 
-        // Test receiving the event. Alice isn't trusted, so the secret will be
-        // dropped
+        // Test receiving the event. Device 1 isn't trusted, so the secret
+        // should be dropped
         let event: EncryptedToDeviceEvent =
-            request_to_event(bob_machine.user_id(), alice_machine.user_id(), request);
+            request_to_event(device2_machine.user_id(), device1_machine.user_id(), request);
         let event = Raw::from_json(to_raw_value(&event).unwrap());
 
-        let stream = bob_machine.store().secrets_stream();
+        let stream = device2_machine.store().secrets_stream();
         let mut stream = pin!(stream);
 
         let decryption_settings =
             DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
 
-        bob_machine
+        device2_machine
             .receive_sync_changes(
                 EncryptionSyncChanges {
                     to_device_events: vec![event.clone()],
