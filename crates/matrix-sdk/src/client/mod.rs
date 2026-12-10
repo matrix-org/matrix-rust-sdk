@@ -3504,7 +3504,7 @@ impl Client {
 
     /// Find the IDs of the non-state events in the event cache store that have
     /// expired according to the effective message retention policy of their
-    /// room, as of `now`.
+    /// room, as of `now`, grouped by room.
     ///
     /// This gets the up-to-date retention configuration from the cache, or, if
     /// missing or outdated, from the homeserver with
@@ -3516,7 +3516,8 @@ impl Client {
     /// `max_lifetime`, every non-state event stored in the event cache whose
     /// `origin_server_ts` is strictly older than `now - max_lifetime` is
     /// considered expired. State events are never returned, since they're
-    /// needed to compute the room state.
+    /// needed to compute the room state. Rooms without expired events are not
+    /// part of the returned map.
     ///
     /// See
     /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
@@ -3524,20 +3525,20 @@ impl Client {
     pub async fn find_expired_events(
         &self,
         now: MilliSecondsSinceUnixEpoch,
-    ) -> Result<Vec<OwnedEventId>> {
+    ) -> Result<BTreeMap<OwnedRoomId, Vec<OwnedEventId>>> {
         let config = match self.retention_configuration().await {
             Ok(Some(config)) => config,
             Ok(None) => {
                 warn!(
                     "No server retention configuration found, effective configurations cannot be computed."
                 );
-                return Ok(Vec::new());
+                return Ok(BTreeMap::new());
             }
             Err(error) if error.is_endpoint_not_implemented() => {
                 debug!(
                     "The homeserver doesn't support MSC1763 retention policies, no events expire"
                 );
-                return Ok(Vec::new());
+                return Ok(BTreeMap::new());
             }
             Err(error) => return Err(error.into()),
         };
@@ -3548,7 +3549,7 @@ impl Client {
         };
 
         let now_ms = u64::from(now.get());
-        let mut expired_event_ids = Vec::new();
+        let mut expired_event_ids = BTreeMap::new();
 
         for room in self.rooms() {
             let Some(max_lifetime) = room
@@ -3568,8 +3569,45 @@ impl Client {
                 .find_events_with_state_key_before_timestamp(room.room_id(), None, cutoff_ms)
                 .await?;
 
-            expired_event_ids
-                .extend(events.iter().filter_map(|event| event.event_id().map(ToOwned::to_owned)));
+            let event_ids = events
+                .iter()
+                .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+                .collect::<Vec<_>>();
+
+            if !event_ids.is_empty() {
+                expired_event_ids.insert(room.room_id().to_owned(), event_ids);
+            }
+        }
+
+        Ok(expired_event_ids)
+    }
+
+    /// Remove the events that have expired according to the effective message
+    /// retention policy of their room, as of `now`, from the event cache.
+    ///
+    /// The expired events are found with [`Self::find_expired_events`], then
+    /// they are removed from all the caches of their room, in memory and in
+    /// the store, with [`EventCache::remove_events`].
+    ///
+    /// Returns the IDs of the removed events, grouped by room. If the event
+    /// cache is disabled, nothing is cached, so nothing is removed and no
+    /// request is made.
+    ///
+    /// See
+    /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+    /// for more info.
+    pub async fn remove_expired_events(
+        &self,
+        now: MilliSecondsSinceUnixEpoch,
+    ) -> Result<BTreeMap<OwnedRoomId, Vec<OwnedEventId>>> {
+        let Some(event_cache) = self.event_cache() else {
+            return Ok(BTreeMap::new());
+        };
+
+        let expired_event_ids = self.find_expired_events(now).await?;
+
+        for (room_id, event_ids) in &expired_event_ids {
+            event_cache.remove_events(room_id, event_ids.clone()).await?;
         }
 
         Ok(expired_event_ids)
@@ -7149,7 +7187,13 @@ pub(crate) mod tests {
                 .await;
 
             let expired = client.find_expired_events(now).await.unwrap();
-            assert_eq!(expired, vec![event_id!("$old").to_owned()]);
+            assert_eq!(
+                expired,
+                BTreeMap::from([(
+                    room_with_retention.to_owned(),
+                    vec![event_id!("$old").to_owned()]
+                )])
+            );
         }
 
         // A server default policy applies to the room without a policy too.
@@ -7171,11 +7215,16 @@ pub(crate) mod tests {
                 .mount_as_scoped()
                 .await;
 
-            let mut expired = client.find_expired_events(now).await.unwrap();
-            expired.sort();
+            let expired = client.find_expired_events(now).await.unwrap();
             assert_eq!(
                 expired,
-                vec![event_id!("$old").to_owned(), event_id!("$old_no_retention").to_owned()]
+                BTreeMap::from([
+                    (room_with_retention.to_owned(), vec![event_id!("$old").to_owned()]),
+                    (
+                        room_without_retention.to_owned(),
+                        vec![event_id!("$old_no_retention").to_owned()]
+                    ),
+                ])
             );
         }
 
@@ -7207,10 +7256,13 @@ pub(crate) mod tests {
                 .await;
 
             let mut expired = client.find_expired_events(now).await.unwrap();
-            expired.sort();
+            expired.values_mut().for_each(|event_ids| event_ids.sort());
             assert_eq!(
                 expired,
-                vec![event_id!("$old").to_owned(), event_id!("$recent").to_owned()]
+                BTreeMap::from([(
+                    room_with_retention.to_owned(),
+                    vec![event_id!("$old").to_owned(), event_id!("$recent").to_owned()]
+                )])
             );
         }
 
@@ -7223,6 +7275,74 @@ pub(crate) mod tests {
 
             client.find_expired_events(now).await.unwrap_err();
         }
+    }
+
+    #[async_test]
+    async fn test_remove_expired_events() {
+        const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now = MilliSecondsSinceUnixEpoch(uint!(864_000_000)); // 10 days.
+        let now_ms = u64::from(now.get());
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        // A room with a 1 day `max_lifetime`, with an old and a recent message.
+        let room_id = room_id!("!with_retention:b.c");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:b.c"));
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(
+                        f.event(
+                            RoomRetentionEventContent::new()
+                                .at_most(Duration::from_millis(ONE_DAY_MS))
+                                .unwrap(),
+                        )
+                        .state_key(""),
+                    )
+                    .add_timeline_event(
+                        f.text_msg("old")
+                            .event_id(event_id!("$old"))
+                            .server_ts(now_ms - 2 * ONE_DAY_MS),
+                    )
+                    .add_timeline_event(
+                        f.text_msg("recent")
+                            .event_id(event_id!("$recent"))
+                            .server_ts(now_ms - ONE_DAY_MS / 2),
+                    ),
+            )
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        assert_eq!(room_event_cache.events().await.unwrap().len(), 2);
+
+        let _guard = server
+            .mock_get_retention_configuration()
+            .ok_empty()
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+
+        let removed = client.remove_expired_events(now).await.unwrap();
+        assert_eq!(
+            removed,
+            BTreeMap::from([(room_id.to_owned(), vec![event_id!("$old").to_owned()])])
+        );
+
+        // The expired event is removed from memory and from the store.
+        let events = room_event_cache.events().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id(), Some(event_id!("$recent")));
+
+        let store = match client.event_cache_store().lock().await.unwrap() {
+            MappedCrossProcessLockState::Clean(store)
+            | MappedCrossProcessLockState::Dirty(store) => store,
+        };
+        assert!(store.find_event(room_id, event_id!("$old")).await.unwrap().is_none());
+        assert!(store.find_event(room_id, event_id!("$recent")).await.unwrap().is_some());
     }
 
     #[async_test]
