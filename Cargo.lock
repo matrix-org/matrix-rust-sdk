@@ -2136,9 +2136,9 @@ checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flaque"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b346b56bedff160b12fc2bb1164cd61440e13ac01c9a156512a5b3a6d4036ba"
+checksum = "c0a61f45a8a28370b85579db499737bf09dad70c71729f7e30806ee027aa8a21"
 dependencies = [
  "loom",
 ]
