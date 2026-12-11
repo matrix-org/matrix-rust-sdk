@@ -94,7 +94,11 @@ pub use self::{
     search_backfill::SearchBackfillStrategy,
 };
 use self::{
-    caches::{Caches, room::RoomEventCacheLinkedChunkUpdate, subscriber::AutoShrinkMessage},
+    caches::{
+        Caches,
+        room::{RoomEventCacheLinkedChunkUpdate, StaleThreadSummaries},
+        subscriber::AutoShrinkMessage,
+    },
     states::StateLock,
 };
 
@@ -195,6 +199,10 @@ pub struct EventCacheDropHandles {
     /// The task used to automatically shrink the linked chunks.
     auto_shrink_linked_chunk_task: BackgroundTaskHandle,
 
+    /// The task used to update the summaries of the threads a back-pagination
+    /// of a room has loaded events for.
+    update_stale_thread_summaries_task: BackgroundTaskHandle,
+
     /// A background task listening to room and send queue updates, and
     /// automatically subscribing the user to threads when needed, based on the
     /// semantics of MSC4306.
@@ -225,6 +233,7 @@ impl EventCacheDropHandles {
         event_cache_inner: &Arc<EventCacheInner>,
         event_cache_config: RwLockReadGuard<'_, EventCacheConfig>,
         auto_shrink_receiver: mpsc::Receiver<AutoShrinkMessage>,
+        stale_thread_summaries_receiver: mpsc::UnboundedReceiver<StaleThreadSummaries>,
         #[cfg(feature = "experimental-search")] search_index_receiver: mpsc::UnboundedReceiver<(
             OwnedRoomId,
             Vec<matrix_sdk_base::event_cache::Event>,
@@ -249,6 +258,16 @@ impl EventCacheDropHandles {
                 tasks::auto_shrink_linked_chunk_task(
                     Arc::downgrade(event_cache_inner),
                     auto_shrink_receiver,
+                ),
+            )
+            .abort_on_drop();
+
+        let update_stale_thread_summaries_task = task_monitor
+            .spawn_infinite_task(
+                "event_cache::update_stale_thread_summaries_task",
+                tasks::update_stale_thread_summaries_task(
+                    Arc::downgrade(event_cache_inner),
+                    stale_thread_summaries_receiver,
                 ),
             )
             .abort_on_drop();
@@ -296,6 +315,7 @@ impl EventCacheDropHandles {
         Self {
             ignore_user_list_update_task,
             auto_shrink_linked_chunk_task,
+            update_stale_thread_summaries_task,
             // It is initialised with `EventCache::initialise_redecryptor`. See
             // this method to learn more.
             #[cfg(feature = "e2e-encryption")]
@@ -313,6 +333,7 @@ impl EventCacheDropHandles {
 
         self.ignore_user_list_update_task.abort();
         self.auto_shrink_linked_chunk_task.abort();
+        self.update_stale_thread_summaries_task.abort();
         self.thread_subscriber_task.abort();
 
         #[cfg(feature = "experimental-search")]
@@ -376,6 +397,8 @@ impl EventCache {
             weak_client.get().expect("Unreachable: `client` is still alive, it can be upgraded");
 
         let (auto_shrink_sender, auto_shrink_receiver) = mpsc::channel(32);
+        let (stale_thread_summaries_sender, stale_thread_summaries_receiver) =
+            mpsc::unbounded_channel();
 
         let (thread_subscriber_sender, _thread_subscriber_receiver) = channel(128);
 
@@ -388,6 +411,7 @@ impl EventCache {
             state: StateLock::new(event_cache_store),
             by_room: Default::default(),
             auto_shrink_sender,
+            stale_thread_summaries_sender,
             generic_update_sender,
             linked_chunk_update_sender,
             #[cfg(feature = "e2e-encryption")]
@@ -401,6 +425,7 @@ impl EventCache {
             &inner,
             inner.config.read().unwrap(),
             auto_shrink_receiver,
+            stale_thread_summaries_receiver,
             #[cfg(feature = "experimental-search")]
             search_index_receiver,
             client,
@@ -572,19 +597,7 @@ impl EventCache {
         room_id: &RoomId,
         thread_id: &EventId,
     ) -> Result<Option<ThreadInfo>> {
-        let Some(client) = self.inner.client.get() else {
-            return Ok(None);
-        };
-
-        // We can go directly on the store. I don't think we need to go through
-        // the `State`, as the data cannot be outdated/dirty: the store
-        // is the source of truth.
-        let store = match client.event_cache_store().lock().await? {
-            MappedCrossProcessLockState::Clean(store)
-            | MappedCrossProcessLockState::Dirty(store) => store,
-        };
-
-        Ok(store.load_thread_info(room_id, thread_id, false).await?)
+        self.inner.thread_info(room_id, thread_id).await
     }
 
     /// Forget all caches related to a single room.
@@ -689,6 +702,15 @@ struct EventCacheInner {
     ///
     /// See doc comment of [`tasks::auto_shrink_linked_chunk_task`].
     auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+
+    /// A sender for the threads a back-pagination of a room has loaded events
+    /// for.
+    ///
+    /// Needs to live here, so it may be passed to each [`RoomEventCache`]
+    /// instance.
+    ///
+    /// See doc comment of [`tasks::update_stale_thread_summaries_task`].
+    stale_thread_summaries_sender: mpsc::UnboundedSender<StaleThreadSummaries>,
 
     /// A sender for room generic update.
     ///
@@ -823,6 +845,27 @@ impl EventCacheInner {
         Ok(())
     }
 
+    /// Get the [`ThreadInfo`] of a thread, if any.
+    async fn thread_info(
+        &self,
+        room_id: &RoomId,
+        thread_id: &EventId,
+    ) -> Result<Option<ThreadInfo>> {
+        let Some(client) = self.client.get() else {
+            return Ok(None);
+        };
+
+        // We can go directly on the store. I don't think we need to go through
+        // the `State`, as the data cannot be outdated/dirty: the store
+        // is the source of truth.
+        let store = match client.event_cache_store().lock().await? {
+            MappedCrossProcessLockState::Clean(store)
+            | MappedCrossProcessLockState::Dirty(store) => store,
+        };
+
+        Ok(store.load_thread_info(room_id, thread_id, false).await?)
+    }
+
     /// Return all the event caches associated to a specific room.
     async fn all_caches_for_room(
         &self,
@@ -857,6 +900,7 @@ impl EventCacheInner {
                     self.generic_update_sender.clone(),
                     self.linked_chunk_update_sender.clone(),
                     self.auto_shrink_sender.clone(),
+                    self.stale_thread_summaries_sender.clone(),
                     &self.state,
                     self.back_pagination_queue.get().cloned(),
                 )
@@ -946,6 +990,7 @@ mod tests {
             async {
                 while !(drop_handles.ignore_user_list_update_task.is_finished()
                     && drop_handles.auto_shrink_linked_chunk_task.is_finished()
+                    && drop_handles.update_stale_thread_summaries_task.is_finished()
                     && drop_handles.thread_subscriber_task.is_finished())
                 {
                     sleep(Duration::from_millis(10)).await;
