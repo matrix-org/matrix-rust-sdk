@@ -28,7 +28,6 @@ use tantivy::{
     DateTime, Index, IndexReader, Order, ReloadPolicy, TantivyDocument,
     collector::{Count, MultiCollector, TopDocs},
     directory::error::OpenDirectoryError,
-    merge_policy::LogMergePolicy,
     query::QueryParser,
     schema::Value,
 };
@@ -185,18 +184,8 @@ impl RoomIndex {
     }
 
     /// Get a [`SearchIndexWriter`] for this index.
-    ///
-    /// Every commit creates a segment, and opening an index opens every file of
-    /// every segment, which dominates the cost of opening many room indexes.
-    /// Merge as soon as there are two segments of the same layer, so a room
-    /// index usually stays at a single segment.
     fn writer(&self) -> Result<SearchIndexWriter, IndexError> {
         let writer = self.index.writer(TANTIVY_INDEX_MEMORY_BUDGET)?;
-
-        let mut merge_policy = LogMergePolicy::default();
-        merge_policy.set_min_num_segments(2);
-        writer.set_merge_policy(Box::new(merge_policy));
-
         Ok(SearchIndexWriter::new(writer, self.schema.clone()))
     }
 
@@ -632,6 +621,39 @@ mod tests {
 
         assert_eq!(index.index.searchable_segment_ids().unwrap().len(), 1);
         assert_eq!(index.search("body", 100, None).unwrap().events.len(), 10);
+    }
+
+    #[test]
+    fn test_bulk_remove_and_add_merges_into_a_single_segment() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let mut index = RoomIndexBuilder::new_on_disk(tmpdir.path().to_path_buf(), room_id!("!r"))
+            .unencrypted()
+            .build()
+            .unwrap();
+
+        let make_add = |event_id: &EventId| {
+            RoomIndexOperation::Add(IndexableEvent::new(
+                event_id.to_owned(),
+                event_id.to_owned(),
+                user_id!("@mnt_io:matrix.org").to_owned(),
+                None,
+                "body".to_owned(),
+            ))
+        };
+
+        let ev0 = event_id!("$ev0");
+        let ev1 = event_id!("$ev1");
+        let ev2 = event_id!("$ev2");
+
+        index.execute(make_add(ev0)).unwrap();
+        index.execute(make_add(ev1)).unwrap();
+
+        index
+            .bulk_execute(vec![RoomIndexOperation::Remove(ev0.to_owned()), make_add(ev2)])
+            .unwrap();
+
+        assert_eq!(index.index.searchable_segment_ids().unwrap().len(), 1);
+        assert_eq!(index.search("body", 100, None).unwrap().events.len(), 2);
     }
 
     #[test]
