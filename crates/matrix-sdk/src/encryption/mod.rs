@@ -791,6 +791,38 @@ impl Client {
         Ok(())
     }
 
+    /// Push a secret to all of our other verified devices.
+    ///
+    /// The to-device requests go out with the next batch of outgoing requests.
+    /// A secret that can't be pushed is logged, only a failed key claim is
+    /// returned as an error.
+    #[cfg(feature = "experimental-push-secrets")]
+    pub(crate) async fn push_secret_to_verified_devices(
+        &self,
+        olm_machine: &OlmMachine,
+        secret_name: ruma::events::secret::request::SecretName,
+    ) -> Result<()> {
+        // The push only reaches devices we share an Olm session with, so
+        // claim one-time keys for any of our devices that lack one.
+        {
+            let _lock = self.locks().key_claim_lock.lock().await;
+
+            if let Some((request_id, request)) =
+                olm_machine.get_missing_sessions(iter::once(olm_machine.user_id())).await?
+            {
+                let response = self.send(request).await?;
+                olm_machine.mark_request_as_sent(&request_id, &response).await?;
+            }
+        }
+
+        if let Err(error) = olm_machine.push_secret_to_verified_devices(secret_name.clone()).await
+        {
+            warn!(?secret_name, %error, "Failed to push a secret to our other devices");
+        }
+
+        Ok(())
+    }
+
     /// Upload the E2E encryption keys.
     ///
     /// This uploads the long lived device keys as well as the required amount
