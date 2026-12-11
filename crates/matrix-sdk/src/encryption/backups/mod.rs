@@ -157,26 +157,11 @@ impl Backups {
             // Enable the backup and start the upload of room keys.
             self.enable(olm_machine, backup_key, version).await?;
 
+            // Push the backup key to our own verified devices.
             #[cfg(feature = "experimental-push-secrets")]
-            {
-                // Push the backup key to our own verified devices.
-                // `push_secret_to_verified_devices` depends on having existing
-                // Olm sessions with the devices that the secret is being pushed
-                // to, so make sure we have Olm sessions with all our other
-                // devices.
-                if let Some((txn_id, keys_claim_request)) = olm_machine
-                    .get_missing_sessions(vec![olm_machine.user_id()].into_iter())
-                    .await?
-                {
-                    let keys_claim_response = self.client.send(keys_claim_request).await?;
-                    olm_machine.mark_request_as_sent(&txn_id, &keys_claim_response).await?;
-                }
-
-                // We can ignore errors here because the only way this function
-                // fails is if the secret is not found. But we saved the
-                // decryption key above, so this will never happen.
-                let _ = olm_machine.push_secret_to_verified_devices(SecretName::RecoveryKey).await;
-            }
+            self.client
+                .push_secret_to_verified_devices(olm_machine, SecretName::RecoveryKey)
+                .await?;
 
             Ok(())
         };
