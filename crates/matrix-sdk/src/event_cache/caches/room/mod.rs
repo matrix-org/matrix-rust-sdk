@@ -436,7 +436,9 @@ impl RoomEventCacheInner {
     /// Handle a single event from the `SendQueue`.
     ///
     /// The event is inserted if and only if the cache is not empty.
-    async fn insert_sent_event_from_send_queue(&self, event: Event) -> Result<()> {
+    async fn insert_sent_event_from_send_queue(&self, mut event: Event) -> Result<()> {
+        event.waiting_on_remote_echo = true;
+
         let state = self.state.write().await?;
 
         // Insert the event if the room is not empty, otherwise it can break the
@@ -803,7 +805,7 @@ mod timed_tests {
     use matrix_sdk_base::{
         RoomState,
         event_cache::{
-            Gap,
+            Event, Gap,
             store::{ControlledMemoryStore, EventCacheStore as _, MemoryStore},
         },
         linked_chunk::{
@@ -825,7 +827,10 @@ mod timed_tests {
     use tokio::task::yield_now;
 
     use super::{
-        super::{super::TimelineVectorDiffs, pagination::LoadMoreEventsBackwardsOutcome},
+        super::{
+            super::{TimelineVectorDiffs, states::ReloadPreprocessing},
+            pagination::LoadMoreEventsBackwardsOutcome,
+        },
         MaybeReceiptEventContent, RoomEventCache, RoomEventCacheGenericUpdate,
         RoomEventCacheUpdate,
     };
@@ -1440,6 +1445,191 @@ mod timed_tests {
         let raw_chunks =
             event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id.into())).await.unwrap();
         assert!(raw_chunks.is_empty());
+    }
+
+    async fn sync_events(room_event_cache: &RoomEventCache, events: Vec<Event>) {
+        room_event_cache
+            .handle_joined_room_update(
+                Timeline { limited: false, prev_batch: None, events },
+                MaybeReceiptEventContent::none(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn event_ids(room_event_cache: &RoomEventCache) -> Vec<String> {
+        let events = room_event_cache.events().await.unwrap();
+        events.iter().map(|event| event.event_id().unwrap().to_string()).collect()
+    }
+
+    #[async_test]
+    async fn test_sync_of_sent_events_keeps_them_in_place() {
+        let room_id = TestRoom::Default;
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let ev_x = f.text_msg("x").sender(User::Alice).event_id(event_id!("$x")).into_event();
+        let ev_a = f.text_msg("a").sender(&own_user_id).event_id(event_id!("$a")).into_event();
+        let ev_b = f.text_msg("b").sender(&own_user_id).event_id(event_id!("$b")).into_event();
+
+        sync_events(&room_event_cache, vec![ev_x]).await;
+
+        // The send queue eagerly inserts our sent events.
+        room_event_cache.insert_sent_event_from_send_queue(ev_a.clone()).await.unwrap();
+        room_event_cache.insert_sent_event_from_send_queue(ev_b).await.unwrap();
+
+        let (_, mut stream) = room_event_cache.subscribe().await.unwrap();
+
+        // Sync lags behind, and only returns `$a`: it's replaced in place.
+        sync_events(&room_event_cache, vec![ev_a]).await;
+
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+                stream.recv()
+        );
+        assert_eq!(diffs.len(), 1);
+        assert_let!(VectorDiff::Set { index: 1, .. } = &diffs[0]);
+
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$a", "$b"]);
+    }
+
+    #[async_test]
+    async fn test_sync_inserts_new_events_before_unsynced_sent_events() {
+        let room_id = TestRoom::Default;
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let theirs = |id: &str| {
+            f.text_msg(id).sender(User::Alice).event_id(EventId::parse(id).unwrap()).into_event()
+        };
+        let ours = |id: &str| {
+            f.text_msg(id).sender(&own_user_id).event_id(EventId::parse(id).unwrap()).into_event()
+        };
+
+        sync_events(&room_event_cache, vec![theirs("$x")]).await;
+
+        // The send queue eagerly inserts our sent events.
+        room_event_cache.insert_sent_event_from_send_queue(ours("$a")).await.unwrap();
+
+        // A new event sent right before `$a` goes before it.
+        sync_events(&room_event_cache, vec![theirs("$m"), ours("$a")]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a"]);
+
+        for id in ["$b", "$d"] {
+            room_event_cache.insert_sent_event_from_send_queue(ours(id)).await.unwrap();
+        }
+
+        // New events sent right before and after `$b` go before it and before
+        // `$d`, not synced yet.
+        sync_events(&room_event_cache, vec![theirs("$l"), ours("$b"), theirs("$c")]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$l", "$b", "$c", "$d"]);
+
+        // `$d` is synced along with an event we already had, and new events go
+        // to the back again.
+        sync_events(&room_event_cache, vec![theirs("$c"), ours("$d")]).await;
+        sync_events(&room_event_cache, vec![theirs("$o")]).await;
+        assert_eq!(
+            event_ids(&room_event_cache).await,
+            ["$x", "$m", "$a", "$l", "$b", "$c", "$d", "$o"]
+        );
+    }
+
+    #[async_test]
+    async fn test_gappy_sync_ignores_unsynced_sent_events_before_the_gap() {
+        let room_id = TestRoom::Default;
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let ev_x = f.text_msg("x").sender(User::Alice).event_id(event_id!("$x")).into_event();
+        let ev_a = f.text_msg("a").sender(&own_user_id).event_id(event_id!("$a")).into_event();
+        let ev_y = f.text_msg("y").sender(User::Alice).event_id(event_id!("$y")).into_event();
+        let ev_w = f.text_msg("w").sender(User::Alice).event_id(event_id!("$w")).into_event();
+        let ev_b = f.text_msg("b").sender(&own_user_id).event_id(event_id!("$b")).into_event();
+        let ev_v = f.text_msg("v").sender(User::Alice).event_id(event_id!("$v")).into_event();
+        let ev_u = f.text_msg("u").sender(User::Alice).event_id(event_id!("$u")).into_event();
+
+        sync_events(&room_event_cache, vec![ev_x]).await;
+        room_event_cache.insert_sent_event_from_send_queue(ev_a).await.unwrap();
+
+        // A gappy sync never returns `$a`.
+        room_event_cache
+            .handle_joined_room_update(
+                Timeline { limited: true, prev_batch: Some("gap".to_owned()), events: vec![ev_y] },
+                MaybeReceiptEventContent::none(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        // `$a` is before the gap: new events don't go before it anymore.
+        sync_events(&room_event_cache, vec![ev_w]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$y", "$w"]);
+
+        // The gappy sync skipped `$b` too, but its send response arrives after
+        // it: sync never returns it either.
+        room_event_cache.insert_sent_event_from_send_queue(ev_b).await.unwrap();
+
+        // A sync built before the send response may miss `$b`, but the next one
+        // would have returned it: new events go to the back again.
+        sync_events(&room_event_cache, vec![ev_v]).await;
+        sync_events(&room_event_cache, vec![ev_u]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$y", "$w", "$v", "$b", "$u"]);
+    }
+
+    #[async_test]
+    async fn test_reload_forgets_unsynced_sent_events() {
+        let room_id = TestRoom::Default;
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let ev_x = f.text_msg("x").sender(User::Alice).event_id(event_id!("$x")).into_event();
+        let ev_a = f.text_msg("a").sender(&own_user_id).event_id(event_id!("$a")).into_event();
+        let ev_c = f.text_msg("c").sender(User::Alice).event_id(event_id!("$c")).into_event();
+
+        sync_events(&room_event_cache, vec![ev_x.clone()]).await;
+        room_event_cache.insert_sent_event_from_send_queue(ev_a.clone()).await.unwrap();
+
+        // Everything is forgotten, and sync delivers `$a` again as a new event.
+        let _ = room_event_cache
+            .inner
+            .state
+            .write()
+            .await
+            .unwrap()
+            .reload(ReloadPreprocessing::ForgetAll)
+            .await
+            .unwrap();
+        sync_events(&room_event_cache, vec![ev_x, ev_a]).await;
+
+        // `$a` isn't one of our unsynced sent events anymore: it stays in
+        // place.
+        sync_events(&room_event_cache, vec![ev_c]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$a", "$c"]);
     }
 
     #[async_test]

@@ -187,12 +187,11 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                             None,
                         )
                         .await;
-                    } else {
-                        warn!(
-                            event_index,
-                            "Set update dropped because there wasn't any attached timeline item index."
-                        );
+                    } else if self.items.all_remote_events().get(event_index).is_none() {
+                        warn!(event_index, "Set update dropped because the event is unknown.");
                     }
+                    // Otherwise, the event has no item (an aggregation, or
+                    // hidden), nothing to update.
                 }
 
                 VectorDiff::Remove { index: event_index } => {
