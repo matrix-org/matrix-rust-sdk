@@ -576,17 +576,30 @@ impl DehydratedDevices {
             return Ok(Some(cached));
         }
 
-        let Some(base64) = secret_store.get_secret(dehydration_key_secret_name()).await? else {
-            return if create_if_missing {
-                Ok(Some(self.reset_key(secret_store).await?))
+        // Attempt to import the key, optionally creating it if it is missing.
+        let Some(key) = self.import_key(secret_store).await? else {
+            if create_if_missing {
+                return Ok(Some(self.reset_key(secret_store).await?));
             } else {
-                Ok(None)
-            };
+                return Ok(None);
+            }
         };
 
+        self.cache_key(&key).await?;
+        Ok(Some(key))
+    }
+
+    /// Attempt to import the key from secret storage. Returns `Okay(None)` if
+    /// the key is absent.
+    pub(crate) async fn import_key(
+        &self,
+        secret_store: &SecretStore,
+    ) -> Result<Option<DehydratedDeviceKey>, DehydratedDeviceError> {
+        let Some(base64) = secret_store.get_secret(dehydration_key_secret_name()).await? else {
+            return Ok(None);
+        };
         let bytes = Zeroizing::new(base64_decode(&base64)?);
         let key = DehydratedDeviceKey::from_slice(&bytes)?;
-        self.cache_key(&key).await?;
         Ok(Some(key))
     }
 
