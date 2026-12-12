@@ -2747,9 +2747,10 @@ async fn test_room_unread_notifications() -> Result<(), Error> {
         },
     };
 
+    // The notification counts from the server are ignored.
     assert_matches!(
         room.unread_notification_counts(),
-        UnreadNotificationsCount { highlight_count: 1, notification_count: 2 }
+        UnreadNotificationsCount { highlight_count: 0, notification_count: 0 }
     );
 
     Ok(())
