@@ -201,13 +201,24 @@ mod tests {
 
     #[test]
     fn folder_names_windows_accepts_and_back() {
-        for id in ["!abc:example.org", "!a%3A:x", "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ", "!wéird<>|?*\"\\:x"] {
+        for id in [
+            "!abc:example.org",
+            "!a%3A:x",
+            "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ",
+            "!wéird<>|?*\"\\:x",
+        ] {
             let name = escape(id);
-            assert!(!name.contains(|c: char| "<>:\"/\\|?*".contains(c) || c.is_ascii_control()), "{name}");
+            assert!(
+                !name.contains(|c: char| "<>:\"/\\|?*".contains(c) || c.is_ascii_control()),
+                "{name}"
+            );
             assert_eq!(unescape(&name).as_deref(), Some(id));
         }
         assert_eq!(escape("!abc:example.org"), "!abc%3Aexample.org");
-        assert_eq!(escape("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ"), "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ");
+        assert_eq!(
+            escape("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ"),
+            "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ"
+        );
         assert_eq!(unescape("!bad%3"), None);
         let room = room_id!("!abc:example.org");
         assert_eq!(room_of_index_folder(&index_folder_name(room)).as_deref(), Some(room));
@@ -217,8 +228,13 @@ mod tests {
     #[test]
     fn index_opens_on_disk_for_any_room_id() {
         let dir = std::env::temp_dir().join(format!("mss-folders-{}", std::process::id()));
-        for room in [room_id!("!abc:example.org"), room_id!("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ")] {
-            RoomIndexBuilder::new_on_disk(dir.clone(), room).encrypted("pw").build().expect("opens");
+        for room in
+            [room_id!("!abc:example.org"), room_id!("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ")]
+        {
+            RoomIndexBuilder::new_on_disk(dir.clone(), room)
+                .encrypted("pw")
+                .build()
+                .expect("opens");
             assert!(dir.join(index_folder_name(room)).is_dir());
         }
         fs::remove_dir_all(&dir).ok();
