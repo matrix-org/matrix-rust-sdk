@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use ruma::OwnedRoomId;
+use ruma::{OwnedRoomId, RoomId};
 use tantivy::{
     Index,
     directory::{MmapDirectory, error::OpenDirectoryError},
@@ -18,6 +18,50 @@ use crate::{
     index::RoomIndex,
     schema::{MatrixSearchIndexSchema, RoomMessageSchema},
 };
+
+/// The name of the directory holding the on-disk index of a room.
+///
+/// This is the room ID, except on Windows: Windows file names can't contain
+/// `:` (which every room ID before room version 12 contains), `<>"/\|?*`, or
+/// control characters. There, those characters, and `%` itself, are
+/// percent-encoded (`%3A`). Other platforms keep using the plain room ID, so
+/// existing indexes stay where they are.
+pub fn index_folder_name(room_id: &RoomId) -> String {
+    if cfg!(windows) { escape(room_id.as_str()) } else { room_id.as_str().to_owned() }
+}
+
+/// The room whose index a directory holds: the inverse of
+/// [`index_folder_name`]. Returns `None` for a name that isn't one.
+pub fn room_of_index_folder(name: &str) -> Option<OwnedRoomId> {
+    let id = if cfg!(windows) { unescape(name)? } else { name.to_owned() };
+    RoomId::parse(id).ok()
+}
+
+fn escape(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for c in id.chars() {
+        if c == '%' || c.is_ascii_control() || "<>:\"/\\|?*".contains(c) {
+            out.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unescape(name: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut bytes = name.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
+}
 
 /// Builder for [`RoomIndex`].
 pub struct RoomIndexBuilder {}
@@ -76,7 +120,7 @@ pub struct UnencryptedPhysicalRoomIndexBuilder {
 impl UnencryptedPhysicalRoomIndexBuilder {
     /// Build the [`RoomIndex`]
     pub fn build(&self) -> Result<RoomIndex, IndexError> {
-        let path = self.path.join(self.room_id.as_str());
+        let path = self.path.join(index_folder_name(&self.room_id));
         let mmap_dir = match MmapDirectory::open(path) {
             Ok(dir) => Ok(dir),
             Err(err) => match err {
@@ -111,7 +155,7 @@ impl EncryptedPhysicalRoomIndexBuilder {
     /// An existing index that can't be opened, e.g. because it was encrypted
     /// with another key or in an older format, is deleted and recreated.
     pub fn build(&self) -> Result<RoomIndex, IndexError> {
-        let path = self.path.join(self.room_id.as_str());
+        let path = self.path.join(index_folder_name(&self.room_id));
 
         // Any failure to open recreates the index, as it can't tell a wrong
         // key from other errors.
@@ -146,5 +190,37 @@ impl MemoryRoomIndexBuilder {
         let schema = RoomMessageSchema::new();
         let index = Index::create_in_ram(schema.as_tantivy_schema());
         RoomIndex::new_with(index, schema, &self.room_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::room_id;
+
+    use super::*;
+
+    #[test]
+    fn folder_names_windows_accepts_and_back() {
+        for id in ["!abc:example.org", "!a%3A:x", "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ", "!wéird<>|?*\"\\:x"] {
+            let name = escape(id);
+            assert!(!name.contains(|c: char| "<>:\"/\\|?*".contains(c) || c.is_ascii_control()), "{name}");
+            assert_eq!(unescape(&name).as_deref(), Some(id));
+        }
+        assert_eq!(escape("!abc:example.org"), "!abc%3Aexample.org");
+        assert_eq!(escape("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ"), "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ");
+        assert_eq!(unescape("!bad%3"), None);
+        let room = room_id!("!abc:example.org");
+        assert_eq!(room_of_index_folder(&index_folder_name(room)).as_deref(), Some(room));
+        assert_eq!(room_of_index_folder("not a room"), None);
+    }
+
+    #[test]
+    fn index_opens_on_disk_for_any_room_id() {
+        let dir = std::env::temp_dir().join(format!("mss-folders-{}", std::process::id()));
+        for room in [room_id!("!abc:example.org"), room_id!("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ")] {
+            RoomIndexBuilder::new_on_disk(dir.clone(), room).encrypted("pw").build().expect("opens");
+            assert!(dir.join(index_folder_name(room)).is_dir());
+        }
+        fs::remove_dir_all(&dir).ok();
     }
 }
