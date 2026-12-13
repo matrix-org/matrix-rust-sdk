@@ -27,17 +27,21 @@ use crate::{
 /// percent-encoded (`%3A`). Other platforms keep using the plain room ID, so
 /// existing indexes stay where they are.
 pub fn index_folder_name(room_id: &RoomId) -> String {
-    if cfg!(windows) { escape(room_id.as_str()) } else { room_id.as_str().to_owned() }
+    folder_name(room_id.as_str(), cfg!(windows))
 }
 
 /// The room whose index a directory holds: the inverse of
 /// [`index_folder_name`]. Returns `None` for a name that isn't one.
 pub fn room_of_index_folder(name: &str) -> Option<OwnedRoomId> {
-    let id = if cfg!(windows) { unescape(name)? } else { name.to_owned() };
-    RoomId::parse(id).ok()
+    room_id_of(name, cfg!(windows)).and_then(|id| RoomId::parse(id).ok())
 }
 
-fn escape(id: &str) -> String {
+/// The directory name for `id`; `encode` percent-encodes the characters
+/// Windows refuses in a file name, and `%`.
+fn folder_name(id: &str, encode: bool) -> String {
+    if !encode {
+        return id.to_owned();
+    }
     let mut out = String::with_capacity(id.len());
     for c in id.chars() {
         if c == '%' || c.is_ascii_control() || "<>:\"/\\|?*".contains(c) {
@@ -49,7 +53,11 @@ fn escape(id: &str) -> String {
     out
 }
 
-fn unescape(name: &str) -> Option<String> {
+/// The room ID a directory name stands for: the inverse of [`folder_name`].
+fn room_id_of(name: &str, encoded: bool) -> Option<String> {
+    if !encoded {
+        return Some(name.to_owned());
+    }
     let mut out = Vec::with_capacity(name.len());
     let mut bytes = name.bytes();
     while let Some(b) = bytes.next() {
@@ -205,24 +213,32 @@ mod tests {
             "!abc:example.org",
             "!a%3A:x",
             "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ",
-            "!wéird<>|?*\"\\:x",
+            "!wéird<>|?*\"\\:\u{1}x",
         ] {
-            let name = escape(id);
+            let name = folder_name(id, true);
             assert!(
                 !name.contains(|c: char| "<>:\"/\\|?*".contains(c) || c.is_ascii_control()),
                 "{name}"
             );
-            assert_eq!(unescape(&name).as_deref(), Some(id));
+            assert_eq!(room_id_of(&name, true).as_deref(), Some(id));
+            assert_eq!(folder_name(id, false), id, "other platforms keep the room ID");
+            assert_eq!(room_id_of(id, false).as_deref(), Some(id));
         }
-        assert_eq!(escape("!abc:example.org"), "!abc%3Aexample.org");
+        assert_eq!(folder_name("!abc:example.org", true), "!abc%3Aexample.org");
         assert_eq!(
-            escape("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ"),
+            folder_name("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ", true),
             "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ"
         );
-        assert_eq!(unescape("!bad%3"), None);
+    }
+
+    #[test]
+    fn folder_names_that_are_not_ones() {
+        for name in ["!a%", "!a%3", "!a%A\u{e9}", "!a%zz", "!a%FF"] {
+            assert_eq!(room_id_of(name, true), None, "{name}");
+        }
+        assert_eq!(room_of_index_folder("not a room"), None);
         let room = room_id!("!abc:example.org");
         assert_eq!(room_of_index_folder(&index_folder_name(room)).as_deref(), Some(room));
-        assert_eq!(room_of_index_folder("not a room"), None);
     }
 
     #[test]
