@@ -418,6 +418,7 @@ mod tests {
         serde::Raw,
         user_id,
     };
+    use strass::assert_let;
 
     use crate::{
         DecryptionSettings, EncryptionSettings, OlmMachine, TrustRequirement,
@@ -465,6 +466,20 @@ mod tests {
 
         olm_machine
             .mark_request_as_sent(&TransactionId::new(), &keys_query_response)
+            .await
+            .unwrap();
+    }
+
+    async fn save_identity(machine: &OlmMachine, identity: crate::OtherUserIdentityData) {
+        machine
+            .store()
+            .save_changes(crate::store::types::Changes {
+                identities: crate::store::types::IdentityChanges {
+                    new: vec![identity.into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
             .await
             .unwrap();
     }
@@ -601,6 +616,133 @@ mod tests {
             group_session.session_id(),
             "The session ids of the imported room key and the outbound group session should match"
         );
+    }
+
+    /// A rehydrated device receives room keys into an empty store, so it cannot
+    /// tell that the sender's device is cross-signed. Once the sender's
+    /// identity is known, the room key is trusted, even after the sender's
+    /// device was deleted.
+    #[async_test]
+    async fn test_rehydrated_room_key_from_deleted_cross_signed_device() {
+        let room_id = room_id!("!test:example.org");
+        let alice = get_olm_machine().await;
+        let mut request = alice
+            .dehydrated_devices()
+            .create()
+            .await
+            .unwrap()
+            .keys_for_upload("Foo".to_owned(), &dehydration_key())
+            .await
+            .unwrap();
+        let (key_id, one_time_key) = request.one_time_keys.pop_first().unwrap();
+
+        let carol_id = user_id!("@carol:localhost");
+        let (carol, _) = get_prepared_machine_test_helper(carol_id, false).await;
+        let signing_keys =
+            carol.bootstrap_cross_signing(false).await.unwrap().upload_signing_keys_req;
+        let carol_identity = crate::OtherUserIdentityData::new(
+            signing_keys.master_key.unwrap().try_into().unwrap(),
+            signing_keys.self_signing_key.unwrap().try_into().unwrap(),
+        )
+        .unwrap();
+        let mut carol_device_keys = carol
+            .get_device(carol_id, carol.device_id(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_device_keys()
+            .clone();
+        carol
+            .store()
+            .private_identity()
+            .lock()
+            .await
+            .sign_device_keys(&mut carol_device_keys)
+            .await
+            .unwrap();
+        receive_device_keys(&carol, carol_id, carol.device_id(), carol_device_keys.to_raw()).await;
+
+        // Room keys go only to dehydrated devices that their owner signed.
+        let alice_keys =
+            alice.bootstrap_cross_signing(false).await.unwrap().upload_signing_keys_req;
+        let alice_identity = crate::OtherUserIdentityData::new(
+            alice_keys.master_key.unwrap().try_into().unwrap(),
+            alice_keys.self_signing_key.unwrap().try_into().unwrap(),
+        )
+        .unwrap();
+        save_identity(&carol, alice_identity).await;
+        receive_device_keys(&carol, user_id(), &request.device_id, request.device_keys).await;
+        create_session(&carol, user_id(), &request.device_id, key_id, one_time_key).await;
+        let to_device_requests = carol
+            .share_room_key(room_id, iter::once(user_id()), EncryptionSettings::default())
+            .await
+            .unwrap();
+        let room_key_event = json_convert(&ToDeviceEvent::new(
+            carol_id.to_owned(),
+            to_device_requests_to_content(to_device_requests),
+        ))
+        .unwrap();
+        let encrypted = carol
+            .encrypt_room_event(
+                room_id,
+                ruma::events::AnyMessageLikeEventContent::RoomMessage(
+                    ruma::events::room::message::RoomMessageEventContent::text_plain("Hello"),
+                ),
+            )
+            .await
+            .unwrap();
+        let event = json_convert(&serde_json::json!({
+            "event_id": "$xxxxx:example.org",
+            "origin_server_ts": ruma::MilliSecondsSinceUnixEpoch::now(),
+            "sender": carol_id,
+            "type": "m.room.encrypted",
+            "content": encrypted.content,
+        }))
+        .unwrap();
+
+        let bob = get_olm_machine().await;
+        let untrusted =
+            DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+        bob.dehydrated_devices()
+            .rehydrate(&dehydration_key(), &request.device_id, request.device_data)
+            .await
+            .unwrap()
+            .receive_events(vec![room_key_event], &untrusted)
+            .await
+            .unwrap();
+
+        let session = bob
+            .store()
+            .get_inbound_group_session(
+                room_id,
+                carol
+                    .inner
+                    .group_session_manager
+                    .get_outbound_group_session(room_id)
+                    .unwrap()
+                    .session_id(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_let!(crate::olm::SenderData::DeviceInfo { device_keys, .. } = &session.sender_data);
+        assert_eq!(
+            device_keys.signatures.get(carol_id).map(|s| s.len()),
+            Some(2),
+            "The device keys sent with the room key should be cross-signed"
+        );
+
+        let mut forget_carol_devices = KeysQueryResponse::new();
+        forget_carol_devices.device_keys.insert(carol_id.to_owned(), Default::default());
+        bob.mark_request_as_sent(&TransactionId::new(), &forget_carol_devices).await.unwrap();
+        save_identity(&bob, carol_identity).await;
+
+        let cross_signed_or_legacy = DecryptionSettings {
+            sender_device_trust_requirement: TrustRequirement::CrossSignedOrLegacy,
+        };
+        bob.decrypt_room_event(&event, room_id, &cross_signed_or_legacy)
+            .await
+            .expect("The room key of a cross-signed device should be trusted");
     }
 
     #[async_test]
