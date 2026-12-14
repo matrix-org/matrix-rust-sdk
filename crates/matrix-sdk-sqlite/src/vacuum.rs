@@ -133,10 +133,6 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(
 /// release their connections. If they don't, e.g. because they wait for
 /// another connection of this store, the compaction is abandoned, so it never
 /// deadlocks.
-///
-/// The connections are rebuilt even if the compaction failed. Rebuilding them
-/// is retried a few times, so that a transient error doesn't leave the store
-/// closed.
 pub(crate) async fn compact_store(
     maybe_connections: &MaybeConnections,
     pool_config: PoolConfig,
