@@ -97,7 +97,7 @@ jobs:
         run: cargo codspeed build -p benchmarks --bench ${{ matrix.benchmark }} --features codspeed
 
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524
         with:
           run: cargo codspeed run
           mode: simulation
