@@ -939,12 +939,17 @@ mod tests {
         let private_identity = PrivateCrossSigningIdentity::new(user_id().to_owned());
         let master_key = private_identity.master_public_key().await.unwrap();
         let master_key = master_key.get_first_key().unwrap().to_owned();
+        let identity = private_identity.to_public_identity().await.unwrap();
 
         let store = VerificationStore {
             account: account.static_data.clone(),
             inner: store,
             private_identity: Mutex::new(private_identity).into(),
         };
+
+        let mut changes = Changes::default();
+        changes.identities.new.push(identity.into());
+        store.save_changes(changes).await.unwrap();
 
         let flow_id = FlowId::ToDevice("test_transaction".into());
 
@@ -999,7 +1004,9 @@ mod tests {
             let alice_account = Account::with_device_id(user_id(), device_id());
             let store = memory_store(alice_account.user_id(), alice_account.device_id());
 
-            let private_identity = PrivateCrossSigningIdentity::new(user_id().to_owned());
+            // Alice is the device that doesn't trust the master key, so she
+            // doesn't hold any of the private cross-signing keys.
+            let private_identity = PrivateCrossSigningIdentity::empty(user_id());
 
             let store = VerificationStore {
                 account: alice_account.static_data.clone(),
@@ -1038,7 +1045,8 @@ mod tests {
 
             let bob_store = memory_store(bob_account.user_id(), bob_account.device_id());
 
-            let private_identity = PrivateCrossSigningIdentity::new(user_id().to_owned());
+            // Bob holds the private keys of the identity both devices know
+            // about.
             let bob_store = VerificationStore {
                 account: bob_account.static_data.clone(),
                 inner: bob_store,
