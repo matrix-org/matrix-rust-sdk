@@ -551,6 +551,19 @@ impl DehydratedDevices {
         let key = DehydratedDeviceKey::new();
         secret_store.put_secret(dehydration_key_secret_name(), &key.to_base64()).await?;
         self.cache_key(&key).await?;
+
+        // The key is already saved, so a failed push must not fail the reset.
+        // Other devices can still fetch the key from Secret Storage.
+        let olm = self.client.olm_machine().await;
+        if let Some(machine) = olm.as_ref()
+            && let Err(error) = self
+                .client
+                .push_secret_to_verified_devices(machine, dehydration_key_secret_name())
+                .await
+        {
+            warn!(%error, "Failed to push the new dehydration key to our other devices");
+        }
+
         Ok(key)
     }
 
