@@ -16,18 +16,41 @@
 
 use std::{ops::Deref, path::PathBuf, sync::Arc};
 
+use matrix_sdk_common::executor::{JoinError, spawn_blocking};
 use tokio::sync::Mutex;
 
+use super::error;
 use crate::{PathConfig, RuntimeConfig, utils::ConnectionExt};
 
 pub type SqliteConnection = rusqlite::Connection;
-pub type LockedSqliteConnection = Mutex<SqliteConnection>;
-pub type Connection = flaque::Object<LockedSqliteConnection, flaque::Sync<SqliteConnectionBuilder>>;
-pub type Pool = flaque::Pool<LockedSqliteConnection, flaque::Sync<SqliteConnectionBuilder>>;
+pub type AsyncSqliteConnection = ToAsync<SqliteConnection>;
+pub type Connection = flaque::Object<AsyncSqliteConnection, flaque::Sync<SqliteConnectionBuilder>>;
+pub type Pool = flaque::Pool<AsyncSqliteConnection, flaque::Sync<SqliteConnectionBuilder>>;
 
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
     pub desired_size: usize,
+}
+
+pub struct ToAsync<T> {
+    value: Arc<Mutex<T>>,
+}
+
+impl<T> ToAsync<T> {
+    fn new(value: T) -> Self {
+        Self { value: Arc::new(Mutex::new(value)) }
+    }
+
+    pub async fn on<F, O>(&self, f: F) -> Result<O, JoinError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut T) -> O + Send + 'static,
+        O: Send + 'static,
+    {
+        let mut value = self.value.clone().lock_owned().await;
+
+        spawn_blocking(move || f(&mut value)).await
+    }
 }
 
 #[derive(Debug)]
@@ -44,17 +67,17 @@ impl SqliteConnectionBuilder {
     }
 }
 
-impl flaque::SyncBuilder<LockedSqliteConnection> for SqliteConnectionBuilder {
+impl flaque::SyncBuilder<AsyncSqliteConnection> for SqliteConnectionBuilder {
     type Error = rusqlite::Error;
 
-    fn build_object(&self) -> Result<LockedSqliteConnection, Self::Error> {
+    fn build_object(&self) -> Result<AsyncSqliteConnection, Self::Error> {
         let full_database_path = self.full_database_path.clone();
         let pragmas = self.runtime_config.connection_pragmas();
 
         let conn = rusqlite::Connection::open(full_database_path)?;
         conn.execute_batch(&pragmas)?;
 
-        Ok(Mutex::new(conn))
+        Ok(ToAsync::new(conn))
     }
 }
 
@@ -119,12 +142,12 @@ pub(crate) fn build_pool_of_connections(
 /// [`reopen_connections`] is called.
 ///
 /// Idempotent: if the store is already closed this is a no-op.
-pub(crate) async fn close_connections(connections: &MaybeConnections) {
+pub(crate) async fn close_connections(connections: &MaybeConnections) -> Result<(), error::Error> {
     let mut connections = connections.lock().await;
 
     let Some(connections) = connections.take() else {
         // Already closed — idempotent.
-        return;
+        return Ok(());
     };
 
     let Connections { pool, write_connection } = connections;
@@ -134,9 +157,11 @@ pub(crate) async fn close_connections(connections: &MaybeConnections) {
 
         // Flush WAL and release locks while we still own the connection.
         let _ = write_connection
-            .lock()
-            .await
-            .execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA wal_checkpoint(TRUNCATE);");
+            .on(|connection| {
+                connection
+                    .execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA wal_checkpoint(TRUNCATE);")
+            })
+            .await?;
     }
 
     // Free this `write_connection` clone. It may not drop the
@@ -148,8 +173,9 @@ pub(crate) async fn close_connections(connections: &MaybeConnections) {
     // Close the pool, wait on all connections to come back home. It's
     // impossible to get a new connection while closing, or once closed.
     let _pool = pool.close().await;
-
     // Now the pool is going to be dropped. Bye bye.
+
+    Ok(())
 }
 
 /// Resume a store by rebuilding its connections.
@@ -159,7 +185,7 @@ pub(crate) async fn reopen_connections(
     maybe_connections: &MaybeConnections,
     pool_config: PoolConfig,
     runtime_config: RuntimeConfig,
-) -> crate::error::Result<()> {
+) -> error::Result<()> {
     let mut connections = maybe_connections.lock().await;
 
     if connections.is_some() {

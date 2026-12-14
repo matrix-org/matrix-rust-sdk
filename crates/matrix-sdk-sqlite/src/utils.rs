@@ -23,6 +23,7 @@ use std::{
 use async_trait::async_trait;
 use base64::Engine as _;
 use itertools::Itertools;
+use matrix_sdk_common::executor::JoinError;
 use matrix_sdk_store_encryption::{EncryptableValue, StoreCipher};
 use ruma::{OwnedEventId, OwnedRoomId, serde::Raw, time::SystemTime};
 use rusqlite::{
@@ -347,6 +348,22 @@ fn is_busy_error(error: &rusqlite::Error) -> bool {
     )
 }
 
+pub(super) fn map_on_err(error: JoinError) -> rusqlite::Error {
+    if error.is_cancelled() {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT), None)
+    } else {
+        let panic = error.into_panic();
+
+        if let Some(message) = panic.downcast_ref::<String>() {
+            panic!("Panic with message: {message}");
+        } else if let Some(message) = panic.downcast_ref::<&'static str>() {
+            panic!("Panic with message: {message}");
+        }
+
+        panic!("Panic with no message");
+    }
+}
+
 #[async_trait]
 impl ConnectionExt for Connection {
     async fn execute<P>(
@@ -357,11 +374,17 @@ impl ConnectionExt for Connection {
     where
         P: Params + Send + 'static,
     {
-        self.lock().await.execute(sql.as_ref(), params)
+        self.on(move |connection| connection.execute(sql.as_ref(), params))
+            .await
+            .map_err(map_on_err)
+            .flatten()
     }
 
     async fn execute_batch(&self, sql: impl AsRef<str> + Send + 'static) -> rusqlite::Result<()> {
-        self.lock().await.execute_batch(sql.as_ref())
+        self.on(move |connection| connection.execute_batch(sql.as_ref()))
+            .await
+            .map_err(map_on_err)
+            .flatten()
     }
 
     async fn prepare<T, F>(
@@ -373,7 +396,10 @@ impl ConnectionExt for Connection {
         T: Send + 'static,
         F: FnOnce(Statement<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        f(self.lock().await.prepare(sql.as_ref())?)
+        self.on(move |connection| f(connection.prepare(sql.as_ref())?))
+            .await
+            .map_err(map_on_err)
+            .flatten()
     }
 
     async fn query_row<T, P, F>(
@@ -387,7 +413,10 @@ impl ConnectionExt for Connection {
         P: Params + Send + 'static,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        self.lock().await.query_row(sql.as_ref(), params, f)
+        self.on(move |connection| connection.query_row(sql.as_ref(), params, f))
+            .await
+            .map_err(map_on_err)
+            .flatten()
     }
 
     async fn query_one<T, P, F>(
@@ -401,7 +430,10 @@ impl ConnectionExt for Connection {
         P: Params + Send + 'static,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        self.lock().await.query_one(sql.as_ref(), params, f)
+        self.on(move |connection| connection.query_one(sql.as_ref(), params, f))
+            .await
+            .map_err(map_on_err)
+            .flatten()
     }
 
     async fn query_many<T, P, F>(
@@ -415,7 +447,12 @@ impl ConnectionExt for Connection {
         P: Params + Send + 'static,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        self.lock().await.prepare(sql.as_ref())?.query_and_then(params, f)?.collect()
+        self.on(move |connection| {
+            connection.prepare(sql.as_ref())?.query_and_then(params, f)?.collect()
+        })
+        .await
+        .map_err(map_on_err)
+        .flatten()
     }
 
     async fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
@@ -424,11 +461,16 @@ impl ConnectionExt for Connection {
         E: From<rusqlite::Error> + Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
     {
-        let mut conn = self.lock().await;
-        let txn = conn.transaction()?;
-        let result = f(&txn)?;
-        txn.commit()?;
-        Ok(result)
+        self.on(move |connection| -> Result<T, E> {
+            let txn = connection.transaction()?;
+            let result = f(&txn)?;
+            txn.commit()?;
+            Ok(result)
+        })
+        .await
+        .map_err(map_on_err)
+        .map_err(E::from)
+        .flatten()
     }
 
     async fn with_immediate_transaction<T, E, F>(&self, f: F) -> Result<T, E>
@@ -437,28 +479,32 @@ impl ConnectionExt for Connection {
         E: From<rusqlite::Error> + Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
     {
-        let mut conn = self.lock().await;
+        self.on(move |connection| {
+            // Start the transaction in IMMEDIATE mode since all updates may
+            // cause writes, to avoid read transactions upgrading to write mode
+            // and causing SQLITE_BUSY errors. See also:
+            // https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions
+            connection.set_transaction_behavior(TransactionBehavior::Immediate);
 
-        // Start the transaction in IMMEDIATE mode since all updates may
-        // cause writes, to avoid read transactions upgrading to write mode
-        // and causing SQLITE_BUSY errors. See also:
-        // https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions
-        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+            let run_and_catch = || -> Result<T, E> {
+                let txn = connection.transaction()?;
+                let result = f(&txn)?;
+                txn.commit()?;
+                Ok(result)
+            };
 
-        let run_and_catch = || -> Result<T, E> {
-            let txn = conn.transaction()?;
-            let res = f(&txn)?;
-            txn.commit()?;
-            Ok(res)
-        };
+            let result = run_and_catch();
 
-        let result = run_and_catch();
+            // Reset the transaction behaviour to use Deferred, after this
+            // transaction has been run, whether it was successful or not.
+            connection.set_transaction_behavior(TransactionBehavior::Deferred);
 
-        // Reset the transaction behavior to use Deferred, after this
-        // transaction has been run, whether it was successful or not.
-        conn.set_transaction_behavior(TransactionBehavior::Deferred);
-
-        result
+            result
+        })
+        .await
+        .map_err(map_on_err)
+        .map_err(E::from)
+        .flatten()
     }
 
     async fn chunk_large_query_over<Query, Res>(
@@ -777,7 +823,10 @@ pub(crate) trait KeyValueStoreConnectionExt: ConnectionExt {
 impl KeyValueStoreConnectionExt for Connection {
     async fn set_kv(&self, key: &str, value: Vec<u8>) -> rusqlite::Result<()> {
         let key = key.to_owned();
-        self.lock().await.set_kv(&key, &value)?;
+        self.on(move |connection| connection.set_kv(&key, &value))
+            .await
+            .map_err(map_on_err)
+            .flatten()?;
 
         Ok(())
     }
@@ -788,14 +837,18 @@ impl KeyValueStoreConnectionExt for Connection {
         value: T,
     ) -> Result<()> {
         let key = key.to_owned();
-        self.lock().await.set_serialized_kv(&key, value)?;
+        self.on(move |connection| connection.set_serialized_kv(&key, value))
+            .await
+            .map_err(map_on_err)
+            .map_err(Error::from)
+            .flatten()?;
 
         Ok(())
     }
 
     async fn clear_kv(&self, key: &str) -> rusqlite::Result<()> {
         let key = key.to_owned();
-        self.lock().await.clear_kv(&key)?;
+        self.on(move |connection| connection.clear_kv(&key)).await.map_err(map_on_err).flatten()?;
 
         Ok(())
     }

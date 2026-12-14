@@ -29,7 +29,7 @@ use std::{
 mod sys {
     pub use tokio::{
         runtime::{Handle, Runtime},
-        task::{AbortHandle, JoinError, JoinHandle, spawn},
+        task::{AbortHandle, JoinError, JoinHandle, spawn, spawn_blocking},
     };
 }
 
@@ -143,6 +143,14 @@ mod sys {
         });
 
         JoinHandle { remote_handle: Some(remote_handle), abort_handle }
+    }
+
+    pub fn spawn_blocking<F, O>(f: F) -> JoinHandle<O>
+    where
+        F: FnOnce() -> O + 'static,
+        O: 'static,
+    {
+        unimplemented!("`spawn_blocking` is not implemented on `wasm32-unknown-*` yet");
     }
 }
 

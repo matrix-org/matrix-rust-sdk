@@ -1921,7 +1921,7 @@ impl CryptoStore for SqliteCryptoStore {
     }
 
     async fn close(&self) -> Result<()> {
-        connection::close_connections(&self.connections).await;
+        connection::close_connections(&self.connections).await?;
         Ok(())
     }
 

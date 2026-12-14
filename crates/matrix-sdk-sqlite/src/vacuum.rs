@@ -144,7 +144,7 @@ pub(crate) async fn compact_store(
         return Err(Error::StoreClosed);
     }
 
-    connection::close_connections(maybe_connections).await;
+    connection::close_connections(maybe_connections).await?;
 
     let db_path = maybe_connections.full_database_path.clone();
 

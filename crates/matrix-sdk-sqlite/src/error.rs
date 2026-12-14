@@ -21,6 +21,7 @@ use matrix_sdk_base::event_cache::store::EventCacheStoreError;
 use matrix_sdk_base::media::store::MediaStoreError;
 #[cfg(feature = "state-store")]
 use matrix_sdk_base::store::StoreError as StateStoreError;
+use matrix_sdk_common::executor::JoinError;
 #[cfg(feature = "crypto-store")]
 use matrix_sdk_crypto::CryptoStoreError;
 use thiserror::Error;
@@ -71,6 +72,9 @@ pub enum OpenStoreError {
 pub enum Error {
     #[error(transparent)]
     Sqlite(rusqlite::Error),
+
+    #[error(transparent)]
+    AsyncSqlite(#[from] JoinError),
 
     #[error("Failed to compute the maximum variable number from {0}")]
     SqliteMaximumVariableNumber(i32),

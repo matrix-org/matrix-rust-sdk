@@ -48,7 +48,7 @@ use crate::{
     error::{Error, Result},
     utils::{
         ConnectionExt, EncryptableStore, KeyValueStoreConnectionExt,
-        KeyValueStoreSqliteConnectionExt, TransactionExt, time_to_timestamp,
+        KeyValueStoreSqliteConnectionExt, TransactionExt, map_on_err, time_to_timestamp,
     },
     vacuum,
 };
@@ -202,7 +202,11 @@ impl SqliteMediaStore {
         // support must be enabled on a per-connection basis. Execute it every
         // time we try to get a connection, since we can't guarantee a previous
         // connection did enable it before.
-        new_read_connection.lock().await.execute_batch("PRAGMA foreign_keys = ON;")?;
+        new_read_connection
+            .on(|connection| connection.execute_batch("PRAGMA foreign_keys = ON;"))
+            .await
+            .map_err(map_on_err)
+            .flatten()?;
 
         Ok(new_read_connection)
     }
@@ -243,7 +247,7 @@ impl SqliteMediaStore {
     }
 
     pub async fn close(&self) -> Result<()> {
-        connection::close_connections(&self.connections).await;
+        connection::close_connections(&self.connections).await?;
         Ok(())
     }
 
