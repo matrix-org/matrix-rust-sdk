@@ -145,7 +145,7 @@ mod sys {
         JoinHandle { remote_handle: Some(remote_handle), abort_handle }
     }
 
-    pub fn spawn_blocking<F, O>(f: F) -> JoinHandle<O>
+    pub fn spawn_blocking<F, O>(_f: F) -> JoinHandle<O>
     where
         F: FnOnce() -> O + 'static,
         O: 'static,
