@@ -366,9 +366,9 @@ pub trait NotificationEventListener: SyncOutsideWasm + SendOutsideWasm {
     /// Called when an event that should be notified about has been received
     /// in the room with the given ID.
     ///
-    /// `event` is either a timeline event whose push actions include
-    /// `notify`, or an invite of the current user to the room.
-    fn on_notification_event(&self, room_id: String, event: NotificationEvent);
+    /// The event of `notification` is either a timeline event whose push
+    /// actions include `notify`, or an invite of the current user to the room.
+    fn on_notification_event(&self, room_id: String, notification: NotificationItem);
 }
 
 /// A foreign trait for low-level types which can sign messages using an
@@ -606,10 +606,15 @@ impl Client {
                     // calling it.
                     let Some(listener) = listener_slot.read().unwrap().clone() else { return };
 
-                    if let Some(event) =
-                        notification_event_from_sync(notification.event, room.own_user_id())
-                    {
-                        listener.on_notification_event(room.room_id().to_string(), event);
+                    if !is_reported_to_notification_event_listener(
+                        &notification.event,
+                        room.own_user_id(),
+                    ) {
+                        return;
+                    }
+
+                    if let Some(item) = notification_item_from_sync(notification, &room).await {
+                        listener.on_notification_event(room.room_id().to_string(), item);
                     }
                 }
             })
@@ -1287,8 +1292,9 @@ impl Client {
             .await;
     }
 
-    /// Set, or unset with `None`, the listener called with the events that
-    /// should be notified about, as they are received through sync.
+    /// Set, or unset with `None`, the listener called with a
+    /// [`NotificationItem`] for each event that should be notified about, as
+    /// they are received through sync.
     ///
     /// The listener is called for each:
     ///
@@ -3201,37 +3207,27 @@ impl TryFrom<SdkToDeviceMessage> for ToDeviceMessage {
     }
 }
 
-/// The [`NotificationEvent`] to report to a [`NotificationEventListener`] for
-/// the event of a notification computed during sync, if any.
+/// Whether the event of a notification computed during sync must be reported to
+/// a [`NotificationEventListener`].
 ///
 /// The SDK computes a notification for every event whose push actions include
 /// `notify`. For a room the current user is invited to, that may be any of the
 /// room's stripped state events: only the current user's invite is reported.
-fn notification_event_from_sync(
-    event: RawAnySyncOrStrippedTimelineEvent,
+fn is_reported_to_notification_event_listener(
+    event: &RawAnySyncOrStrippedTimelineEvent,
     own_user_id: &UserId,
-) -> Option<NotificationEvent> {
+) -> bool {
     match event {
-        RawAnySyncOrStrippedTimelineEvent::Sync(raw) => match raw.deserialize() {
-            Ok(event) => Some(NotificationEvent::Timeline {
-                event: Arc::new(crate::event::TimelineEvent(Box::new(event))),
-            }),
-            Err(err) => {
-                tracing::warn!("Failed to deserialize notifying timeline event: {err}");
-                None
-            }
-        },
+        RawAnySyncOrStrippedTimelineEvent::Sync(_) => true,
         RawAnySyncOrStrippedTimelineEvent::Stripped(raw) => match raw.deserialize() {
-            Ok(AnyStrippedStateEvent::RoomMember(member))
-                if member.state_key == own_user_id
-                    && member.content.membership == MembershipState::Invite =>
-            {
-                Some(NotificationEvent::Invite { sender: member.sender.to_string() })
+            Ok(AnyStrippedStateEvent::RoomMember(member)) => {
+                member.state_key == own_user_id
+                    && member.content.membership == MembershipState::Invite
             }
-            Ok(_) => None,
+            Ok(_) => false,
             Err(err) => {
                 tracing::warn!("Failed to deserialize notifying stripped state event: {err}");
-                None
+                false
             }
         },
     }
@@ -3242,8 +3238,20 @@ async fn notification_handler(
     room: matrix_sdk::Room,
     listener: Arc<Box<dyn SyncNotificationListener>>,
 ) {
-    let room_id = room.room_id().to_string();
+    if let Some(item) = notification_item_from_sync(notification, &room).await {
+        listener.on_notification(item, room.room_id().to_string());
+    }
+}
 
+/// Build the [`NotificationItem`] of a notification computed during sync, in
+/// the given room.
+///
+/// Returns `None` if the event can't be deserialized, or if information about
+/// the room is missing.
+async fn notification_item_from_sync(
+    notification: Notification,
+    room: &matrix_sdk::Room,
+) -> Option<NotificationItem> {
     // Extract information about the actions
     let is_noisy = notification.actions.iter().any(|a| a.sound().is_some());
     let has_mention = notification.actions.iter().any(|a| a.is_highlight());
@@ -3275,7 +3283,7 @@ async fn notification_handler(
                 }
                 Err(err) => {
                     tracing::warn!("Failed to deserialize timeline event: {err}");
-                    return;
+                    return None;
                 }
             }
         }
@@ -3290,7 +3298,7 @@ async fn notification_handler(
                 }
                 Err(err) => {
                     tracing::warn!("Failed to deserialize stripped state event: {err}");
-                    return;
+                    return None;
                 }
             }
         }
@@ -3313,14 +3321,14 @@ async fn notification_handler(
         Ok(name) => name.to_string(),
         Err(err) => {
             tracing::warn!("Failed to calculate the room's display name: {err}");
-            return;
+            return None;
         }
     };
     let is_direct = match room.is_direct().await {
         Ok(is_direct) => is_direct,
         Err(err) => {
             tracing::warn!("Failed to determine if room is direct or not: {err}");
-            return;
+            return None;
         }
     };
     let room_info = NotificationRoomInfo {
@@ -3353,19 +3361,16 @@ async fn notification_handler(
         ),
     };
 
-    listener.on_notification(
-        NotificationItem {
-            event,
-            raw_event,
-            sender_info,
-            room_info,
-            is_noisy: Some(is_noisy),
-            has_mention: Some(has_mention),
-            thread_id,
-            actions: Some(actions),
-        },
-        room_id,
-    );
+    Some(NotificationItem {
+        event,
+        raw_event,
+        sender_info,
+        room_info,
+        is_noisy: Some(is_noisy),
+        has_mention: Some(has_mention),
+        thread_id,
+        actions: Some(actions),
+    })
 }
 
 #[cfg(feature = "experimental-element-recent-emojis")]
@@ -5010,17 +5015,17 @@ mod tests {
         assert!(supported);
     }
 
-    /// Forwards every notification event it is called with to a channel.
+    /// Forwards every notification it is called with to a channel.
     #[cfg(not(target_family = "wasm"))]
     struct NotificationEventCollector(
-        tokio::sync::mpsc::UnboundedSender<(String, crate::notification::NotificationEvent)>,
+        tokio::sync::mpsc::UnboundedSender<(String, crate::notification::NotificationItem)>,
     );
 
     #[cfg(not(target_family = "wasm"))]
     impl NotificationEventCollector {
         fn new() -> (
             Box<Self>,
-            tokio::sync::mpsc::UnboundedReceiver<(String, crate::notification::NotificationEvent)>,
+            tokio::sync::mpsc::UnboundedReceiver<(String, crate::notification::NotificationItem)>,
         ) {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             (Box::new(Self(sender)), receiver)
@@ -5032,9 +5037,9 @@ mod tests {
         fn on_notification_event(
             &self,
             room_id: String,
-            event: crate::notification::NotificationEvent,
+            notification: crate::notification::NotificationItem,
         ) {
-            let _ = self.0.send((room_id, event));
+            let _ = self.0.send((room_id, notification));
         }
     }
 
@@ -5121,9 +5126,13 @@ mod tests {
 
         // Notification handlers run during the sync, so events are already
         // there.
-        let (notified_room_id, event) = events.try_recv().expect("no notification event");
+        let (notified_room_id, notification) = events.try_recv().expect("no notification");
         assert_eq!(notified_room_id, room_id.as_str());
-        let NotificationEvent::Timeline { event } = event else {
+        assert!(notification.raw_event.contains("\"$1\""));
+        assert_eq!(notification.has_mention, Some(false));
+        assert!(notification.actions.is_some_and(|actions| !actions.is_empty()));
+        assert_eq!(notification.thread_id, None);
+        let NotificationEvent::Timeline { event } = notification.event else {
             panic!("expected a timeline event")
         };
         assert_eq!(event.event_id(), "$1");
@@ -5155,8 +5164,8 @@ mod tests {
         )
         .await;
 
-        let (_, event) = new_events.try_recv().expect("no notification event");
-        let NotificationEvent::Timeline { event } = event else {
+        let (_, notification) = new_events.try_recv().expect("no notification");
+        let NotificationEvent::Timeline { event } = notification.event else {
             panic!("expected a timeline event")
         };
         assert_eq!(event.event_id(), "$4");
@@ -5207,9 +5216,12 @@ mod tests {
         sliding_sync_rooms(&server, &sdk_client, [(room_id.clone(), room.clone())]).await;
 
         // Only the invite of the current user is reported.
-        let (notified_room_id, event) = events.try_recv().expect("no notification event");
+        let (notified_room_id, notification) = events.try_recv().expect("no notification");
         assert_eq!(notified_room_id, room_id.as_str());
-        let NotificationEvent::Invite { sender } = event else { panic!("expected an invite") };
+        assert!(notification.raw_event.contains("\"invite\""));
+        let NotificationEvent::Invite { sender } = notification.event else {
+            panic!("expected an invite")
+        };
         assert_eq!(sender, bob.as_str());
         assert!(events.try_recv().is_err());
 
