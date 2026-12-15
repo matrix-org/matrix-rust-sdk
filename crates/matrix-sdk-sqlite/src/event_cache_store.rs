@@ -345,15 +345,16 @@ impl SqliteEventCacheStore {
     }
 
     pub async fn close(&self) -> Result<()> {
-        connection::close_connections(&self.connections).await?;
+        connection::close_connections(&mut self.connections.lock().await).await?;
         Ok(())
     }
 
     pub async fn reopen(&self) -> Result<()> {
         connection::reopen_connections(
-            &self.connections,
+            &mut self.connections.lock().await,
             self.pool_config.clone(),
             self.runtime_config,
+            self.connections.full_database_path.as_path(),
         )
         .await
     }
@@ -1981,16 +1982,12 @@ impl EventCacheStore for SqliteEventCacheStore {
         SqliteEventCacheStore::reopen(self).await
     }
 
+    #[instrument(skip_all)]
     async fn optimize(&self) -> Result<(), Self::Error> {
         // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
         // the database in memory, or doubling the size of the WAL file.
-        Ok(vacuum::compact_store(
-            &self.connections,
-            self.pool_config.clone(),
-            self.runtime_config,
-            "Event cache store",
-        )
-        .await?)
+        Ok(vacuum::compact_store(&self.connections, self.pool_config.clone(), self.runtime_config)
+            .await?)
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {

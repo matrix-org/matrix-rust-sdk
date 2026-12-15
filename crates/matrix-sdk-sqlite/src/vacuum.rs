@@ -32,7 +32,8 @@ use std::{
     time::Duration,
 };
 
-use tracing::{info, warn};
+use matrix_sdk_common::executor::spawn_blocking;
+use tracing::{info, instrument, warn};
 
 use crate::{
     PathConfig, PoolConfig, RuntimeConfig,
@@ -79,7 +80,7 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(
 
     let db_path = path_config.full_database_path();
 
-    let result = tokio::task::spawn_blocking(move || -> Result<bool> {
+    let result = spawn_blocking(move || -> Result<bool> {
         // A copy might have been left behind if the process was killed during a
         // previous compaction.
         remove_file_if_exists(&with_suffix(&db_path, COMPACTED_COPY_SUFFIX))?;
@@ -133,30 +134,43 @@ pub(crate) async fn convert_to_incremental_auto_vacuum(
 /// release their connections. If they don't, e.g. because they wait for
 /// another connection of this store, the compaction is abandoned, so it never
 /// deadlocks.
+#[instrument(skip_all)]
 pub(crate) async fn compact_store(
     maybe_connections: &MaybeConnections,
     pool_config: PoolConfig,
     runtime_config: RuntimeConfig,
-    label: &str,
 ) -> Result<()> {
+    // Lock `MaybeConnections` for the entire lifetime of this method. That way,
+    // no other stores can access it, regardless of the pool' state (opened or
+    // closed). Callers to the `MaybeConnections` will queue, waiting on this
+    // method to finish.
+    let mut connections = maybe_connections.lock().await;
+
     // Don't reopen a store that was closed on purpose.
-    if maybe_connections.lock().await.is_none() {
+    if connections.is_none() {
         return Err(Error::StoreClosed);
     }
 
-    connection::close_connections(maybe_connections).await?;
+    connection::close_connections(&mut connections).await?;
 
-    let db_path = maybe_connections.full_database_path.clone();
+    let result = spawn_blocking({
+        let full_database_path = maybe_connections.full_database_path.clone();
 
-    let result = match tokio::task::spawn_blocking(move || vacuum_into_and_swap(&db_path)).await {
-        Ok(result) => result,
-        Err(error) => Err(Error::Compaction(error.to_string())),
-    };
+        move || vacuum_into_and_swap(full_database_path.as_path())
+    })
+    .await
+    .map_err(|error| Error::Compaction(error.to_string()))?;
 
     // Whatever happened, the pool is closed: replace it.
-    connection::reopen_connections(maybe_connections, pool_config, runtime_config).await?;
+    connection::reopen_connections(
+        &mut connections,
+        pool_config,
+        runtime_config,
+        maybe_connections.full_database_path.as_path(),
+    )
+    .await?;
 
-    info!("{label}: connections reopened after compacting the database");
+    info!("connections reopened after compacting the database");
 
     result
 }

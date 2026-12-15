@@ -1921,15 +1921,16 @@ impl CryptoStore for SqliteCryptoStore {
     }
 
     async fn close(&self) -> Result<()> {
-        connection::close_connections(&self.connections).await?;
+        connection::close_connections(&mut self.connections.lock().await).await?;
         Ok(())
     }
 
     async fn reopen(&self) -> Result<()> {
         connection::reopen_connections(
-            &self.connections,
+            &mut self.connections.lock().await,
             self.pool_config.clone(),
             self.runtime_config,
+            self.connections.full_database_path.as_path(),
         )
         .await
     }

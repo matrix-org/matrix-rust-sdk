@@ -14,10 +14,14 @@
 
 //! Pool implementation.
 
-use std::{ops::Deref, path::PathBuf, sync::Arc};
+use std::{
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use matrix_sdk_common::executor::{JoinError, spawn_blocking};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use super::error;
 use crate::{PathConfig, RuntimeConfig, utils::ConnectionExt};
@@ -142,9 +146,9 @@ pub(crate) fn build_pool_of_connections(
 /// [`reopen_connections`] is called.
 ///
 /// Idempotent: if the store is already closed this is a no-op.
-pub(crate) async fn close_connections(connections: &MaybeConnections) -> Result<(), error::Error> {
-    let mut connections = connections.lock().await;
-
+pub(crate) async fn close_connections(
+    connections: &mut MutexGuard<'_, Option<Connections>>,
+) -> Result<(), error::Error> {
     let Some(connections) = connections.take() else {
         // Already closed — idempotent.
         return Ok(());
@@ -182,12 +186,11 @@ pub(crate) async fn close_connections(connections: &MaybeConnections) -> Result<
 ///
 /// Idempotent: if the store is already active this is a no-op.
 pub(crate) async fn reopen_connections(
-    maybe_connections: &MaybeConnections,
+    connections: &mut MutexGuard<'_, Option<Connections>>,
     pool_config: PoolConfig,
     runtime_config: RuntimeConfig,
+    full_database_path: &Path,
 ) -> error::Result<()> {
-    let mut connections = maybe_connections.lock().await;
-
     if connections.is_some() {
         // Not closed — idempotent.
         return Ok(());
@@ -196,7 +199,7 @@ pub(crate) async fn reopen_connections(
     // Rebuild the pool.
     let pool = flaque::Pool::new(
         pool_config.desired_size,
-        SqliteConnectionBuilder::new(maybe_connections.full_database_path.clone(), runtime_config),
+        SqliteConnectionBuilder::new(full_database_path.to_owned(), runtime_config),
     );
 
     let write_connection = pool.get().await?;
