@@ -46,6 +46,11 @@ use tracing::{Level, error, instrument, trace, warn};
 
 use crate::{Client, Result, Room, event_handler::HandlerKind};
 
+/// The notifications of a sync response, grouped by room.
+///
+/// See [`Client::register_sync_notifications_handler`].
+pub type SyncNotifications = BTreeMap<OwnedRoomId, Vec<Notification>>;
+
 /// The processed response of a `/sync` request.
 #[derive(Clone, Default)]
 pub struct SyncResponse {
@@ -382,6 +387,23 @@ impl Client {
         // `self.notification_handlers` lock no longer being held, in order.
         for fut in futures {
             fut.await;
+        }
+
+        // Then the handlers of all the notifications of the sync response at
+        // once.
+        if notifications.values().any(|room_notifications| !room_notifications.is_empty()) {
+            let futures: Vec<_> = self
+                .sync_notifications_handlers()
+                .await
+                .iter()
+                .map(|handler| (handler)(notifications.clone(), self.clone()))
+                .collect();
+
+            // Run them with the `self.sync_notifications_handlers` lock no
+            // longer being held, in order.
+            for fut in futures {
+                fut.await;
+            }
         }
 
         drop(timer);

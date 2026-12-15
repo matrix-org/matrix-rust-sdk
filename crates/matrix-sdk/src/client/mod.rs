@@ -139,7 +139,7 @@ use crate::{
     room_preview::RoomPreview,
     send_queue::{SendQueue, SendQueueData},
     sliding_sync::Version as SlidingSyncVersion,
-    sync::{RoomUpdate, SyncResponse},
+    sync::{RoomUpdate, SyncNotifications, SyncResponse},
 };
 #[cfg(feature = "e2e-encryption")]
 use crate::{
@@ -176,6 +176,12 @@ type NotificationHandlerFn =
     Box<dyn Fn(Notification, Room, Client) -> NotificationHandlerFut + Send + Sync>;
 #[cfg(target_family = "wasm")]
 type NotificationHandlerFn = Box<dyn Fn(Notification, Room, Client) -> NotificationHandlerFut>;
+
+#[cfg(not(target_family = "wasm"))]
+type SyncNotificationsHandlerFn =
+    Box<dyn Fn(SyncNotifications, Client) -> NotificationHandlerFut + Send + Sync>;
+#[cfg(target_family = "wasm")]
+type SyncNotificationsHandlerFn = Box<dyn Fn(SyncNotifications, Client) -> NotificationHandlerFut>;
 
 /// Enum controlling if a loop running callbacks should continue or abort.
 ///
@@ -384,6 +390,10 @@ pub(crate) struct ClientInner {
     /// Notification handlers. See `register_notification_handler`.
     notification_handlers: RwLock<Vec<NotificationHandlerFn>>,
 
+    /// Handlers of the notifications of a sync response. See
+    /// `register_sync_notifications_handler`.
+    sync_notifications_handlers: RwLock<Vec<SyncNotificationsHandlerFn>>,
+
     /// The sender-side of channels used to receive room updates.
     pub(crate) room_update_channels: StdMutex<BTreeMap<OwnedRoomId, broadcast::Sender<RoomUpdate>>>,
 
@@ -528,6 +538,7 @@ impl ClientInner {
             typing_notice_times: Default::default(),
             event_handlers: Default::default(),
             notification_handlers: Default::default(),
+            sync_notifications_handlers: Default::default(),
             room_update_channels: Default::default(),
             // A single `RoomUpdates` is sent once per sync, so we assume that
             // 32 is sufficient ballast for all observers to catch up.
@@ -1518,6 +1529,34 @@ impl Client {
         self
     }
 
+    /// Register a handler for all the notifications of a sync response at
+    /// once.
+    ///
+    /// Contrary to [`Client::register_notification_handler`], whose handler
+    /// is called once per notification, the handler is called once per sync
+    /// response, with all its notifications grouped by room. It isn't called
+    /// for sync responses without any notification.
+    ///
+    /// The handler is called after the handlers registered with
+    /// [`Client::register_notification_handler`], and before the sync
+    /// response is returned.
+    ///
+    /// Like with [`Client::register_notification_handler`], there are no
+    /// notifications for timeline events the Event Cache already knows about,
+    /// nor for rooms the current user was already invited to, even if the
+    /// homeserver sends them again.
+    pub async fn register_sync_notifications_handler<H, Fut>(&self, handler: H) -> &Self
+    where
+        H: Fn(SyncNotifications, Client) -> Fut + SendOutsideWasm + SyncOutsideWasm + 'static,
+        Fut: Future<Output = ()> + SendOutsideWasm + 'static,
+    {
+        self.inner.sync_notifications_handlers.write().await.push(Box::new(
+            move |notifications, client| Box::pin((handler)(notifications, client)),
+        ));
+
+        self
+    }
+
     /// Subscribe to all updates for the room with the given ID.
     ///
     /// The returned receiver will receive a new message for each sync response
@@ -1620,6 +1659,12 @@ impl Client {
         &self,
     ) -> RwLockReadGuard<'_, Vec<NotificationHandlerFn>> {
         self.inner.notification_handlers.read().await
+    }
+
+    pub(crate) async fn sync_notifications_handlers(
+        &self,
+    ) -> RwLockReadGuard<'_, Vec<SyncNotificationsHandlerFn>> {
+        self.inner.sync_notifications_handlers.read().await
     }
 
     /// Get all the rooms the client knows about.

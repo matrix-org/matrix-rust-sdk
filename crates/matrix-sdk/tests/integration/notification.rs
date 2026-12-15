@@ -1,10 +1,13 @@
-use matrix_sdk::{sync::Notification, test_utils::mocks::MatrixMockServer};
+use matrix_sdk::{
+    sync::{Notification, SyncNotifications},
+    test_utils::mocks::MatrixMockServer,
+};
 use matrix_sdk_base::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory,
 };
 use ruma::{
-    OwnedRoomId, event_id,
+    OwnedRoomId, RoomId, event_id,
     events::{AnyStrippedStateEvent, StateEventType},
     serde::Raw,
 };
@@ -226,5 +229,88 @@ async fn test_invite_notification_not_repeated() {
 
     // The homeserver sends the invite again: it doesn't notify again.
     server.sync_room(&client, invited_room()).await;
+    assert_pending!(receiver_stream);
+}
+
+#[async_test]
+async fn test_sync_notifications_handler() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let joined_room_id = TestRoom::Default;
+    let invited_room_id = TestRoom::Invited;
+    let user_id = client.user_id().unwrap();
+    let bob = User::Bob;
+    let f = EventFactory::new().default_room();
+
+    let (sender, receiver) = mpsc::channel::<SyncNotifications>(10);
+    let mut receiver_stream = ReceiverStream::new(receiver);
+
+    client
+        .register_sync_notifications_handler(move |notifications, _client| {
+            let sender = sender.clone();
+            async move {
+                sender.send(notifications).await.unwrap();
+            }
+        })
+        .await;
+
+    // Set up the room state, no notifications: the handler isn't called.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_bulk([f.member(user_id).display_name("example").into_raw_sync_state()]),
+        )
+        .await;
+
+    assert_pending!(receiver_stream);
+
+    // Sync with notifications in two rooms.
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder
+                .add_joined_room(
+                    JoinedRoomBuilder::default().add_timeline_bulk([
+                        f.text_msg("Hello example!")
+                            .event_id(event_id!("$aaa"))
+                            .sender(bob)
+                            .into_raw_sync(),
+                        f.text_msg("How are you?")
+                            .event_id(event_id!("$bbb"))
+                            .sender(bob)
+                            .into_raw_sync(),
+                    ]),
+                )
+                .add_invited_room(InvitedRoomBuilder::new(invited_room_id).add_state_bulk([
+                    f.member(bob).room(invited_room_id).into(),
+                    f.member(bob).room(invited_room_id).invited(user_id).into(),
+                ]));
+        })
+        .await;
+
+    // They are all received at once, grouped by room.
+    let mut notifications = assert_ready!(receiver_stream);
+    assert_eq!(notifications.len(), 2);
+
+    let joined_room_notifications = notifications.remove(<&RoomId>::from(joined_room_id)).unwrap();
+    let event_ids: Vec<_> = joined_room_notifications
+        .into_iter()
+        .map(|notification| {
+            assert_let!(RawAnySyncOrStrippedTimelineEvent::Sync(raw_event) = notification.event);
+            raw_event.deserialize().unwrap().event_id().to_owned()
+        })
+        .collect();
+    assert_eq!(event_ids, ["$aaa", "$bbb"]);
+
+    let invited_room_notifications =
+        notifications.remove(<&RoomId>::from(invited_room_id)).unwrap();
+    assert_eq!(invited_room_notifications.len(), 1);
+    assert_let!(
+        RawAnySyncOrStrippedTimelineEvent::Stripped(raw_event) =
+            &invited_room_notifications[0].event
+    );
+    assert_eq!(raw_event.deserialize().unwrap().state_key(), user_id);
+
     assert_pending!(receiver_stream);
 }

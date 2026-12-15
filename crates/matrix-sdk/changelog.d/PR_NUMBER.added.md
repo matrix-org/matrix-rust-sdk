@@ -1,0 +1,1 @@
+Add `Client::register_sync_notifications_handler()`, to register a handler called once per sync response with all its notifications grouped by room (`SyncNotifications`), instead of once per notification like with `Client::register_notification_handler()`.
