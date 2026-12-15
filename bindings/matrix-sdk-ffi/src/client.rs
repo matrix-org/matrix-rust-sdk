@@ -104,8 +104,8 @@ use ruma::{
         error::ErrorKind,
     },
     events::{
-        AnyMessageLikeEventContent, AnySyncTimelineEvent, AnyToDeviceEventContent,
-        GlobalAccountDataEvent as RumaGlobalAccountDataEvent,
+        AnyMessageLikeEventContent, AnyStrippedStateEvent, AnySyncTimelineEvent,
+        AnyToDeviceEventContent, GlobalAccountDataEvent as RumaGlobalAccountDataEvent,
         RoomAccountDataEvent as RumaRoomAccountDataEvent, RoomAccountDataEventType,
         ToDeviceEventType,
         direct::DirectEventContent,
@@ -120,6 +120,7 @@ use ruma::{
             join_rules::{
                 AllowRule as RumaAllowRule, JoinRule as RumaJoinRule, RoomJoinRulesEventContent,
             },
+            member::MembershipState,
             message::{OriginalSyncRoomMessageEvent, Relation},
         },
         secret_storage::{
@@ -357,6 +358,19 @@ pub trait SyncNotificationListener: SyncOutsideWasm + SendOutsideWasm {
     fn on_notification(&self, notification: NotificationItem, room_id: String);
 }
 
+/// A listener for events that should be notified about, received through sync.
+///
+/// See [`Client::set_notification_event_listener`].
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait NotificationEventListener: SyncOutsideWasm + SendOutsideWasm {
+    /// Called when an event that should be notified about has been received
+    /// in the room with the given ID.
+    ///
+    /// `event` is either a timeline event whose push actions include
+    /// `notify`, or an invite of the current user to the room.
+    fn on_notification_event(&self, room_id: String, event: NotificationEvent);
+}
+
 /// A foreign trait for low-level types which can sign messages using an
 /// X.509-certified key pair.
 #[cfg(feature = "experimental-x509-identity-verification")]
@@ -523,7 +537,15 @@ pub struct Client {
     cache_path: Option<PathBuf>,
 
     content_scanner: RwLock<Option<Arc<ContentScanner>>>,
+
+    /// The listener set with [`Client::set_notification_event_listener`], if
+    /// any.
+    notification_event_listener: NotificationEventListenerSlot,
 }
+
+/// Where the current [`NotificationEventListener`] is stored.
+type NotificationEventListenerSlot =
+    Arc<std::sync::RwLock<Option<Arc<dyn NotificationEventListener>>>>;
 
 impl Client {
     pub async fn new(
@@ -568,6 +590,31 @@ impl Client {
             }
         });
 
+        // A single notification handler is registered for the lifetime of the
+        // client, since the SDK can't unregister one: setting or unsetting the
+        // listener only changes what this handler forwards notifications to.
+        // Like above, it only holds a weak reference to the listener, which the
+        // app may make hold on to this client.
+        let notification_event_listener = NotificationEventListenerSlot::default();
+        let listener_slot = Arc::downgrade(&notification_event_listener);
+        sdk_client
+            .register_notification_handler(move |notification, room, _client| {
+                let listener_slot = listener_slot.clone();
+                async move {
+                    let Some(listener_slot) = listener_slot.upgrade() else { return };
+                    // Clone the listener out so the lock isn't held while
+                    // calling it.
+                    let Some(listener) = listener_slot.read().unwrap().clone() else { return };
+
+                    if let Some(event) =
+                        notification_event_from_sync(notification.event, room.own_user_id())
+                    {
+                        listener.on_notification_event(room.room_id().to_string(), event);
+                    }
+                }
+            })
+            .await;
+
         let store_mode = sdk_client.cross_process_lock_config();
 
         let client = Client {
@@ -578,6 +625,7 @@ impl Client {
             store_path,
             cache_path,
             content_scanner: Default::default(),
+            notification_event_listener,
         };
 
         match store_mode {
@@ -1237,6 +1285,24 @@ impl Client {
                 notification_handler(notification, room, listener.clone())
             })
             .await;
+    }
+
+    /// Set, or unset with `None`, the listener called with the events that
+    /// should be notified about, as they are received through sync.
+    ///
+    /// The listener is called for each:
+    ///
+    /// - timeline event whose push actions, according to the user's push rules,
+    ///   include `notify`,
+    /// - invite of the current user to a room, unless the user's push rules say
+    ///   not to notify about it.
+    ///
+    /// Setting a listener replaces the previous one, if any.
+    pub fn set_notification_event_listener(
+        &self,
+        listener: Option<Box<dyn NotificationEventListener>>,
+    ) {
+        *self.notification_event_listener.write().unwrap() = listener.map(Into::into);
     }
 
     /// Empty the server version and unstable features cache.
@@ -3131,6 +3197,42 @@ impl TryFrom<SdkToDeviceMessage> for ToDeviceMessage {
     }
 }
 
+/// The [`NotificationEvent`] to report to a [`NotificationEventListener`] for
+/// the event of a notification computed during sync, if any.
+///
+/// The SDK computes a notification for every event whose push actions include
+/// `notify`. For a room the current user is invited to, that may be any of the
+/// room's stripped state events: only the current user's invite is reported.
+fn notification_event_from_sync(
+    event: RawAnySyncOrStrippedTimelineEvent,
+    own_user_id: &UserId,
+) -> Option<NotificationEvent> {
+    match event {
+        RawAnySyncOrStrippedTimelineEvent::Sync(raw) => match raw.deserialize() {
+            Ok(event) => Some(NotificationEvent::Timeline {
+                event: Arc::new(crate::event::TimelineEvent(Box::new(event))),
+            }),
+            Err(err) => {
+                tracing::warn!("Failed to deserialize notifying timeline event: {err}");
+                None
+            }
+        },
+        RawAnySyncOrStrippedTimelineEvent::Stripped(raw) => match raw.deserialize() {
+            Ok(AnyStrippedStateEvent::RoomMember(member))
+                if member.state_key == own_user_id
+                    && member.content.membership == MembershipState::Invite =>
+            {
+                Some(NotificationEvent::Invite { sender: member.sender.to_string() })
+            }
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!("Failed to deserialize notifying stripped state event: {err}");
+                None
+            }
+        },
+    }
+}
+
 async fn notification_handler(
     notification: Notification,
     room: matrix_sdk::Room,
@@ -4902,5 +5004,207 @@ mod tests {
 
         assert_let!(Ok(supported) = client.is_mutual_rooms_api_supported().await);
         assert!(supported);
+    }
+
+    /// Forwards every notification event it is called with to a channel.
+    #[cfg(not(target_family = "wasm"))]
+    struct NotificationEventCollector(
+        tokio::sync::mpsc::UnboundedSender<(String, crate::notification::NotificationEvent)>,
+    );
+
+    #[cfg(not(target_family = "wasm"))]
+    impl NotificationEventCollector {
+        fn new() -> (
+            Box<Self>,
+            tokio::sync::mpsc::UnboundedReceiver<(String, crate::notification::NotificationEvent)>,
+        ) {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            (Box::new(Self(sender)), receiver)
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl super::NotificationEventListener for NotificationEventCollector {
+        fn on_notification_event(
+            &self,
+            room_id: String,
+            event: crate::notification::NotificationEvent,
+        ) {
+            let _ = self.0.send((room_id, event));
+        }
+    }
+
+    /// Runs one sliding sync iteration returning the given rooms.
+    #[cfg(not(target_family = "wasm"))]
+    async fn sliding_sync_rooms(
+        server: &matrix_sdk::test_utils::mocks::MatrixMockServer,
+        client: &matrix_sdk::Client,
+        rooms: impl IntoIterator<
+            Item = (
+                ruma::OwnedRoomId,
+                ruma::api::client::sync::sync_events::msc4186::response::Room,
+            ),
+        >,
+    ) {
+        use matrix_sdk::SlidingSyncList;
+        use ruma::api::client::sync::sync_events::msc4186;
+
+        let mut response = msc4186::Response::new("pos".to_owned());
+        response.rooms.extend(rooms);
+
+        server
+            .mock_sliding_sync()
+            .ok_and_run(
+                client,
+                |builder| builder.add_list(SlidingSyncList::builder("rooms")),
+                response,
+            )
+            .await;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_notification_event_listener_timeline_events() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use matrix_sdk_test::event_factory::EventFactory;
+        use ruma::{api::client::sync::sync_events::msc4186, owned_room_id, user_id};
+
+        use crate::notification::NotificationEvent;
+
+        let server = MatrixMockServer::new().await;
+        let sdk_client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+        let client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
+
+        let room_id = owned_room_id!("!room:localhost");
+        let own_user_id = sdk_client.user_id().unwrap().to_owned();
+        let bob = user_id!("@bob:localhost");
+        let f = EventFactory::new().room(&room_id);
+
+        let room_with_timeline = |timeline| {
+            let mut room = msc4186::response::Room::new();
+            room.required_state = vec![
+                f.member(&own_user_id).into_raw_sync_state(),
+                f.member(bob).into_raw_sync_state(),
+            ];
+            room.timeline = timeline;
+            (room_id.clone(), room)
+        };
+
+        let (listener, mut events) = NotificationEventCollector::new();
+        client.set_notification_event_listener(Some(listener));
+
+        // A message from someone else notifies, one from the current user
+        // doesn't.
+        sliding_sync_rooms(
+            &server,
+            &sdk_client,
+            [room_with_timeline(vec![
+                f.text_msg("hello").sender(bob).event_id(ruma::event_id!("$1")).into_raw_sync(),
+                f.text_msg("hi")
+                    .sender(&own_user_id)
+                    .event_id(ruma::event_id!("$2"))
+                    .into_raw_sync(),
+            ])],
+        )
+        .await;
+
+        // Notification handlers run during the sync, so events are already
+        // there.
+        let (notified_room_id, event) = events.try_recv().expect("no notification event");
+        assert_eq!(notified_room_id, room_id.as_str());
+        let NotificationEvent::Timeline { event } = event else {
+            panic!("expected a timeline event")
+        };
+        assert_eq!(event.event_id(), "$1");
+        assert!(events.try_recv().is_err());
+
+        // Once unset, the listener isn't called anymore.
+        client.set_notification_event_listener(None);
+        sliding_sync_rooms(
+            &server,
+            &sdk_client,
+            [room_with_timeline(vec![
+                f.text_msg("unheard").sender(bob).event_id(ruma::event_id!("$3")).into_raw_sync(),
+            ])],
+        )
+        .await;
+        assert!(events.try_recv().is_err());
+
+        // A new listener can be set again.
+        let (listener, mut new_events) = NotificationEventCollector::new();
+        client.set_notification_event_listener(Some(listener));
+        sliding_sync_rooms(
+            &server,
+            &sdk_client,
+            [room_with_timeline(vec![
+                f.text_msg("again").sender(bob).event_id(ruma::event_id!("$4")).into_raw_sync(),
+            ])],
+        )
+        .await;
+
+        let (_, event) = new_events.try_recv().expect("no notification event");
+        let NotificationEvent::Timeline { event } = event else {
+            panic!("expected a timeline event")
+        };
+        assert_eq!(event.event_id(), "$4");
+        assert!(new_events.try_recv().is_err());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_notification_event_listener_invite() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use matrix_sdk_test::event_factory::EventFactory;
+        use ruma::{
+            api::client::sync::sync_events::msc4186, events::AnyStrippedStateEvent, owned_room_id,
+            serde::Raw, user_id,
+        };
+
+        use crate::notification::NotificationEvent;
+
+        let server = MatrixMockServer::new().await;
+        let sdk_client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            })
+            .build()
+            .await;
+        let client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
+
+        let (listener, mut events) = NotificationEventCollector::new();
+        client.set_notification_event_listener(Some(listener));
+
+        let room_id = owned_room_id!("!invited:localhost");
+        let own_user_id = sdk_client.user_id().unwrap().to_owned();
+        let bob = user_id!("@bob:localhost");
+        let f = EventFactory::new().room(&room_id);
+
+        let power_levels: Raw<AnyStrippedStateEvent> =
+            f.power_levels().set_users([(bob, 100)]).sender(bob).into();
+        let mut room = msc4186::response::Room::new();
+        room.invite_state = Some(vec![
+            power_levels,
+            f.member(bob).into(),
+            f.member(bob).invited(&own_user_id).into(),
+        ]);
+
+        sliding_sync_rooms(&server, &sdk_client, [(room_id.clone(), room)]).await;
+
+        // Only the invite of the current user is reported.
+        let (notified_room_id, event) = events.try_recv().expect("no notification event");
+        assert_eq!(notified_room_id, room_id.as_str());
+        let NotificationEvent::Invite { sender } = event else { panic!("expected an invite") };
+        assert_eq!(sender, bob.as_str());
+        assert!(events.try_recv().is_err());
     }
 }
