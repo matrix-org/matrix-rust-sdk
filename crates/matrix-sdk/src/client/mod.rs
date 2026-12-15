@@ -156,6 +156,7 @@ pub(crate) mod futures;
 #[cfg(feature = "unstable-msc4536")]
 pub(crate) mod global_profiles;
 pub(crate) mod homeserver_capabilities;
+mod rtc_livekit;
 pub(crate) mod thread_subscriptions;
 
 pub use self::builder::{ClientBuildError, ClientBuilder, sanitize_server_name};
@@ -3232,6 +3233,17 @@ impl Client {
     ///   event that advertised the SFU. If `None`, the homeserver uses its own
     ///   server name.
     ///
+    /// The stable endpoint is used if the homeserver advertises the
+    /// `org.matrix.msc4195.stable` feature, the unstable one otherwise.
+    ///
+    /// When a `slot_id` of `m.call#ROOM` (the unstable MSC4196 format) is
+    /// passed in and the stable endpoint is selected, the slot ID is
+    /// remapped to `m.call#room` (the stable format) on the request.
+    ///
+    /// When a `slot_id` of `m.call#room` (the stable format) is passed in and
+    /// the unstable endpoint is selected, the slot ID is remapped to
+    /// `m.call#ROOM` (the unstable MSC4196 format).
+    ///
     /// Homeservers that don't implement the endpoint respond with an
     /// `M_UNRECOGNIZED` error, which is returned as-is.
     pub async fn rtc_livekit_get_token(
@@ -3242,6 +3254,9 @@ impl Client {
         member_id: String,
         server_name: Option<OwnedServerName>,
     ) -> HttpResult<get_token::v1::Response> {
+        let slot_id =
+            rtc_livekit::slot_id_for_endpoint(self, &get_token::v1::Request::PATH_BUILDER, slot_id)
+                .await?;
         let request =
             assign!(get_token::v1::Request::new(url, room_id, slot_id, member_id), { server_name });
         self.send(request).await
@@ -3268,6 +3283,14 @@ impl Client {
     /// The stable endpoint is used if the homeserver advertises the
     /// `org.matrix.msc4195.stable` feature, the unstable one otherwise.
     ///
+    /// When a `slot_id` of `m.call#ROOM` (the unstable MSC4196 format) is
+    /// passed in and the stable endpoint is selected, the slot ID is
+    /// remapped to `m.call#room` (the stable format) on the request.
+    ///
+    /// When a `slot_id` of `m.call#room` (the stable format) is passed in and
+    /// the unstable endpoint is selected, the slot ID is remapped to
+    /// `m.call#ROOM` (the unstable MSC4196 format).
+    ///
     /// Homeservers that don't implement the endpoint respond with an
     /// `M_UNRECOGNIZED` error, which is returned as-is.
     pub async fn rtc_livekit_delegate_delayed_leave(
@@ -3278,6 +3301,12 @@ impl Client {
         member_id: String,
         delay_id: String,
     ) -> HttpResult<delegate_delayed_leave::v1::Response> {
+        let slot_id = rtc_livekit::slot_id_for_endpoint(
+            self,
+            &delegate_delayed_leave::v1::Request::PATH_BUILDER,
+            slot_id,
+        )
+        .await?;
         let request =
             delegate_delayed_leave::v1::Request::new(url, room_id, slot_id, member_id, delay_id);
         self.send(request).await
@@ -5201,15 +5230,25 @@ pub(crate) mod tests {
     }
 
     #[async_test]
-    async fn test_rtc_livekit_endpoints_path_selection() {
+    async fn test_rtc_livekit_endpoints_path_and_slot_id_selection() {
         use wiremock::{
             Mock, ResponseTemplate,
-            matchers::{method, path},
+            matchers::{body_partial_json, method, path},
         };
 
-        for (stable, prefix) in
-            [(false, "/_matrix/client/unstable/io.element.msc4195"), (true, "/_matrix/client/v1")]
-        {
+        const UNSTABLE: &str = "/_matrix/client/unstable/io.element.msc4195";
+        const STABLE: &str = "/_matrix/client/v1";
+
+        for (stable, passed_slot_id, prefix, sent_slot_id) in [
+            (true, "m.call#ROOM", STABLE, "m.call#room"),
+            (true, "m.call#room", STABLE, "m.call#room"),
+            (true, "m.other#ROOM", STABLE, "m.other#ROOM"),
+            (true, "m.call", STABLE, "m.call"),
+            (false, "m.call#room", UNSTABLE, "m.call#ROOM"),
+            (false, "m.call#ROOM", UNSTABLE, "m.call#ROOM"),
+            (false, "m.other#room", UNSTABLE, "m.other#room"),
+            (false, "m.call", UNSTABLE, "m.call"),
+        ] {
             let server = MatrixMockServer::new().await;
             let client = server.client_builder().no_server_versions().build().await;
 
@@ -5223,6 +5262,7 @@ pub(crate) mod tests {
 
             Mock::given(method("POST"))
                 .and(path(format!("{prefix}/rtc/livekit/get_token")))
+                .and(body_partial_json(json!({ "slot_id": sent_slot_id })))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jwt": "the-jwt" })))
                 .expect(1)
                 .mount(server.server())
@@ -5230,6 +5270,7 @@ pub(crate) mod tests {
 
             Mock::given(method("POST"))
                 .and(path(format!("{prefix}/rtc/livekit/delegate_delayed_leave")))
+                .and(body_partial_json(json!({ "slot_id": sent_slot_id })))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
                 .expect(1)
                 .mount(server.server())
@@ -5241,7 +5282,7 @@ pub(crate) mod tests {
                 .rtc_livekit_get_token(
                     "wss://livekit.example.org".to_owned(),
                     room_id.clone(),
-                    "m.call".to_owned(),
+                    passed_slot_id.to_owned(),
                     "member-id".to_owned(),
                     None,
                 )
@@ -5253,7 +5294,7 @@ pub(crate) mod tests {
                 .rtc_livekit_delegate_delayed_leave(
                     "wss://livekit.example.org".to_owned(),
                     room_id,
-                    "m.call".to_owned(),
+                    passed_slot_id.to_owned(),
                     "member-id".to_owned(),
                     "delay-id".to_owned(),
                 )
