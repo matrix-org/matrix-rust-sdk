@@ -57,7 +57,7 @@ use crate::{
     error::{Error, Result},
     utils::{
         ConnectionExt, EncryptableStore, Key, KeyValueStoreConnectionExt,
-        KeyValueStoreSqliteConnectionExt,
+        KeyValueStoreSqliteConnectionExt, map_on_err,
     },
     vacuum,
 };
@@ -1856,7 +1856,12 @@ impl CryptoStore for SqliteCryptoStore {
 
     async fn remove_custom_value(&self, key: &str) -> Result<()> {
         let key = key.to_owned();
-        self.write().await?.execute("DELETE FROM kv WHERE key = ?1", (key,)).await?;
+        self.write()
+            .await?
+            .on(|connection| connection.execute("DELETE FROM kv WHERE key = ?1", (key,)))
+            .await
+            .map_err(map_on_err)
+            .flatten()?;
         Ok(())
     }
 
