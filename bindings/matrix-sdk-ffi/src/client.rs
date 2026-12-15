@@ -1297,6 +1297,10 @@ impl Client {
     /// - invite of the current user to a room, unless the user's push rules say
     ///   not to notify about it.
     ///
+    /// Events that were already received before aren't reported again, even if
+    /// the homeserver sends them again, e.g. when sliding sync starts a new
+    /// session.
+    ///
     /// Setting a listener replaces the previous one, if any.
     pub fn set_notification_event_listener(
         &self,
@@ -5137,13 +5141,15 @@ mod tests {
         .await;
         assert!(events.try_recv().is_err());
 
-        // A new listener can be set again.
+        // A new listener can be set again. Events received before aren't
+        // reported again, even when the homeserver sends them again.
         let (listener, mut new_events) = NotificationEventCollector::new();
         client.set_notification_event_listener(Some(listener));
         sliding_sync_rooms(
             &server,
             &sdk_client,
             [room_with_timeline(vec![
+                f.text_msg("hello").sender(bob).event_id(ruma::event_id!("$1")).into_raw_sync(),
                 f.text_msg("again").sender(bob).event_id(ruma::event_id!("$4")).into_raw_sync(),
             ])],
         )
@@ -5198,13 +5204,17 @@ mod tests {
             f.member(bob).invited(&own_user_id).into(),
         ]);
 
-        sliding_sync_rooms(&server, &sdk_client, [(room_id.clone(), room)]).await;
+        sliding_sync_rooms(&server, &sdk_client, [(room_id.clone(), room.clone())]).await;
 
         // Only the invite of the current user is reported.
         let (notified_room_id, event) = events.try_recv().expect("no notification event");
         assert_eq!(notified_room_id, room_id.as_str());
         let NotificationEvent::Invite { sender } = event else { panic!("expected an invite") };
         assert_eq!(sender, bob.as_str());
+        assert!(events.try_recv().is_err());
+
+        // The homeserver sends the invite again: it isn't reported again.
+        sliding_sync_rooms(&server, &sdk_client, [(room_id, room)]).await;
         assert!(events.try_recv().is_err());
     }
 }
