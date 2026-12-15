@@ -22,7 +22,11 @@ use std::{
 use futures_util::{FutureExt, Stream, StreamExt};
 use matrix_sdk::{
     Client,
-    encryption::dehydrated_devices::{DehydratedDeviceError, DehydratedDeviceEvent},
+    encryption::{
+        backups::BackupState,
+        dehydrated_devices::{DehydratedDeviceError, DehydratedDeviceEvent},
+        recovery::RecoveryState,
+    },
     test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_base::crypto::{LocalTrust, store::types::DehydratedDeviceKey};
@@ -50,6 +54,7 @@ async fn alice_client(server: &MatrixMockServer) -> Client {
 
 /// Build a client logged in as Bob with all the standard crypto endpoints
 /// preset.
+#[allow(unused)]
 async fn bob_client(server: &MatrixMockServer) -> Client {
     make_client(server, &owned_user_id!("@bob:example.org"), &owned_device_id!("B0BB")).await
 }
@@ -732,4 +737,53 @@ async fn test_start_round_trips_the_dehydration_key_through_secret_storage() {
     assert_ne!(second_id, first_id, "the second start must upload a fresh dehydrated device");
 
     dehydrated.stop();
+}
+
+#[async_test]
+async fn test_dehydration_key_imported_during_recovery() {
+    let server = MatrixMockServer::new().await;
+    let device_a = alice_client(&server).await;
+    bootstrap_cross_signing(&device_a).await;
+    // Creating a secret store/pushing secrets needs account data to work, so we
+    // mock it.
+    mock_stateful_account_data(&server).await;
+
+    // Create a second device belonging to this user.
+    let device_b =
+        server.set_up_new_device_for_encryption(&device_a, device_id!("OTHER"), vec![]).await;
+
+    // Device A enables recovery.
+    server.mock_room_keys_version().expect_any_access_token().none().mount().await;
+    server.mock_add_room_keys_version().ok().mount().await;
+    let recovery_key =
+        device_a.encryption().recovery().enable().wait_for_backups_to_upload().await.unwrap();
+    assert_eq!(device_a.encryption().backups().state(), BackupState::Enabled);
+    assert_eq!(device_a.encryption().recovery().state(), RecoveryState::Enabled);
+
+    // Device A resets the dehydration key. We open a secret store rather than
+    // creating one, since recovery sets one up for us. Neither device trusts
+    // the other, so no secret pushing should occur.
+    let secret_store =
+        device_a.encryption().secret_storage().open_secret_store(&recovery_key).await.unwrap();
+    let dehydration_key_a =
+        device_a.encryption().dehydrated_devices().reset_key(&secret_store).await.unwrap();
+
+    // Device B recovers using the recovery key ...
+    device_b.encryption().recovery().recover(&recovery_key).await.unwrap();
+
+    // ... which should result in the dehydration key reaching B.
+    let machine = device_b.olm_machine_for_testing().await;
+    let dehydration_key_b = machine
+        .as_ref()
+        .unwrap()
+        .dehydrated_devices()
+        .get_dehydrated_device_pickle_key()
+        .await
+        .unwrap()
+        .expect("Device B should have the dehydration key");
+    assert_eq!(
+        dehydration_key_a.to_base64(),
+        dehydration_key_b.to_base64(),
+        "Device A and B have different dehydration keys"
+    );
 }
