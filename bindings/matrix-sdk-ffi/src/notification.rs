@@ -42,7 +42,7 @@ pub struct NotificationSenderInfo {
     pub is_name_ambiguous: bool,
 }
 
-#[derive(uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct NotificationRoomInfo {
     pub display_name: String,
     pub avatar_url: Option<String>,
