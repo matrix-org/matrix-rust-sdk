@@ -85,6 +85,22 @@ impl CrossSigningKey {
     pub fn get_first_key_and_id(&self) -> Option<(&DeviceKeyId, Ed25519PublicKey)> {
         self.keys.iter().find_map(|(id, key)| Some((id.as_ref(), key.ed25519()?)))
     }
+
+    /// Check that this cross-signing key contains exactly one public key, as
+    /// the spec requires.
+    ///
+    /// Code that uses a cross-signing key may look at any of the keys in the
+    /// `keys` map, so a cross-signing key with more than one key must be
+    /// rejected before it is used.
+    pub(super) fn ensure_single_key(&self) -> Result<(), serde_json::Error> {
+        let count = self.keys.iter().count();
+
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(serde::de::Error::invalid_length(count, &"exactly one public key"))
+        }
+    }
 }
 
 impl JsonCastable<CrossSigningKey> for ruma::encryption::CrossSigningKey {}

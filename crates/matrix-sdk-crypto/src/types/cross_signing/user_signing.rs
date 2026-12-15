@@ -73,6 +73,7 @@ impl TryFrom<CrossSigningKey> for UserSigningPubkey {
 
     fn try_from(key: CrossSigningKey) -> Result<Self, Self::Error> {
         if key.usage.contains(&KeyUsage::UserSigning) && key.usage.len() == 1 {
+            key.ensure_single_key()?;
             Ok(Self(key))
         } else {
             Err(serde::de::Error::custom(format!(
