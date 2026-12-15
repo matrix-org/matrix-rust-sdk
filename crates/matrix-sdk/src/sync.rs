@@ -26,13 +26,14 @@ use matrix_sdk_base::{
         DebugInvitedRoom, DebugKnockedRoom, DebugListOfProcessedToDeviceEvents,
         DebugListOfRawEventsNoId,
     },
+    deserialized_responses::RawAnySyncOrStrippedTimelineEvent,
     sleep::sleep,
     sync::SyncResponse as BaseSyncResponse,
     timer,
 };
 use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
 use ruma::{
-    OwnedRoomId, RoomId,
+    OwnedEventId, OwnedRoomId, RoomId,
     api::client::sync::sync_events::{
         self,
         v3::{InvitedRoom, KnockedRoom},
@@ -41,7 +42,7 @@ use ruma::{
     serde::Raw,
     time::Instant,
 };
-use tracing::{Level, error, instrument, warn};
+use tracing::{Level, error, instrument, trace, warn};
 
 use crate::{Client, Result, Room, event_handler::HandlerKind};
 
@@ -60,6 +61,9 @@ pub struct SyncResponse {
     /// Messages sent directly between devices.
     pub to_device: Vec<ProcessedToDeviceEvent>,
     /// New notifications per room.
+    ///
+    /// Events that were already received before, and sent again by the
+    /// homeserver, don't produce notifications again.
     pub notifications: BTreeMap<OwnedRoomId, Vec<Notification>>,
 }
 
@@ -157,12 +161,16 @@ impl Client {
         )
         .await;
 
-        let response = Box::pin(self.base_client().receive_sync_response(response)).await?;
+        let mut response = Box::pin(self.base_client().receive_sync_response(response)).await?;
 
         // Some new keys might have been received, so trigger a backup if
         // needed.
         #[cfg(feature = "e2e-encryption")]
         self.encryption().backups().maybe_trigger_backup();
+
+        // Before the Event Cache receives the new events, so it still tells
+        // which ones were already known.
+        Box::pin(self.remove_notifications_for_known_events(&mut response.notifications)).await;
 
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.event_cache() {
@@ -173,6 +181,70 @@ impl Client {
         self.call_sync_response_handlers(&response).await?;
 
         Ok(response)
+    }
+
+    /// Remove the notifications for timeline events that the Event Cache
+    /// already knows about.
+    ///
+    /// A homeserver may send events that were already received again, e.g.
+    /// when sliding sync starts a new session: they must not notify again.
+    ///
+    /// This must be called before the Event Cache receives the events of the
+    /// sync response that `notifications` were computed from. It does nothing
+    /// if the Event Cache isn't available, and keeps a notification if looking
+    /// up its event fails.
+    pub(crate) async fn remove_notifications_for_known_events(
+        &self,
+        notifications: &mut BTreeMap<OwnedRoomId, Vec<Notification>>,
+    ) {
+        let Some(event_cache) = self.event_cache() else { return };
+
+        for (room_id, room_notifications) in notifications.iter_mut() {
+            // Stripped state events of invites aren't stored in the Event
+            // Cache, so there's nothing to look up if there are
+            // only invite notifications.
+            if !room_notifications.iter().any(|notification| {
+                matches!(notification.event, RawAnySyncOrStrippedTimelineEvent::Sync(_))
+            }) {
+                continue;
+            }
+
+            let room_event_cache = match event_cache.room(room_id).await {
+                Ok((room_event_cache, _drop_handles)) => room_event_cache,
+                Err(err) => {
+                    warn!(?room_id, "Can't check for already known notifying events: {err}");
+                    continue;
+                }
+            };
+
+            let mut kept = Vec::with_capacity(room_notifications.len());
+
+            for notification in room_notifications.drain(..) {
+                let event_id = match &notification.event {
+                    RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
+                        raw.get_field::<OwnedEventId>("event_id").ok().flatten()
+                    }
+                    RawAnySyncOrStrippedTimelineEvent::Stripped(_) => None,
+                };
+
+                let is_known = match &event_id {
+                    Some(event_id) => {
+                        matches!(room_event_cache.find_event(event_id).await, Ok(Some(_)))
+                    }
+                    None => false,
+                };
+
+                if is_known {
+                    trace!(?room_id, ?event_id, "Not notifying for an already known event");
+                } else {
+                    kept.push(notification);
+                }
+            }
+
+            *room_notifications = kept;
+        }
+
+        notifications.retain(|_, room_notifications| !room_notifications.is_empty());
     }
 
     /// Calls event handlers and notification handlers after a sync response has

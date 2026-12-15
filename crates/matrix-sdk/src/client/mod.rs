@@ -1502,6 +1502,10 @@ impl Client {
     /// Similar to [`Client::add_event_handler`], but only allows functions or
     /// closures with exactly the three arguments [`Notification`], [`Room`],
     /// [`Client`] for now.
+    ///
+    /// The handler isn't called again for timeline events the Event Cache
+    /// already knows about, nor for rooms the current user was already
+    /// invited to, even if the homeserver sends them again.
     pub async fn register_notification_handler<H, Fut>(&self, handler: H) -> &Self
     where
         H: Fn(Notification, Room, Client) -> Fut + SendOutsideWasm + SyncOutsideWasm + 'static,

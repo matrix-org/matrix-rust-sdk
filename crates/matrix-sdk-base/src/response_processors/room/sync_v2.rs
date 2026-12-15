@@ -218,6 +218,7 @@ pub async fn update_invited_room(
 ) -> Result<InvitedRoomUpdate> {
     let state_store = notification.state_store;
 
+    let previous_state = state_store.room(room_id).map(|room| room.state());
     let room = state_store.get_or_create_room(room_id, RoomState::Invited);
 
     let raw_state_events = state_events::stripped::collect(&invited_room.invite_state.events);
@@ -231,6 +232,7 @@ pub async fn update_invited_room(
         raw_state_events,
         &room,
         &mut room_info,
+        previous_state,
         user_id,
         notification,
     )
@@ -259,6 +261,7 @@ pub async fn update_knocked_room(
 ) -> Result<KnockedRoomUpdate> {
     let state_store = notification.state_store;
 
+    let previous_state = state_store.room(room_id).map(|room| room.state());
     let room = state_store.get_or_create_room(room_id, RoomState::Knocked);
 
     let raw_state_events = state_events::stripped::collect(&knocked_room.knock_state.events);
@@ -272,6 +275,7 @@ pub async fn update_knocked_room(
         raw_state_events,
         &room,
         &mut room_info,
+        previous_state,
         user_id,
         notification,
     )

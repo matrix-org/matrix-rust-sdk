@@ -80,7 +80,8 @@ pub async fn update_any_room(
     let state_store = notification.state_store;
 
     // Find or create the room in the store
-    let is_new_room = !state_store.room_exists(room_id);
+    let previous_state = state_store.room(room_id).map(|room| room.state());
+    let is_new_room = previous_state.is_none();
 
     let mut raw_invite_state_events =
         room_response.invite_state.as_ref().map(|events| state_events::stripped::collect(events));
@@ -133,6 +134,7 @@ pub async fn update_any_room(
             raw_state_events,
             &room,
             &mut room_info,
+            previous_state,
             user_id,
             notification::Notification::new(
                 notification.push_rules,

@@ -1,0 +1,1 @@
+The stripped state of a room the current user was already invited to, or had already knocked on, no longer produces notifications again when the homeserver sends it again, e.g. when sliding sync starts a new session.

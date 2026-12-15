@@ -128,3 +128,103 @@ async fn test_notifications_invite() {
 
     assert_pending!(receiver_stream);
 }
+
+#[async_test]
+async fn test_notifications_not_repeated_for_known_events() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().unwrap();
+    let bob = User::Bob;
+    let f = EventFactory::new().default_room();
+
+    let (sender, receiver) = mpsc::channel::<(OwnedRoomId, Notification)>(10);
+    let mut receiver_stream = ReceiverStream::new(receiver);
+
+    client
+        .register_notification_handler(move |notification, room, _client| {
+            let sender = sender.clone();
+            async move {
+                sender.send((room.room_id().to_owned(), notification)).await.unwrap();
+            }
+        })
+        .await;
+
+    // Set up the room state, no notifications.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_bulk([f.member(user_id).display_name("example").into_raw_sync_state()]),
+        )
+        .await;
+
+    assert_pending!(receiver_stream);
+
+    let first_message =
+        f.text_msg("Hello example!").event_id(event_id!("$aaa")).sender(bob).into_raw_sync();
+
+    server
+        .sync_room(&client, JoinedRoomBuilder::default().add_timeline_event(first_message.clone()))
+        .await;
+
+    let (_, notification) = assert_ready!(receiver_stream);
+    assert_let!(RawAnySyncOrStrippedTimelineEvent::Sync(raw_event) = notification.event);
+    assert_eq!(raw_event.deserialize().unwrap().event_id(), "$aaa");
+    assert_pending!(receiver_stream);
+
+    // The homeserver sends the first message again, with a new one: only the
+    // new one notifies.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_timeline_bulk([
+                first_message,
+                f.text_msg("How are you?").event_id(event_id!("$bbb")).sender(bob).into_raw_sync(),
+            ]),
+        )
+        .await;
+
+    let (_, notification) = assert_ready!(receiver_stream);
+    assert_let!(RawAnySyncOrStrippedTimelineEvent::Sync(raw_event) = notification.event);
+    assert_eq!(raw_event.deserialize().unwrap().event_id(), "$bbb");
+    assert_pending!(receiver_stream);
+}
+
+#[async_test]
+async fn test_invite_notification_not_repeated() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = TestRoom::Invited;
+    let user_id = client.user_id().unwrap();
+    let bob = User::Bob;
+    let f = EventFactory::new().room(room_id);
+
+    let (sender, receiver) = mpsc::channel::<(OwnedRoomId, Notification)>(10);
+    let mut receiver_stream = ReceiverStream::new(receiver);
+
+    client
+        .register_notification_handler(move |notification, room, _client| {
+            let sender = sender.clone();
+            async move {
+                sender.send((room.room_id().to_owned(), notification)).await.unwrap();
+            }
+        })
+        .await;
+
+    let invited_room = || {
+        InvitedRoomBuilder::new(room_id).add_state_bulk([
+            f.member(bob).into(),
+            f.member(bob).invited(user_id).display_name("example").into(),
+        ])
+    };
+
+    server.sync_room(&client, invited_room()).await;
+
+    let (notif_room_id, _) = assert_ready!(receiver_stream);
+    assert_eq!(notif_room_id, room_id);
+    assert_pending!(receiver_stream);
+
+    // The homeserver sends the invite again: it doesn't notify again.
+    server.sync_room(&client, invited_room()).await;
+    assert_pending!(receiver_stream);
+}

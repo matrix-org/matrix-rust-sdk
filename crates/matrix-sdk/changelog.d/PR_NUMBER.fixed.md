@@ -1,0 +1,1 @@
+Notification handlers registered with `Client::register_notification_handler()`, and the `notifications` of a `SyncResponse`, no longer include notifications for timeline events that the Event Cache already knows about, e.g. when the homeserver sends them again because sliding sync started a new session.

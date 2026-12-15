@@ -58,6 +58,9 @@ pub struct SyncResponse {
     /// Messages sent directly between devices.
     pub to_device: Vec<ProcessedToDeviceEvent>,
     /// New notifications per room.
+    ///
+    /// Events that were already received before, and sent again by the
+    /// homeserver, don't produce notifications again.
     pub notifications: BTreeMap<OwnedRoomId, Vec<Notification>>,
 }
 

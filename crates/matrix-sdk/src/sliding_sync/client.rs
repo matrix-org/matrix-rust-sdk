@@ -309,7 +309,7 @@ impl Client {
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
     ) -> Result<SyncResponse> {
-        let response = self
+        let mut response = self
             .base_client()
             .process_sliding_sync(
                 response,
@@ -319,6 +319,10 @@ impl Client {
             .await?;
 
         tracing::debug!("done processing on base_client");
+
+        // Before the Event Cache receives the new events, so it still tells
+        // which ones were already known.
+        Box::pin(self.remove_notifications_for_known_events(&mut response.notifications)).await;
 
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.event_cache() {
@@ -435,6 +439,11 @@ impl SlidingSyncResponseProcessor {
         let mut response = self.response.take().unwrap_or_default();
 
         response.to_device.extend(self.to_device_events);
+
+        // Before the Event Cache receives the new events, so it still tells
+        // which ones were already known.
+        Box::pin(self.client.remove_notifications_for_known_events(&mut response.notifications))
+            .await;
 
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.client.event_cache() {

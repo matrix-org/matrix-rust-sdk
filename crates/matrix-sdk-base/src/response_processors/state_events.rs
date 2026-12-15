@@ -273,13 +273,15 @@ pub mod stripped {
         events::{AnyStrippedStateEvent, StateEventType},
         push::Action,
     };
-    use tracing::instrument;
+    use tracing::{instrument, trace};
 
     use super::{
         super::{notification, timeline},
         Context, Raw,
     };
-    use crate::{RawStateEventWithKeys, Result, Room, RoomInfo, RoomInfoNotableUpdateReasons};
+    use crate::{
+        RawStateEventWithKeys, Result, Room, RoomInfo, RoomInfoNotableUpdateReasons, RoomState,
+    };
 
     /// Collect [`Raw<AnyStrippedStateEvent>`] to
     /// [`RawStateEventWithKeys<AnyStrippedStateEvent>`].
@@ -307,13 +309,21 @@ pub mod stripped {
     ///   counterpart.
     /// - `room` - The [`Room`] to modify.
     /// - `room_info` - The current room's info.
+    /// - `previous_state` - The state of the room before this response, or
+    ///   `None` if the room wasn't known.
     /// - `notifications` - Notifications to post for the current room.
+    ///
+    /// Notifications are only posted if the current user's membership changed:
+    /// the stripped state of a room the user was already invited to (or had
+    /// already knocked on) may be sent again, e.g. when sliding sync starts a
+    /// new session, and it must not notify again.
     #[instrument(skip_all, fields(room_id = ?room_info.room_id))]
     pub(crate) async fn dispatch_invite_or_knock(
         context: &mut Context,
         raw_events: Vec<RawStateEventWithKeys<AnyStrippedStateEvent>>,
         room: &Room,
         room_info: &mut RoomInfo,
+        previous_state: Option<RoomState>,
         user_id: &UserId,
         mut notification: notification::Notification<'_>,
     ) -> Result<()> {
@@ -334,6 +344,11 @@ pub mod stripped {
             .state_changes
             .stripped_state
             .insert(room_info.room_id().to_owned(), state_events.clone());
+
+        if previous_state == Some(room_info.state()) {
+            trace!("The membership didn't change, not checking for notifications");
+            return Ok(());
+        }
 
         // We need to check for notifications after we have handled all state
         // events, to make sure we have the full push context.
