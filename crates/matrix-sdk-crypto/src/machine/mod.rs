@@ -88,7 +88,6 @@ use crate::{
         Account, CrossSigningStatus, EncryptionSettings, IdentityKeys, InboundGroupSession,
         KnownSenderData, OlmDecryptionInfo, PrivateCrossSigningIdentity, SenderData,
         SenderDataFinder, SessionType, StaticAccountData,
-        sender_data_finder::SessionDeviceCheckError,
     },
     session_manager::{GroupSessionManager, SessionManager},
     store::{
@@ -2288,43 +2287,6 @@ impl OlmMachine {
                 session,
             )
             .await?;
-
-            // The sending device may have been deleted since, so that no device
-            // list holds it. The device keys it sent along with the room key
-            // still prove who owns it, once we know the owner's identity. That
-            // identity may have been unknown when the key arrived: a rehydrated
-            // device, for one, receives keys into an empty store. Without this,
-            // such a session stays unverified for good.
-            let calculated_sender_data = match (&calculated_sender_data, &session.sender_data) {
-                (
-                    SenderData::UnknownDevice { owner_check_failed: false, .. },
-                    SenderData::DeviceInfo { device_keys, .. },
-                ) => match DeviceData::try_from(device_keys) {
-                    Ok(device) => {
-                        match SenderDataFinder::find_using_device_data(
-                            self.store(),
-                            device,
-                            session,
-                        )
-                        .await
-                        {
-                            Ok(sender_data) => sender_data,
-                            Err(SessionDeviceCheckError::CryptoStoreError(e)) => {
-                                return Err(e.into());
-                            }
-                            Err(SessionDeviceCheckError::MismatchedIdentityKeys(e)) => {
-                                warn!("The device keys sent with the room key do not own it: {e}");
-                                calculated_sender_data
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("The device keys sent with the room key are invalid: {e}");
-                        calculated_sender_data
-                    }
-                },
-                _ => calculated_sender_data,
-            };
 
             // Is the newly-calculated sender data more trusted?
             if calculated_sender_data.compare_trust_level(&session.sender_data).is_gt() {
