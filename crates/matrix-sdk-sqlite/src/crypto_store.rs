@@ -22,7 +22,7 @@ use std::{
 
 use async_trait::async_trait;
 use deadpool::managed::PoolConfig;
-use matrix_sdk_base::cross_process_lock::CrossProcessLockGeneration;
+use matrix_sdk_common::cross_process_lock::CrossProcessLockGeneration;
 use matrix_sdk_crypto::{
     Account, DeviceData, GossipRequest, GossippedSecret, SecretInfo, TrackedUser, UserIdentityData,
     olm::{
