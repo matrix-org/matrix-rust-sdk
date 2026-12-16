@@ -71,6 +71,7 @@ use ruma::{
         PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedRuleId,
         PredefinedUnderrideRuleId, RuleKind,
     },
+    room::{AllowRule, JoinRule},
     serde::{JsonObject, Raw},
     time::Duration,
 };
@@ -4398,6 +4399,48 @@ impl<'a> MockEndpoint<'a, VersionsEndpoint> {
     }
 }
 
+/// A successful response for a [`RoomSummaryEndpoint`] mock.
+pub struct RoomSummaryResponseBuilder {
+    /// The room id of the room for which we're giving a summary.
+    pub room_id: OwnedRoomId,
+    /// Can guests join the room?
+    pub guest_can_join: bool,
+    /// How many joined members are there, to the knowledge of the homeserver?
+    pub num_joined_members: u64,
+    /// Is the room world readable? (i.e. its history is public)
+    pub world_readable: bool,
+    /// What's the join rule for the room?
+    pub join_rule: JoinRule,
+    /// What's the current user's membership to the room, if known?
+    pub membership: Option<MembershipState>,
+}
+
+impl RoomSummaryResponseBuilder {
+    /// Create a new room summary response for the target room, with sensible defaults.
+    pub fn new(room_id: OwnedRoomId) -> Self {
+        Self {
+            room_id,
+            guest_can_join: true,
+            num_joined_members: 1,
+            world_readable: true,
+            join_rule: JoinRule::Public,
+            membership: None,
+        }
+    }
+
+    /// Set the membership of the client's user to the given room.
+    pub fn membership(mut self, membership: MembershipState) -> Self {
+        self.membership = Some(membership);
+        self
+    }
+
+    /// Set the room's join rule.
+    pub fn join_rule(mut self, join_rule: JoinRule) -> Self {
+        self.join_rule = join_rule;
+        self
+    }
+}
+
 /// A prebuilt mock for the room summary endpoint.
 pub struct RoomSummaryEndpoint;
 
@@ -4425,6 +4468,48 @@ impl<'a> MockEndpoint<'a, RoomSummaryEndpoint> {
         body.extend(fields);
 
         self.ok_json(body)
+    }
+
+    /// Returns a successful response, given the expected response builder.
+    pub fn ok_response(self, response: RoomSummaryResponseBuilder) -> MatrixMock<'a> {
+        let mut json_value = json!({
+            "room_id": response.room_id,
+            "guest_can_join": response.guest_can_join,
+            "num_joined_members": response.num_joined_members,
+            "world_readable": response.world_readable,
+            "join_rule": response.join_rule.as_str()
+        });
+
+        let map = json_value.as_object_mut().unwrap();
+
+        if let Some(membership) = response.membership {
+            map.insert("membership".to_owned(), membership.as_str().into());
+        }
+
+        // Insert `allowed_room_ids` if the join rule is restricted or knock-restricted,
+        // per MSC3266's specification.
+        if let JoinRule::Restricted(restricted) | JoinRule::KnockRestricted(restricted) =
+            response.join_rule
+        {
+            map.insert(
+                "allowed_room_ids".to_owned(),
+                restricted
+                    .allow
+                    .into_iter()
+                    .map(|rule| match rule {
+                        AllowRule::RoomMembership(room_membership) => {
+                            json!(room_membership.room_id)
+                        }
+                        _ => {
+                            panic!("unexpected allow rule in test");
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
+
+        self.ok_json(json_value)
     }
 
     /// Returns a successful response with some default data for the given room
