@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.21.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.21.0) - 2026-12-17
+
+### Changed
+
+- [**breaking**] `LatestEventValue::RemoteInvite::timestamp` has been removed:
+  invites are made of stripped state events, which carry no `origin_server_ts`.
+  Invites are now slotted in the room list by their recency stamp.
+  ([#7381](https://github.com/matrix-org/matrix-rust-sdk/pull/7381))
+- `image_packs::image_packs()` is renamed to
+  `image_packs::available_image_packs()`. Add `image_packs::room_image_packs()`,
+  listing all the packs defined in a room, including the ones without images, to
+  manage them.
+  ([#7561](https://github.com/matrix-org/matrix-rust-sdk/pull/7561))
+
+### Fixed
+
+- Fix duplicated events in the timeline after one of its background tasks falls
+  behind the event cache.
+
+  When the task's event cache subscriber lagged, the timeline was reset with the
+  cached events, but the task kept reading the stale updates buffered in the
+  lagged subscriber and applied them a second time. The task now resubscribes to
+  the event cache when it lags, so the reloaded events and the new subscriber
+  come from the same snapshot. This applies to live, pinned events,
+  event-focused and thread timelines.
+  ([#7570](https://github.com/matrix-org/matrix-rust-sdk/pull/7570))
+
 ## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
 
 No significant changes.

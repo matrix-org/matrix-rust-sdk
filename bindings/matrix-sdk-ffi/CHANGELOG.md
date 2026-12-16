@@ -4,6 +4,110 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.21.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.21.0) - 2026-12-17
+
+### Deprecated
+
+- `Client::is_login_with_qr_code_supported()` is deprecated in favor of
+  `Client::check_qr_grant_login_support()`. It was only ever meant for an
+  existing client that is logged in, and it now checks if that client can grant
+  a login by generating a QR code. As a result, it now also returns `false` if
+  the authorization server doesn't support the device authorization grant, and
+  returns an error if the authorization server metadata can't be fetched.
+  ([#7420](https://github.com/matrix-org/matrix-rust-sdk/pull/7420))
+
+### Added
+
+- Add `Client::check_qr_grant_login_support()` for an existing client that wants
+  to grant a login to a new client, and `Client::check_qr_login_support()` for a
+  new client that wants to log in. They return a `QrCodeLoginSupport` enum which
+  says whether QR code login is unsupported, or only scanning a QR code is
+  supported, or both scanning and generating a QR code are supported, or an
+  error if the support can't be fetched from the servers.
+  ([#7420](https://github.com/matrix-org/matrix-rust-sdk/pull/7420))
+- Expose `Client::fetch_presence`, which returns a user's presence as a
+  `PresenceInfo` record.
+  ([#7534](https://github.com/matrix-org/matrix-rust-sdk/pull/7534))
+- Add `Client::get_cached_media_content()` and
+  `Client::get_cached_media_thumbnail()`, which return media from the cache
+  without fetching it from the network.
+  ([#7546](https://github.com/matrix-org/matrix-rust-sdk/pull/7546))
+- Add `matrix_user_permalink`, `matrix_room_alias_permalink`,
+  `Room::matrix_permalink` and `Room::matrix_event_permalink` to generate
+  `matrix:` URI permalinks, as counterparts of the existing `matrix.to`
+  permalink builders.
+  ([#7550](https://github.com/matrix-org/matrix-rust-sdk/pull/7550))
+- Added `Room::subscribe_to_members_changes` as a simple substitution for the
+  lack of a reactive room members API. It fires whenever the room's members may
+  have changed, so that they can be reloaded with `Room::members_no_sync`.
+  ([#7555](https://github.com/matrix-org/matrix-rust-sdk/pull/7555))
+- Exposes `Client::report_user` and enables
+  `Client::is_report_user_api_supported` for capability checks.
+  ([#7579](https://github.com/matrix-org/matrix-rust-sdk/pull/7579))
+- `Client::get_media_file` and `Client::get_media_content` now take an optional
+  `ProgressWatcher` argument for callers that want updates on download progress,
+  in a similar manner to the existing `Client::upload_media` API
+  (**breaking change**).
+  ([#7593](https://github.com/matrix-org/matrix-rust-sdk/pull/7593))
+- Expose `Client::get_mutual_rooms`, which returns the rooms the current user
+  shares with another user as a `MutualRooms` record, one batch per call. Add
+  `Client::is_mutual_rooms_api_supported`, which checks whether the homeserver
+  supports the mutual rooms API.
+  ([#7594](https://github.com/matrix-org/matrix-rust-sdk/pull/7594))
+
+### Changed
+
+- [**breaking**] `LatestEventValue::RemoteInvite::timestamp` has been removed:
+  invites are made of stripped state events, which carry no `origin_server_ts`.
+  ([#7381](https://github.com/matrix-org/matrix-rust-sdk/pull/7381))
+- `Room::image_packs()` is renamed to `Room::available_image_packs()`. Add
+  `Room::room_image_packs()`, listing all the packs defined in the room,
+  including the ones without images, to manage them.
+  ([#7561](https://github.com/matrix-org/matrix-rust-sdk/pull/7561))
+- The SQLite stores are now converted to incremental auto-vacuum when they are
+  opened, so the space of deleted data can be given back to the filesystem. This
+  rewrites each existing database file once, the first time it is opened, which
+  can take awhile for a large database. It is skipped when
+  `ClientBuilder::system_is_memory_constrained()` is called, e.g. in a push
+  notification process.
+
+  `Client::optimize_stores()` now compacts the databases by writing a compacted
+  copy of each one and replacing the original file with it. It needs about as
+  much free disk space as the data of the database, and the stores can't be used
+  until it's done, so it should be called while the app is idle.
+  ([#7584](https://github.com/matrix-org/matrix-rust-sdk/pull/7584))
+- [**breaking**] Removed `SqliteStoreBuilder::system_is_memory_constrained()`,
+  unified it with `ClientBuilder::system_is_memory_constrained()`. Now the
+  `ClientBuilder` value will override the `SqliteStoreBuilder` one, which can't
+  be set up separately.
+  ([#7606](https://github.com/matrix-org/matrix-rust-sdk/pull/7606))
+- [**breaking**] `Room::subscribe_to_members_changes()` and
+  `RoomMembersChangesListener::on_change()` have been renamed to
+  `Room::subscribe_to_members_updates()` and
+  `RoomMembersUpdatesListener::on_update()`. The listener is now also called
+  when the members are fully reloaded.
+  ([#7611](https://github.com/matrix-org/matrix-rust-sdk/pull/7611))
+- The key that encrypts a dehydrated device is now called the "dehydration key"
+  in the documentation instead of the pickle key.
+
+  This is done to bring the wording inline with [MSC3814]. No public names
+  have been changed, including arguments (e.g. `pickle_key`).
+
+  [MSC3814]: [https://github.com/matrix-org/matrix-spec-proposals/pull/3814][https-github-com-matrix-org-matrix-spec-proposals-pull-3814] ([#7616](https://github.com/matrix-org/matrix-rust-sdk/pull/7616))
+
+### Fixed
+
+- Removed reference cycle in `SessionVerificationController`
+  (SessionVerificationController -> Encryption -> Client -> Event handlers ->
+  SessionVerificationController).
+
+  Also makes sure the
+  `SessionVerificationController::listen_to_verification_request_changes` stops
+  reading the stream once `VerificationRequestState::Done` is received.
+  Otherwise, it would run forever (or until it's canceled) because nothing keeps
+  a reference to its `JoinHandle` to manually drop it.
+  ([#7559](https://github.com/matrix-org/matrix-rust-sdk/pull/7559))
+
 ## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
 
 No significant changes.

@@ -4,6 +4,192 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.21.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.21.0) - 2026-12-17
+
+### Removed
+
+- The `with_msc4388_support()` methods of `LoginWithGeneratedQrCode` and
+  `GrantLoginWithGeneratedQrCode`, which were behind the `unstable-msc4388`
+  feature, have been removed, because the variant of the generated QR code is
+  now chosen automatically.
+  ([#7420](https://github.com/matrix-org/matrix-rust-sdk/pull/7420))
+- [**breaking**] `Room::subscribe_to_members_changes()` has been removed in
+  favour of `Room::room_member_updates_sender`, which now reports the same
+  changes. ([#7611](https://github.com/matrix-org/matrix-rust-sdk/pull/7611))
+
+### Added
+
+- Add `OAuth::login_with_device_code()` to log in with the OAuth 2.0 Device
+  Authorization Grant
+  ([RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628)), for clients that
+  cannot open a browser such as bots, bridges or command-line applications. It
+  returns a `DeviceCodeLogin` with the verification URI and user code to show to
+  the user, and `DeviceCodeLogin::finish()` waits for the user's approval and
+  loads the session like other OAuth 2.0 logins. It does not require the
+  `e2e-encryption` feature. Consequently, `DeviceAuthorizationOAuthError` moved
+  to `authentication::oauth::error` and is still re-exported from
+  `authentication::oauth::qrcode`, and the new `DeviceCodeLoginError` describes
+  the failures of this login method.
+  ([#7278](https://github.com/matrix-org/matrix-rust-sdk/pull/7278))
+- Add `OAuth::check_qr_login_support()` and
+  `OAuth::check_qr_grant_login_support()` to check which modes of QR code login,
+  scanning or generating a QR code, this client supports to log in or to grant a
+  login to a new client, respectively. They return a new `QrCodeLoginSupport`
+  enum, or an error if the support can't be fetched from the servers.
+  ([#7420](https://github.com/matrix-org/matrix-rust-sdk/pull/7420))
+- Added support for the stable `/rtc/transports` discovery endpoint. It is
+  preferred over the unstable endpoint whenever the homeserver advertises
+  support for `org.matrix.msc4143.stable`. `Client::fetch_rtc_transports` now
+  returns `None` when the homeserver does not support transport discovery
+  (**breaking change**).
+  ([#7477](https://github.com/matrix-org/matrix-rust-sdk/pull/7477))
+- Add `Client::fetch_presence`, which fetches a user's presence state, status
+  message, and last activity from the homeserver.
+  ([#7534](https://github.com/matrix-org/matrix-rust-sdk/pull/7534))
+- Add `Media::get_cached_media_content()`, which returns a media file's content
+  from the media store without fetching it from the network.
+  ([#7546](https://github.com/matrix-org/matrix-rust-sdk/pull/7546))
+- Added `Room::subscribe_to_members_changes` as a simple substitution for the
+  lack of a reactive room members API. It yields whenever the room's members may
+  have changed: a membership or power level change, or a change of a member's
+  global profile.
+  ([#7555](https://github.com/matrix-org/matrix-rust-sdk/pull/7555))
+- Add `Client::find_expired_events()`, which returns the IDs of the non-state
+  events in the event cache that have expired according to the effective message
+  retention policy
+  ([MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)) of
+  their room, combining the room's `m.room.retention` state event with the
+  homeserver's retention limits. State events are never considered expired, and
+  nothing is returned if the homeserver doesn't support MSC1763.
+  ([#7562](https://github.com/matrix-org/matrix-rust-sdk/pull/7562))
+- Adds `Client::report_user`, which reports a user to the homeserver admins.
+  ([#7579](https://github.com/matrix-org/matrix-rust-sdk/pull/7579))
+- Support for progress updates during media downloads was added, involving the
+  following few changes:
+
+  The behaviour of `SendRequest::with_send_progress_observable` and
+  `SendRequest::subscribe_to_send_progress` was altered. The request no longer
+  contains an observer by default; `subscribe_to_send_progress` now takes
+  `&mut self` so it can add one to the request if it was not provided by the
+  caller. Other request types with these methods have been changed in the same
+  way. (**breaking change**)
+
+  New `SendRequest::with_recv_progress_observable` and
+  `SendRequest::subscribe_to_recv_progress` methods allow callers to receive
+  download progress updates in addition to upload progress updates.
+
+  The methods of `trait MediaFetcher` now contain an optional `progress`
+  parameter to enable callers to receive media download progress updates.
+  (**breaking change**)
+
+  `Media::get_media_file` and `Media::get_media_content` now return named types
+  that allow callers to subscribe to progress updates. These types both
+  implement `IntoFuture`, so this is only a **minor breaking change** (unless
+  you were doing something funky with the return value your code should continue
+  to work).
+
+  The `SharedObservable` and `Subscriber` types from the `eyeball` crate, used
+  in various places in the SDK, are now re-exported from the `matrix-sdk` crate.
+  ([#7593](https://github.com/matrix-org/matrix-rust-sdk/pull/7593))
+- Add `Client::get_mutual_rooms`, which gets the rooms the current user shares
+  with another user from `GET /_matrix/client/v1/mutual_rooms`, one batch per
+  call. The homeserver must advertise Matrix 1.19 or the
+  `uk.half-shot.msc2666.query_mutual_rooms.stable` feature.
+  ([#7594](https://github.com/matrix-org/matrix-rust-sdk/pull/7594))
+- Add `BackPaginationOutcome::from_network`, telling whether a back-pagination
+  hit the network, rather than only loading events from the store.
+  ([#7620](https://github.com/matrix-org/matrix-rust-sdk/pull/7620))
+
+### Changed
+
+- Arrays in the extra content of an event are now merged item by item into the
+  event's own arrays, like objects are merged field by field. The event's own
+  fields still take precedence.
+  ([#7180](https://github.com/matrix-org/matrix-rust-sdk/pull/7180))
+- When generating a QR code to log in or to grant a login, the MSC4388 variant
+  is now used automatically if the `unstable-msc4388` feature is enabled and the
+  homeserver supports it, otherwise the MSC4108 variant is used. If the support
+  for MSC4388 can't be checked, the MSC4108 variant is only used if the
+  homeserver advertises support for it, otherwise the error is returned.
+  ([#7420](https://github.com/matrix-org/matrix-rust-sdk/pull/7420))
+- [**breaking**] `SlidingSyncMode::Selective` now has a single `range` instead
+  of `ranges`, as stable MSC4186 allows one range per list.
+  `SlidingSyncSelectiveModeBuilder::add_range` is renamed `range`, and
+  `SlidingSyncSelectiveModeBuilder::add_ranges` and `sliding_sync::Ranges` are
+  removed. ([#7522](https://github.com/matrix-org/matrix-rust-sdk/pull/7522))
+- [**breaking**] `CrossSigningResetHandle::auth()` now returns a `bool`
+  indicating whether the call completed the cross-signing reset.
+
+  `IdentityResetHandle::reset()` uses it to keep the key backup and recovery
+  intact when the reset was cancelled or completed by a concurrent call.
+  ([#7551](https://github.com/matrix-org/matrix-rust-sdk/pull/7551))
+- `Client::has_encrypted_rooms` uses the stable sliding sync endpoint when the
+  sliding sync version is `Version::Stable`.
+  ([#7571](https://github.com/matrix-org/matrix-rust-sdk/pull/7571))
+- [**breaking**] Dehydrated device support (MSC3814) is now behind the
+  `unstable-msc3814` feature flag. Enable it to keep using
+  `Encryption::dehydrated_devices()` and the `encryption::dehydrated_devices`
+  module. ([#7582](https://github.com/matrix-org/matrix-rust-sdk/pull/7582))
+- The key that encrypts a dehydrated device is now called the "dehydration key"
+  in the documentation instead of the pickle key.
+
+  This is done to bring the wording in line with [MSC3814]. No public names
+  have been changed.
+
+  [MSC3814]: [https://github.com/matrix-org/matrix-spec-proposals/pull/3814][https-github-com-matrix-org-matrix-spec-proposals-pull-3814] ([#7616](https://github.com/matrix-org/matrix-rust-sdk/pull/7616))
+- The dehydration key is now pushed to other devices when it is reset. For the
+  the key to be pushed to or received by another device, it must be cross-signed
+  and belong to the same user.
+
+  This is an experimental feature gated behind the `unstable-msc3814` feature
+  flag. ([#7617](https://github.com/matrix-org/matrix-rust-sdk/pull/7617))
+
+- Added `Client::push_secret_to_verified_devices`, a helper method that can be
+  used to claim Olm sessions prior to performing a secret push.
+
+  This is an experimental method gated behind the `experimental-push-secrets`
+  feature flag.
+  ([#7617](https://github.com/matrix-org/matrix-rust-sdk/pull/7617))
+
+### Fixed
+
+- Editing an event while it is still in the send queue no longer drops the extra
+  content it was queued with (see `SendEvent::with_extra_content`). The send
+  queue now keeps the extra content apart from the event's content, and merges
+  it when the event is sent.
+  ([#7180](https://github.com/matrix-org/matrix-rust-sdk/pull/7180))
+- Invites no longer get a synthesised `now()` timestamp, which bunched every
+  invite at login time in the room list.
+  ([#7381](https://github.com/matrix-org/matrix-rust-sdk/pull/7381))
+- `OAuth::msc_4388_rendezvous_server_supported()` now returns `Ok(false)` rather
+  than an error when the homeserver responds with an `M_UNRECOGNIZED` error
+  code, which servers can send with a status code other than 404 for an endpoint
+  that they don't implement.
+  ([#7420](https://github.com/matrix-org/matrix-rust-sdk/pull/7420))
+- Fix an error when accessing the event cache of a previously forgotten room by
+  removing its underlying cache state along with its caches.
+  ([#7511](https://github.com/matrix-org/matrix-rust-sdk/pull/7511))
+- The HTTP client now sends HTTP/2 keep-alive pings, so a connection that became
+  dead after a network change is detected and dropped within ~15 seconds,
+  instead of blocking all requests until the OS times out the socket, which
+  could take several minutes
+  ([#7542](https://github.com/matrix-org/matrix-rust-sdk/issues/7542)).
+  ([#7548](https://github.com/matrix-org/matrix-rust-sdk/pull/7548))
+- `Recovery::reset_identity()` now resets cross-signing before deleting the key
+  backup and recovery, so cancelling or failing the authentication required for
+  the cross-signing reset no longer leaves the user without a backup.
+  ([#7551](https://github.com/matrix-org/matrix-rust-sdk/pull/7551))
+- `handle_unknown_token_error` now checks whether the rejected token matches the
+  current one before attempting a refresh.
+  ([#7576](https://github.com/matrix-org/matrix-rust-sdk/pull/7576))
+- Back-paginations now skip empty chunks reloaded from the store, instead of
+  returning no events.
+
+  Only network paginations count towards the search backfill's per-room batch
+  cap which used to get stuck on rooms with more stored chunks than its cap,
+  never reaching the network.
+  ([#7620](https://github.com/matrix-org/matrix-rust-sdk/pull/7620))
+
 ## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
 
 ### Security

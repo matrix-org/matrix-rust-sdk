@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.21.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.21.0) - 2026-12-17
+
+### Added
+
+- Add the `EventCacheStore::find_events_with_state_key_before_timestamp()`
+  method, which returns the events of a room that are older than a given
+  timestamp and have a given `state_key`, or no `state_key` at all, which can be
+  used to select only non-state events. `EventCacheStore` implementations should
+  reimplement this new method.
+  ([#7562](https://github.com/matrix-org/matrix-rust-sdk/pull/7562))
+
+### Changed
+
+- `QueuedRequestKind::Event` and `DependentQueuedRequestKind::EditEvent` now
+  have an optional `extra_content` member. Requests stored without it are still
+  read. ([#7180](https://github.com/matrix-org/matrix-rust-sdk/pull/7180))
+- [**breaking**] `LatestEventValue::RemoteInvite::timestamp` has been removed:
+  invites are made of stripped state events, which carry no `origin_server_ts`.
+  ([#7381](https://github.com/matrix-org/matrix-rust-sdk/pull/7381))
+- [**breaking**] `RoomMembersUpdate::Partial` is now a struct variant with
+  `user_ids` and a new `power_levels_changed` flag. It's now sent for any
+  `m.room.member` event from both classic and sliding sync, for power levels
+  changes, and when a member's global profile changes.
+  ([#7611](https://github.com/matrix-org/matrix-rust-sdk/pull/7611))
+
 ## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
 
 No significant changes.

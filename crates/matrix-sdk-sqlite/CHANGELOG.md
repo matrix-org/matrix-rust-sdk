@@ -4,6 +4,50 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.21.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.21.0) - 2026-12-17
+
+### Added
+
+- Implement `EventCacheStore::find_events_with_state_key_before_timestamp()`,
+  which finds the events of a room older than a given timestamp and with a given
+  `state_key`, or no `state_key`, using the existing `state_key`/timestamp
+  index. ([#7562](https://github.com/matrix-org/matrix-rust-sdk/pull/7562))
+- New databases now use SQLite's incremental auto-vacuum, so the space of
+  deleted data can be given back to the filesystem without a full `VACUUM`. The
+  free pages are reclaimed when a store is opened, after a room is removed from
+  the state store, and after the media store is cleaned up.
+
+  Existing databases can be converted to incremental auto-vacuum when they are
+  opened, with `SqliteStoreConfig::convert_to_incremental_auto_vacuum(true)`.
+  This rewrites each database file once, which can take a while for a large
+  database, so it is disabled by default and should only be enabled in the main
+  process of an app, not in a push notification process.
+  ([#7584](https://github.com/matrix-org/matrix-rust-sdk/pull/7584))
+
+### Changed
+
+- `optimize()` on the SQLite state, event cache and media stores now compacts
+  the database by writing a compacted copy with `VACUUM INTO` and replacing the
+  original file with it, instead of running `VACUUM`. `VACUUM` builds a
+  temporary copy of the whole database, which is kept in memory on Android. The
+  compacted copy also converts the database to incremental auto-vacuum.
+
+  The compaction needs about as much free disk space as the data of the
+  database, plus a margin of 50 MiB, otherwise it returns
+  `Error::InsufficientDiskSpace` without writing anything. The other calls to
+  the store wait until the compaction is done, so it should be called while the
+  app is idle. It gives up with `Error::Compaction` if the database is used by
+  another process, or if an in-flight write doesn't finish within 5 seconds.
+  ([#7584](https://github.com/matrix-org/matrix-rust-sdk/pull/7584))
+- The key that encrypts a dehydrated device is now called the "dehydration key"
+  in the documentation instead of the pickle key.
+
+  This is done to bring the wording in line with [MSC3814]. No public names
+  have been changed, nor the value (and name) of `DEHYDRATED_DEVICE_PICKLE_KEY`,
+  used to look up the key in the `kv` table.
+
+  [MSC3814]: [https://github.com/matrix-org/matrix-spec-proposals/pull/3814][https-github-com-matrix-org-matrix-spec-proposals-pull-3814] ([#7616](https://github.com/matrix-org/matrix-rust-sdk/pull/7616))
+
 ## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
 
 No significant changes.
@@ -267,3 +311,5 @@ No notable changes in this release.
 - Move `event_cache_store/` to `event_cache/store/` in `matrix-sdk-base`.
 
 [https-sqlite-org-quirks-html-double-quoted-string-literals-are]: https://sqlite.org/quirks.html#double_quoted_string_literals_are_
+
+[https-github-com-matrix-org-matrix-spec-proposals-pull-3814]: https://github.com/matrix-org/matrix-spec-proposals/pull/3814

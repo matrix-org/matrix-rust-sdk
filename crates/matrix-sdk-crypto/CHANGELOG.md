@@ -4,6 +4,77 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.21.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.21.0) - 2026-12-17
+
+### Added
+
+- After a client successfully verifies against another of the user's devices,
+  the dehydration key is now requested via secret gossiping if it is not already
+  cached, alongside the cross-signing keys and the backup decryption key.
+
+  This is an experimental feature gated behind the `unstable-msc3814` feature
+  flag. ([#6909](https://github.com/matrix-org/matrix-rust-sdk/pull/6909))
+- Add experimental support for
+  [MSC4350](https://github.com/matrix-org/matrix-spec-proposals/pull/4350),
+  behind the `experimental-msc4350` feature.
+
+  A message sent with a bridge bot's device on behalf of a ghost user is no
+  longer reported as coming from a mismatched sender if the ghost has an
+  "impersonatable" device that the bot's device signed, the bot's device is
+  cross-signed, and, if the ghost has cross-signing keys, the ghost's
+  self-signing key signed that device.
+
+  If the ghost has no cross-signing keys, so only the bot vouches for the
+  message, and the bot's identity changed after it was verified, the message is
+  reported with a verification violation, the same as a message sent by the bot
+  itself.
+
+  `OlmMachine::set_impersonator_membership_check` has to be used to provide a
+  check that the bot is a member of the room. Without one, impersonation is
+  never accepted.
+  ([#7251](https://github.com/matrix-org/matrix-rust-sdk/pull/7251))
+- Add new method `matrix_sdk_crypto::x509::cert_matches_user_id` which verifies
+  that an X.509 certificate matches a specific matrix user ID.
+  ([#7581](https://github.com/matrix-org/matrix-rust-sdk/pull/7581))
+- With the `unstable-msc3814` feature enabled, `Store::export_secret()` and
+  `Store::import_secret()` now handle the dehydrated device pickle key, so it is
+  served to devices that request it over secret gossiping.
+
+  `DehydratedDeviceKey::from_base64()` and the `DEHYDRATION_KEY_SECRET_NAME`
+  constant have also been added.
+  ([#7588](https://github.com/matrix-org/matrix-rust-sdk/pull/7588))
+- A dehydration key received via secret pushing is now imported directly into
+  the store, provided the sending device is verified.
+
+  Previously, the key was placed into the secret inbox, which is not necessary
+  for the dehydration key since it has no server-side public half to check
+  against.
+
+  This is an experimental feature gated behind the `unstable-msc3814` feature
+  flag. ([#7617](https://github.com/matrix-org/matrix-rust-sdk/pull/7617))
+
+### Changed
+
+- [**breaking**] Dehydrated device support (MSC3814) is now behind the
+  `unstable-msc3814` feature flag. Enable it to keep using the
+  `dehydrated_devices` module, `OlmMachine::dehydrated_devices()`,
+  `DehydratedDeviceKey::from_slice()` and `DehydrationError`.
+  ([#7582](https://github.com/matrix-org/matrix-rust-sdk/pull/7582))
+- [**breaking**] `DehydrationError::PickleKeyLength` has been replaced by
+  `DehydrationError::PickleKey`, which wraps a `vodozemac::KeyError`. An invalid
+  key length is now reported as `KeyError::InvalidKeyLength`.
+  ([#7588](https://github.com/matrix-org/matrix-rust-sdk/pull/7588))
+- Include `README.md` in the `matrix-sdk-crypto` crate so builds from vendored
+  sources don't break.
+  ([#7599](https://github.com/matrix-org/matrix-rust-sdk/pull/7599))
+- The key that encrypts a dehydrated device is now called the "dehydration key"
+  in the documentation instead of the pickle key.
+
+  This is done to bring the wording in line with [MSC3814]. No public names
+  have been changed.
+
+  [MSC3814]: [https://github.com/matrix-org/matrix-spec-proposals/pull/3814][https-github-com-matrix-org-matrix-spec-proposals-pull-3814] ([#7616](https://github.com/matrix-org/matrix-rust-sdk/pull/7616))
+
 ## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
 
 ### Security
@@ -939,3 +1010,5 @@ Breaking changes:
   `OutgoingRequest` to `(OwnedTransactionId, KeysBackupRequest)`.
 
 [https-github-com-matrix-org-matrix-rust-sdk-pull-5980]: https://github.com/matrix-org/matrix-rust-sdk/pull/5980
+
+[https-github-com-matrix-org-matrix-spec-proposals-pull-3814]: https://github.com/matrix-org/matrix-spec-proposals/pull/3814

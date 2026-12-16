@@ -4,6 +4,41 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.21.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.21.0) - 2026-12-17
+
+### Added
+
+- Implement `EventCacheStore::find_events_with_state_key_before_timestamp()`,
+  which finds the events of a room older than a given timestamp and with a given
+  `state_key`, or no `state_key`, using the existing `state_key_timestamp` index
+  of the `events` object store.
+  ([#7562](https://github.com/matrix-org/matrix-rust-sdk/pull/7562))
+
+### Changed
+
+- Readwrite transactions in the crypto, state and media stores now request
+  "strict" durability, meaning we consider transactions to have successfully
+  committed only after verifying that all outstanding changes have been written
+  to a persistent storage medium.
+
+  This should help with occasional cases of database corruption due to crashes
+  or hard shutdowns.
+  ([#7563](https://github.com/matrix-org/matrix-rust-sdk/pull/7563))
+- The key that encrypts a dehydrated device is now called the "dehydration key"
+  in the documentation instead of the pickle key.
+
+  This is done to bring the wording in line with [MSC3814]. No public names
+  have been changed, nor the value (and name) of `DEHYDRATION_PICKLE_KEY` used
+  to look up the key in the `CORE` store.
+
+  [MSC3814]: [https://github.com/matrix-org/matrix-spec-proposals/pull/3814][https-github-com-matrix-org-matrix-spec-proposals-pull-3814] ([#7616](https://github.com/matrix-org/matrix-rust-sdk/pull/7616))
+
+### Fixed
+
+- `IndexeddbCryptoStore::try_take_leased_lock` now commits its transaction
+  instead of it being aborted.
+  ([#7580](https://github.com/matrix-org/matrix-rust-sdk/pull/7580))
+
 ## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
 
 No significant changes.
@@ -219,3 +254,5 @@ No notable changes in this release.
 - Use the `DisplayName` struct to protect against homoglyph attacks.
 
 [https-github-com-matrix-org-matrix-spec-proposals-pull-4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
+
+[https-github-com-matrix-org-matrix-spec-proposals-pull-3814]: https://github.com/matrix-org/matrix-spec-proposals/pull/3814
