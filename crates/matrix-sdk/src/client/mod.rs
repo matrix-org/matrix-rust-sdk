@@ -4833,7 +4833,10 @@ pub(crate) mod tests {
         config::{RequestConfig, SyncSettings},
         futures::SendRequest,
         media::MediaError,
-        test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
+        test_utils::{
+            client::MockClientBuilder,
+            mocks::{MatrixMockServer, RoomSummaryResponseBuilder},
+        },
     };
 
     #[async_test]
@@ -6176,7 +6179,12 @@ pub(crate) mod tests {
         let room_id = TestRoom::Default;
 
         // Make sure the summary endpoint is called once
-        server.mock_room_summary().ok(room_id).mock_once().mount().await;
+        server
+            .mock_room_summary()
+            .ok(RoomSummaryResponseBuilder::new(room_id))
+            .mock_once()
+            .mount()
+            .await;
 
         // We create a locally cached invited room
         let invited_room =
@@ -6199,7 +6207,12 @@ pub(crate) mod tests {
         let room_id = TestRoom::Default;
 
         // Make sure the summary endpoint is called once
-        server.mock_room_summary().ok(room_id).mock_once().mount().await;
+        server
+            .mock_room_summary()
+            .ok(RoomSummaryResponseBuilder::new(room_id))
+            .mock_once()
+            .mount()
+            .await;
 
         // We create a locally cached left room
         let left_room =
@@ -6222,7 +6235,12 @@ pub(crate) mod tests {
         let room_id = TestRoom::Default;
 
         // Make sure the summary endpoint is called once
-        server.mock_room_summary().ok(room_id).mock_once().mount().await;
+        server
+            .mock_room_summary()
+            .ok(RoomSummaryResponseBuilder::new(room_id))
+            .mock_once()
+            .mount()
+            .await;
 
         // We create a locally cached knocked room
         let knocked_room =
@@ -6245,7 +6263,12 @@ pub(crate) mod tests {
         let room_id = TestRoom::Default;
 
         // Make sure the summary endpoint is not called
-        server.mock_room_summary().ok(room_id).never().mount().await;
+        server
+            .mock_room_summary()
+            .ok(RoomSummaryResponseBuilder::new(room_id))
+            .never()
+            .mount()
+            .await;
 
         // We create a locally cached joined room
         let joined_room =
