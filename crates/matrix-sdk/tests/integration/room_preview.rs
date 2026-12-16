@@ -1,6 +1,6 @@
 use assert_matches::assert_matches;
 use js_int::uint;
-use matrix_sdk::test_utils::mocks::MatrixMockServer;
+use matrix_sdk::test_utils::mocks::{MatrixMockServer, RoomSummaryResponseBuilder};
 use matrix_sdk_base::{RequestedRequiredStates, RoomState};
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, KnockedRoomBuilder, TestRoom, User, async_test,
@@ -21,7 +21,7 @@ async fn test_room_preview_leave_invited() {
 
     server
         .mock_room_summary()
-        .ok_with_membership(room_id, MembershipState::Invite)
+        .ok(RoomSummaryResponseBuilder::new(room_id).membership(MembershipState::Invite))
         .mock_once()
         .mount()
         .await;
@@ -73,7 +73,7 @@ async fn test_room_preview_leave_knocked() {
 
     server
         .mock_room_summary()
-        .ok_with_membership(room_id, MembershipState::Knock)
+        .ok(RoomSummaryResponseBuilder::new(room_id).membership(MembershipState::Knock))
         .mock_once()
         .mount()
         .await;
@@ -111,7 +111,12 @@ async fn test_room_preview_leave_unknown_room_fails() {
     let client = server.client_builder().build().await;
     let room_id = TestRoom::Default;
 
-    server.mock_room_summary().ok(room_id).mock_once().mount().await;
+    server
+        .mock_room_summary()
+        .ok(RoomSummaryResponseBuilder::new(room_id))
+        .mock_once()
+        .mount()
+        .await;
 
     let room_preview = client.get_room_preview(room_id.into(), Vec::new()).await.unwrap();
     assert!(room_preview.state.is_none());

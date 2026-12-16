@@ -4416,10 +4416,11 @@ pub struct RoomSummaryResponseBuilder {
 }
 
 impl RoomSummaryResponseBuilder {
-    /// Create a new room summary response for the target room, with sensible defaults.
-    pub fn new(room_id: OwnedRoomId) -> Self {
+    /// Create a new room summary response for the target room, with sensible
+    /// defaults.
+    pub fn new(room_id: impl Into<OwnedRoomId>) -> Self {
         Self {
-            room_id,
+            room_id: room_id.into(),
             guest_can_join: true,
             num_joined_members: 1,
             world_readable: true,
@@ -4445,33 +4446,8 @@ impl RoomSummaryResponseBuilder {
 pub struct RoomSummaryEndpoint;
 
 impl<'a> MockEndpoint<'a, RoomSummaryEndpoint> {
-    /// Returns a successful response with some default data and the given
-    /// custom fields for the given room id.
-    ///
-    /// The custom fields may override the default data.
-    fn ok_with_custom_fields<'b>(
-        self,
-        room_id: impl Into<&'b RoomId>,
-        fields: Vec<(String, Value)>,
-    ) -> MatrixMock<'a> {
-        let mut body = as_variant!(
-            json!({
-                "room_id": room_id.into(),
-                "guest_can_join": true,
-                "num_joined_members": 1,
-                "world_readable": true,
-                "join_rule": "public",
-            }),
-            Value::Object
-        )
-        .unwrap();
-        body.extend(fields);
-
-        self.ok_json(body)
-    }
-
     /// Returns a successful response, given the expected response builder.
-    pub fn ok_response(self, response: RoomSummaryResponseBuilder) -> MatrixMock<'a> {
+    pub fn ok(self, response: RoomSummaryResponseBuilder) -> MatrixMock<'a> {
         let mut json_value = json!({
             "room_id": response.room_id,
             "guest_can_join": response.guest_can_join,
@@ -4486,8 +4462,8 @@ impl<'a> MockEndpoint<'a, RoomSummaryEndpoint> {
             map.insert("membership".to_owned(), membership.as_str().into());
         }
 
-        // Insert `allowed_room_ids` if the join rule is restricted or knock-restricted,
-        // per MSC3266's specification.
+        // Insert `allowed_room_ids` if the join rule is restricted or
+        // knock-restricted, per MSC3266's specification.
         if let JoinRule::Restricted(restricted) | JoinRule::KnockRestricted(restricted) =
             response.join_rule
         {
@@ -4510,25 +4486,6 @@ impl<'a> MockEndpoint<'a, RoomSummaryEndpoint> {
         }
 
         self.ok_json(json_value)
-    }
-
-    /// Returns a successful response with some default data for the given room
-    /// id.
-    pub fn ok<'b>(self, room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
-        self.ok_with_custom_fields(room_id, vec![])
-    }
-
-    /// Returns a successful response with some default data and the given
-    /// membership for the given room id.
-    pub fn ok_with_membership<'b>(
-        self,
-        room_id: impl Into<&'b RoomId>,
-        membership: MembershipState,
-    ) -> MatrixMock<'a> {
-        self.ok_with_custom_fields(
-            room_id,
-            vec![("membership".to_owned(), membership.as_str().into())],
-        )
     }
 }
 
