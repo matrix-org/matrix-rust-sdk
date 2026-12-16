@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
+
+No significant changes.
+
 ## [0.20.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.0) - 2026-11-25
 
 No significant changes.
