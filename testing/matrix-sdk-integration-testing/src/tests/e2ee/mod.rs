@@ -43,6 +43,8 @@ use tracing::{debug, warn};
 use crate::helpers::{SyncTokenAwareClient, TestClientBuilder};
 
 mod dehydrated_devices;
+mod qr_verification;
+mod room_creation;
 mod shared_history;
 #[cfg(feature = "experimental-encrypted-state-events")]
 mod state_events;

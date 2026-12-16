@@ -612,10 +612,12 @@ impl QrVerification {
         };
 
         match qr_code {
+            // Mode 0x00
             QrVerificationData::Verification(_) => {
                 check_master_key(qr_code.first_key(), other_identity)?;
                 check_master_key(qr_code.second_key(), &own_identity.to_owned().into())?;
             }
+            // Mode 0x01
             QrVerificationData::SelfVerification(_) => {
                 check_master_key(qr_code.first_key(), other_identity)?;
                 if qr_code.second_key() != store.account.identity_keys.ed25519 {
@@ -625,6 +627,7 @@ impl QrVerification {
                     });
                 }
             }
+            // Mode 0x02
             QrVerificationData::SelfVerificationNoMasterKey(_) => {
                 let device_key =
                     identities.device_being_verified.ed25519_key().ok_or_else(|| {
@@ -637,7 +640,17 @@ impl QrVerification {
                         found: qr_code.first_key().to_base64(),
                     });
                 }
-                check_master_key(qr_code.second_key(), other_identity)?;
+                // In this mode, the device showing the QR code does not yet
+                // trust the master key, and is relying on us (the scanner) to
+                // confirm it. So, we can only proceed if we have verified the
+                // master key.
+                if identities.own_identity.as_ref().is_some_and(|i| i.is_verified()) {
+                    check_master_key(qr_code.second_key(), other_identity)?;
+                } else {
+                    return Err(ScanError::MissingCrossSigningIdentity(
+                        identities.user_id().to_owned(),
+                    ));
+                }
             }
         }
 
@@ -926,12 +939,17 @@ mod tests {
         let private_identity = PrivateCrossSigningIdentity::new(user_id().to_owned());
         let master_key = private_identity.master_public_key().await.unwrap();
         let master_key = master_key.get_first_key().unwrap().to_owned();
+        let identity = private_identity.to_public_identity().await.unwrap();
 
         let store = VerificationStore {
             account: account.static_data.clone(),
             inner: store,
             private_identity: Mutex::new(private_identity).into(),
         };
+
+        let mut changes = Changes::default();
+        changes.identities.new.push(identity.into());
+        store.save_changes(changes).await.unwrap();
 
         let flow_id = FlowId::ToDevice("test_transaction".into());
 
@@ -986,7 +1004,9 @@ mod tests {
             let alice_account = Account::with_device_id(user_id(), device_id());
             let store = memory_store(alice_account.user_id(), alice_account.device_id());
 
-            let private_identity = PrivateCrossSigningIdentity::new(user_id().to_owned());
+            // Alice is the device that doesn't trust the master key, so she
+            // doesn't hold any of the private cross-signing keys.
+            let private_identity = PrivateCrossSigningIdentity::empty(user_id());
 
             let store = VerificationStore {
                 account: alice_account.static_data.clone(),
@@ -1025,7 +1045,8 @@ mod tests {
 
             let bob_store = memory_store(bob_account.user_id(), bob_account.device_id());
 
-            let private_identity = PrivateCrossSigningIdentity::new(user_id().to_owned());
+            // Bob holds the private keys of the identity both devices know
+            // about.
             let bob_store = VerificationStore {
                 account: bob_account.static_data.clone(),
                 inner: bob_store,

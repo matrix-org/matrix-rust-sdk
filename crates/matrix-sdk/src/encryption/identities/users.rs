@@ -280,7 +280,7 @@ impl UserIdentity {
                         .iter()
                         .any(|member| member.user_id() == i.user_id())
                     {
-                        room.invite_user_by_id(i.user_id()).await?;
+                        room.invite_user_by_id_without_sharing_history(i.user_id()).await?;
                     }
                     room.clone()
                 } else {

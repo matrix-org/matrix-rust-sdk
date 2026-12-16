@@ -3,6 +3,7 @@ mod cross_signing;
 #[cfg(feature = "unstable-msc3814")]
 mod dehydrated_devices;
 mod recovery;
+mod room_creation;
 mod secret_storage;
 mod shared_history;
 #[cfg(feature = "experimental-encrypted-state-events")]

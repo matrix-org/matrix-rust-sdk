@@ -1060,7 +1060,12 @@ impl Store {
             let mut changes =
                 Changes { private_identity: Some(identity.clone()), ..Default::default() };
 
-            if diff.none_differ() {
+            // Only mark our public identity as verified if we hold the private
+            // part of its master key. Checking the diff alone isn't enough: a
+            // key we don't hold never counts as differing, so importing an
+            // empty, or partial, set of keys would otherwise mark our identity
+            // as verified without us holding the master key.
+            if diff.none_differ() && identity.has_master_key().await {
                 public_identity.mark_as_verified();
                 changes.identities.changed.push(UserIdentityData::Own(public_identity.inner));
             }

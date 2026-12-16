@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 <!-- changelog start -->
 
+## [0.20.1](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.1) - 2026-12-17
+
+### Security
+
+- MATRIXSEC-2026-1882 (Critical,
+  [GHSA-f7mj-mq4w-h54w](https://github.com/matrix-org/matrix-rust-sdk/security/advisories/GHSA-f7mj-mq4w-h54w))
+- MATRIXSEC-2026-1897 (Critical,
+  [GHSA-45gv-27rj-p9hg](https://github.com/matrix-org/matrix-rust-sdk/security/advisories/GHSA-45gv-27rj-p9hg))
+- MATRIXSEC-2026-1903 (Critical,
+  [GHSA-847h-2gmw-xp5h](https://github.com/matrix-org/matrix-rust-sdk/security/advisories/GHSA-847h-2gmw-xp5h))
+- MATRIXSEC-2026-1894 (Critical,
+  [GHSA-88h7-52fr-r3r8](https://github.com/matrix-org/matrix-rust-sdk/security/advisories/GHSA-88h7-52fr-r3r8))
+
 ## [0.20.0](https://github.com/matrix-org/matrix-rust-sdk/tree/0.20.0) - 2026-11-25
 
 ### Added

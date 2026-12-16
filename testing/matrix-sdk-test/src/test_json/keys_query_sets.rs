@@ -1395,7 +1395,7 @@ fn calculate_json_signature(mut value: Value, signing_key: &Ed25519SecretKey) ->
     signing_key.sign(canonical_json.to_string().as_ref())
 }
 
-/// Add a signature to a JSON object, following the Matrix JSON-signing spec (https://spec.matrix.org/v1.12/appendices/#signing-details).
+/// Add a signature to a JSON object, following the Matrix JSON-signing [spec](https://spec.matrix.org/v1.12/appendices/#signing-details).
 ///
 /// # Arguments
 ///
@@ -1410,7 +1410,7 @@ fn calculate_json_signature(mut value: Value, signing_key: &Ed25519SecretKey) ->
 ///
 /// If the JSON value passed in is not an object, or contains a non-object
 /// `signatures` property.
-fn sign_json(
+pub fn sign_json(
     value: &mut Value,
     signing_key: &Ed25519SecretKey,
     user_id: &UserId,

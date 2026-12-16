@@ -119,6 +119,15 @@ pub fn format_emojis(emojis: [Emoji; 7]) -> String {
     format!("{emoji_string}\n{description}")
 }
 
+/// Our private cross-signing keys don't match the public cross-signing keys of
+/// our own user identity.
+///
+/// Returned as a [`CryptoStoreError::Backend`] error, so that adding it doesn't
+/// change the public [`CryptoStoreError`] enum.
+#[derive(Debug, thiserror::Error)]
+#[error("our private cross-signing keys don't match our public identity")]
+pub(crate) struct MismatchedCrossSigningIdentity;
+
 impl VerificationStore {
     pub async fn get_device(
         &self,
@@ -141,19 +150,50 @@ impl VerificationStore {
         &self,
         device_being_verified: DeviceData,
     ) -> Result<IdentitiesBeingVerified, CryptoStoreError> {
-        let identity_being_verified =
-            self.get_user_identity(device_being_verified.user_id()).await?;
+        let own_public_identity =
+            self.get_user_identity(&self.account.user_id).await?.and_then(|i| i.into_own());
 
-        Ok(IdentitiesBeingVerified {
-            private_identity: self.private_identity.lock().await.clone(),
-            store: self.clone(),
-            device_being_verified,
-            own_identity: self
-                .get_user_identity(&self.account.user_id)
-                .await?
-                .and_then(|i| i.into_own()),
-            identity_being_verified,
-        })
+        let identity_being_verified = if device_being_verified.user_id() == self.account.user_id() {
+            own_public_identity.clone().map(|i| i.into())
+        } else {
+            self.get_user_identity(device_being_verified.user_id()).await?
+        };
+
+        let own_private_identity = self.private_identity.lock().await.clone();
+
+        // Our private cross-signing keys may only be used if they belong to our
+        // public identity, otherwise we would sign, or claim to trust, keys
+        // that aren't part of our current identity.
+        let private_identity_matches = match &own_public_identity {
+            // Only the private keys we hold are compared: a missing private key
+            // doesn't count as differing. This is intended: a key we don't hold
+            // can't be misused, and a device that hasn't received the private
+            // keys yet needs to verify to receive them.
+            Some(own_identity) => {
+                own_private_identity.get_public_identity_diff(own_identity).await.none_differ()
+            }
+            // Without a public identity there is nothing to compare against,
+            // so we may not hold any private keys. Otherwise we're in a weird
+            // state where the initial /keys/query isn't yet complete.
+            None => own_private_identity.is_empty().await,
+        };
+
+        if !private_identity_matches {
+            warn!(
+                user_id = ?self.account.user_id,
+                "Our private cross-signing keys don't match our public identity, \
+                 refusing to start or continue the verification"
+            );
+            Err(CryptoStoreError::backend(MismatchedCrossSigningIdentity))
+        } else {
+            Ok(IdentitiesBeingVerified {
+                private_identity: own_private_identity,
+                store: self.clone(),
+                device_being_verified,
+                own_identity: own_public_identity,
+                identity_being_verified,
+            })
+        }
     }
 
     pub async fn save_changes(&self, changes: Changes) -> Result<(), CryptoStoreError> {
@@ -747,7 +787,7 @@ impl IdentitiesBeingVerified {
 pub(crate) mod tests {
     use std::sync::Arc;
 
-    #[cfg(feature = "unstable-msc3814")]
+    use assert_matches::assert_matches;
     use matrix_sdk_test::async_test;
     use ruma::{
         DeviceId, UserId, device_id,
@@ -756,11 +796,11 @@ pub(crate) mod tests {
     };
     use tokio::sync::Mutex;
 
-    use super::{VerificationStore, event_enums::OutgoingContent};
+    use super::{MismatchedCrossSigningIdentity, VerificationStore, event_enums::OutgoingContent};
     #[cfg(feature = "unstable-msc3814")]
     use crate::verification::IdentitiesBeingVerified;
     use crate::{
-        Account, DeviceData, OtherUserIdentityData, OwnUserIdentityData,
+        Account, CryptoStoreError, DeviceData, OtherUserIdentityData, OwnUserIdentityData,
         olm::PrivateCrossSigningIdentity,
         store::{
             CryptoStore, CryptoStoreWrapper, MemoryStore,
@@ -771,6 +811,49 @@ pub(crate) mod tests {
             requests::{AnyOutgoingRequest, OutgoingRequest, OutgoingVerificationRequest},
         },
     };
+
+    #[async_test]
+    async fn test_get_identities_fails_if_private_identity_does_not_match_the_public_one() {
+        let (alice, alice_store, bob, _) = setup_stores().await;
+        let bob_device =
+            alice_store.get_device(bob.user_id(), bob.device_id()).await.unwrap().unwrap();
+
+        // Our private identity matches our public one, so it can be used.
+        let identities = alice_store.get_identities(bob_device.clone()).await.unwrap();
+        assert!(identities.private_identity.has_master_key().await);
+        assert!(identities.private_identity.can_sign_devices().await);
+
+        // Our public identity gets replaced with one we don't hold the private
+        // keys for.
+        let other_private_identity = PrivateCrossSigningIdentity::for_account(
+            &alice,
+            #[cfg(feature = "experimental-x509-identity-verification")]
+            None,
+        )
+        .await
+        .unwrap();
+        let other_public_identity =
+            OwnUserIdentityData::from_private(&other_private_identity).await;
+        let changes = Changes {
+            identities: IdentityChanges {
+                new: vec![],
+                changed: vec![other_public_identity.into()],
+                unchanged: vec![],
+            },
+            ..Default::default()
+        };
+        alice_store.save_changes(changes).await.unwrap();
+
+        // Now we refuse to put together the identities for a verification.
+        let result = alice_store.get_identities(bob_device).await;
+        assert_matches!(
+            result,
+            Err(CryptoStoreError::Backend(error)) if error.is::<MismatchedCrossSigningIdentity>()
+        );
+
+        // But our actual private identity must be left untouched.
+        assert!(alice_store.private_identity.lock().await.has_master_key().await);
+    }
 
     #[async_test]
     #[cfg(feature = "unstable-msc3814")]

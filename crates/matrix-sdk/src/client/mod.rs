@@ -37,9 +37,9 @@ use matrix_sdk_base::crypto::{
     vodozemac::olm,
 };
 use matrix_sdk_base::{
-    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomState, RoomStateFilter,
-    SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue, StoreError,
-    SyncOutsideWasm, ThreadingSupport,
+    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomState,
+    RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue,
+    StoreError, SyncOutsideWasm, ThreadingSupport,
     deserialized_responses::EncryptionInfo,
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
@@ -93,14 +93,14 @@ use ruma::{
     assign,
     events::{
         AnyToDeviceEvent, ToDeviceEventType, beacon_info::OriginalSyncBeaconInfoEvent,
-        direct::DirectUserIdentifier,
+        direct::DirectUserIdentifier, room::encryption::PossiblyRedactedRoomEncryptionEventContent,
     },
     presence::PresenceState,
     push::Ruleset,
     serde::Raw,
     time::Instant,
 };
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
 use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast, mpsc::unbounded_channel};
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 use url::Url;
@@ -2230,10 +2230,44 @@ impl Client {
         let invite = request.invite.clone();
         let is_direct_room = request.is_direct;
 
+        // Remember the `m.room.encryption` content from the initial state, if
+        // the room should be encrypted.
+        let encryption_content = request
+            .initial_state
+            .iter()
+            .find(|&e| {
+                e.get_field::<&str>("type").ok().flatten() == Some("m.room.encryption")
+                    && e.get_field::<&str>("state_key")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .is_empty()
+            })
+            .map(|event| {
+                event
+                    .get_field::<PossiblyRedactedRoomEncryptionEventContent>("content")?
+                    .ok_or_else(|| serde_json::Error::missing_field("content"))
+            })
+            .transpose()?;
+
         let request_config = self.request_config().disable_retry();
         let response = self.send(request).with_request_config(request_config).await?;
 
         let base_room = self.base_client().get_or_create_room(&response.room_id, RoomState::Joined);
+
+        // Don't let the server decide if this room should be encrypted or not.
+        // We know the user requested an encrypted room, so mark it as such.
+        if let Some(encryption_content) = encryption_content {
+            trace!("Applying the m.room.encryption content to the newly created room");
+
+            base_room
+                .update_and_save_room_info(|mut info| {
+                    info.set_encryption_event(Some(encryption_content));
+                    info.mark_encryption_state_synced();
+                    (info, RoomInfoNotableUpdateReasons::empty())
+                })
+                .await?;
+        }
 
         let joined_room = Room::new(self.clone(), base_room);
 

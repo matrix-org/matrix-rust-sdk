@@ -50,7 +50,7 @@ use super::{
     },
 };
 use crate::{
-    CryptoStoreError, DeviceData, Sas,
+    CryptoStoreError, DeviceData, Sas, SasState,
     olm::StaticAccountData,
     types::requests::{OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest},
 };
@@ -1247,12 +1247,22 @@ async fn generate_qr_code<T: Clone>(
     let verification = if let Some(identity) = &identities.identity_being_verified {
         match &identity {
             UserIdentityData::Own(i) => {
-                if let Some(master_key) = i.master_key().get_first_key() {
-                    if identities.can_sign_devices().await {
+                if let Some(own_public_master) = i.master_key().get_first_key() {
+                    // We should only generate a Mode 0x01 ("self verification")
+                    // QR code if we have the private part of our master key.
+                    //
+                    // VerificationStore::get_identities has already checked
+                    // that the public key in identity_being_verified matches
+                    // the private key in private_identity (if present), so we
+                    // just need to check that the private key actually exists.
+
+                    let has_private_master = identities.private_identity.has_master_key().await;
+
+                    if has_private_master && identities.can_sign_devices().await {
                         if let Some(device_key) = identities.other_device().ed25519_key() {
                             Some(QrVerification::new_self(
                                 request_state.flow_id.as_ref().to_owned(),
-                                master_key.to_owned(),
+                                own_public_master,
                                 device_key.to_owned(),
                                 identities,
                                 we_started,
@@ -1271,7 +1281,7 @@ async fn generate_qr_code<T: Clone>(
                         Some(QrVerification::new_self_no_master(
                             request_state.store.clone(),
                             request_state.flow_id.as_ref().to_owned(),
-                            master_key.to_owned(),
+                            own_public_master,
                             identities,
                             we_started,
                             Some(request_handle),
@@ -1392,14 +1402,26 @@ async fn receive_start<T: Clone>(
                         .verification_cache
                         .get(sender, request_state.flow_id.as_str());
                     match old_verification {
-                        Some(Verification::SasV1(_old)) => {
+                        Some(Verification::SasV1(old)) => {
                             // If there is already a SAS verification, i.e. we
                             // already started one before the other side tried
                             // to do the same; ignore it if we did and we're the
                             // lexicographically smaller user ID (or device ID
                             // if equal).
+                            //
+                            // This only applies if both sides sent a start
+                            // event and neither of them has been accepted yet.
+                            // A start event for a SAS verification that has
+                            // already progressed further is unexpected and must
+                            // not replace it.
                             use std::cmp::Ordering;
-                            if !matches!(
+                            if !matches!(old.state(), SasState::Created { .. }) {
+                                warn!(
+                                    state = ?old.state(),
+                                    "Ignoring a verification start event for an already started SAS verification"
+                                );
+                                Ok(None)
+                            } else if !matches!(
                                 (
                                     sender.cmp(own_user_id),
                                     other_device_data.device_id().cmp(own_device_id)

@@ -3506,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "anymap3",
@@ -3585,7 +3585,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-base"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "as_variant",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-common"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "assert_matches",
  "eyeball-im",
@@ -3660,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-contentscanner"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "matrix-sdk",
  "matrix-sdk-crypto",
@@ -3676,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-crypto"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -3765,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-ffi"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "async-compat",
@@ -3826,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-indexeddb"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "assert_matches",
  "async-trait",
@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-qrcode"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "byteorder",
  "image",
@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-search"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "aes",
  "ctr",
@@ -3935,7 +3935,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-sqlite"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "as_variant",
  "assert_matches",
@@ -3971,7 +3971,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-store-encryption"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-test"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "as_variant",
  "getrandom 0.4.4",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-test-macros"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-test-utils"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "ctor",
  "tracing-subscriber",
@@ -4029,7 +4029,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-sdk-ui"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "as_variant",
