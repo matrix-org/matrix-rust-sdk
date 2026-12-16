@@ -14,13 +14,18 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use matrix_sdk_common::serde_helpers::extract_relation;
 use matrix_sdk_ui::notification_client::{
     NotificationClient as SdkNotificationClient,
     NotificationClientTimeouts as SdkNotificationClientTimeouts,
     NotificationEvent as SdkNotificationEvent, NotificationItem as SdkNotificationItem,
     NotificationStatus as SdkNotificationStatus, RawNotificationEvent as SdkRawNotificationEvent,
 };
-use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
+use ruma::{
+    EventId, OwnedEventId, OwnedRoomId, RoomId,
+    events::{AnySyncTimelineEvent, relation::RelationType},
+    serde::Raw,
+};
 
 use crate::{
     client::{Client, JoinRule},
@@ -31,8 +36,27 @@ use crate::{
 
 #[derive(uniffi::Enum)]
 pub enum NotificationEvent {
-    Timeline { event: Arc<TimelineEvent> },
-    Invite { sender: String },
+    Timeline {
+        event: Arc<TimelineEvent>,
+        /// The ID of the event this one replaces, if it's an edit, i.e. it has
+        /// an `m.replace` relation.
+        ///
+        /// The push rules usually don't notify about edits, so the client
+        /// decides how to handle them.
+        replaces_event: Option<String>,
+    },
+    Invite {
+        sender: String,
+    },
+}
+
+/// The ID of the event the given timeline event replaces, if it's an edit,
+/// i.e. it has an `m.replace` relation.
+pub(crate) fn replaced_event_id(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<String> {
+    match extract_relation(raw_event) {
+        Some((RelationType::Replacement, event_id)) => Some(event_id.to_string()),
+        _ => None,
+    }
 }
 
 #[derive(uniffi::Record)]
@@ -85,9 +109,13 @@ pub struct NotificationItem {
 impl NotificationItem {
     fn from_inner(item: SdkNotificationItem) -> Self {
         let event = match item.event {
-            SdkNotificationEvent::Timeline(event) => {
-                NotificationEvent::Timeline { event: Arc::new(TimelineEvent(event)) }
-            }
+            SdkNotificationEvent::Timeline(event) => NotificationEvent::Timeline {
+                event: Arc::new(TimelineEvent(event)),
+                replaces_event: match &item.raw_event {
+                    SdkRawNotificationEvent::Timeline(raw) => replaced_event_id(raw),
+                    SdkRawNotificationEvent::Invite(_) => None,
+                },
+            },
             SdkNotificationEvent::Invite(event) => {
                 NotificationEvent::Invite { sender: event.sender.to_string() }
             }

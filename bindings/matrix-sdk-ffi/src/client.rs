@@ -1300,9 +1300,15 @@ impl Client {
     /// - timeline event whose push actions, according to the user's push rules,
     ///   include `notify`,
     /// - invite of the current user to a room, unless the user's push rules say
-    ///   not to notify about it.
+    ///   not to notify about it,
+    /// - edit sent by another user in a joined room, even if the user's push
+    ///   rules say not to notify about it, which they usually do. These have
+    ///   `NotificationEvent::Timeline::replaces_event` set, and the client
+    ///   decides how to handle them.
     ///
-    /// It isn't called for sync responses without any such notification.
+    /// The notifications of a room are in the order their events were sent
+    /// in. The listener isn't called for sync responses without any such
+    /// notification.
     ///
     /// Events that were already received before aren't reported again, even if
     /// the homeserver sends them again, e.g. when sliding sync starts a new
@@ -3257,6 +3263,21 @@ async fn notification_items_for_listener(
     let mut items = HashMap::new();
     let Some(own_user_id) = client.user_id() else { return items };
 
+    let SyncNotifications { mut notifications, edits } = notifications;
+
+    // The edits are reported like the notifications, in the order they were
+    // received in.
+    for (room_id, room_edits) in edits {
+        let room_notifications = notifications.entry(room_id).or_default();
+        room_notifications.extend(room_edits);
+        room_notifications.sort_by_key(|notification| match &notification.event {
+            RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
+                raw.get_field::<MilliSecondsSinceUnixEpoch>("origin_server_ts").ok().flatten()
+            }
+            RawAnySyncOrStrippedTimelineEvent::Stripped(_) => None,
+        });
+    }
+
     for (room_id, room_notifications) in notifications {
         let room_notifications: Vec<_> = room_notifications
             .into_iter()
@@ -3329,6 +3350,7 @@ async fn notification_item_from_sync(
                     };
                     let event = NotificationEvent::Timeline {
                         event: Arc::new(crate::event::TimelineEvent(Box::new(deserialized))),
+                        replaces_event: crate::notification::replaced_event_id(&raw),
                     };
                     (sender, event, thread_id, raw_event)
                 }
@@ -5106,7 +5128,7 @@ mod tests {
         notifications
             .iter()
             .map(|notification| match &notification.event {
-                NotificationEvent::Timeline { event } => event.event_id(),
+                NotificationEvent::Timeline { event, .. } => event.event_id(),
                 NotificationEvent::Invite { .. } => panic!("expected a timeline event"),
             })
             .collect()
@@ -5257,6 +5279,81 @@ mod tests {
         assert_eq!(timeline_event_ids(&notifications), ["$6"]);
         assert!(batch.is_empty());
         assert!(new_batches.try_recv().is_err());
+        assert!(batches.try_recv().is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_notification_event_listener_edits() {
+        use matrix_sdk_test::event_factory::EventFactory;
+        use ruma::{
+            api::client::sync::sync_events::msc4186, event_id,
+            events::room::message::RoomMessageEventContentWithoutRelation, owned_room_id, user_id,
+        };
+
+        use crate::notification::NotificationEvent;
+
+        let (server, sdk_client, client) = mocked_clients().await;
+
+        let room_id = owned_room_id!("!room:localhost");
+        let own_user_id = sdk_client.user_id().unwrap().to_owned();
+        let bob = user_id!("@bob:localhost");
+        let f = EventFactory::new().room(&room_id);
+
+        let room_with_timeline = |timeline| {
+            let mut room = msc4186::response::Room::new();
+            room.required_state = vec![
+                f.member(&own_user_id).into_raw_sync_state(),
+                f.member(bob).into_raw_sync_state(),
+            ];
+            room.timeline = timeline;
+            (room_id.clone(), room)
+        };
+        let edit = |body: &str| {
+            f.text_msg(format!("* {body}"))
+                .edit(event_id!("$1"), RoomMessageEventContentWithoutRelation::text_plain(body))
+        };
+
+        let (listener, mut batches) = NotificationBatchCollector::new();
+        client.set_notification_event_listener(Some(listener));
+
+        // Edits from someone else are reported, even though the push rules
+        // don't notify about them, in order with the other notifications. One
+        // from the current user isn't.
+        let original = f.text_msg("hello").sender(bob).event_id(event_id!("$1")).into_raw_sync();
+        let bob_edit = edit("hello!").sender(bob).event_id(event_id!("$2")).into_raw_sync();
+        sliding_sync_rooms(
+            &server,
+            &sdk_client,
+            [room_with_timeline(vec![
+                original,
+                bob_edit.clone(),
+                edit("hi!").sender(&own_user_id).event_id(event_id!("$3")).into_raw_sync(),
+                f.text_msg("how are you?").sender(bob).event_id(event_id!("$4")).into_raw_sync(),
+            ])],
+        )
+        .await;
+
+        let mut batch = batches.try_recv().expect("no notifications");
+        let notifications = batch.remove(room_id.as_str()).expect("no notifications for the room");
+        assert_eq!(timeline_event_ids(&notifications), ["$1", "$2", "$4"]);
+        let replaced_events: Vec<_> = notifications
+            .iter()
+            .map(|notification| {
+                let NotificationEvent::Timeline { replaces_event, .. } = &notification.event else {
+                    panic!("expected a timeline event");
+                };
+                replaces_event.as_deref()
+            })
+            .collect();
+        assert_eq!(replaced_events, [None, Some("$1"), None]);
+        assert_eq!(notifications[1].has_mention, Some(false));
+        assert_eq!(notifications[1].is_noisy, Some(false));
+        assert!(batch.is_empty());
+        assert!(batches.try_recv().is_err());
+
+        // An edit received before isn't reported again.
+        sliding_sync_rooms(&server, &sdk_client, [room_with_timeline(vec![bob_edit])]).await;
         assert!(batches.try_recv().is_err());
     }
 

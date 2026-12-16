@@ -1535,16 +1535,20 @@ impl Client {
     /// Contrary to [`Client::register_notification_handler`], whose handler
     /// is called once per notification, the handler is called once per sync
     /// response, with all its notifications grouped by room. It isn't called
-    /// for sync responses without any notification.
+    /// for sync responses without any notification nor edit.
+    ///
+    /// The handler also receives the edits sent by other users in joined rooms
+    /// that the push rules didn't notify about, see
+    /// [`SyncNotifications::edits`].
     ///
     /// The handler is called after the handlers registered with
     /// [`Client::register_notification_handler`], and before the sync
     /// response is returned.
     ///
     /// Like with [`Client::register_notification_handler`], there are no
-    /// notifications for timeline events the Event Cache already knows about,
-    /// nor for rooms the current user was already invited to, even if the
-    /// homeserver sends them again.
+    /// notifications nor edits for timeline events the Event Cache already
+    /// knows about, nor for rooms the current user was already invited to,
+    /// even if the homeserver sends them again.
     pub async fn register_sync_notifications_handler<H, Fut>(&self, handler: H) -> &Self
     where
         H: Fn(SyncNotifications, Client) -> Fut + SendOutsideWasm + SyncOutsideWasm + 'static,

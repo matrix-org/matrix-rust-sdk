@@ -31,14 +31,16 @@ use matrix_sdk_base::{
     sync::SyncResponse as BaseSyncResponse,
     timer,
 };
-use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
+use matrix_sdk_common::{
+    deserialized_responses::ProcessedToDeviceEvent, serde_helpers::extract_relation,
+};
 use ruma::{
-    OwnedEventId, OwnedRoomId, RoomId,
+    OwnedEventId, OwnedRoomId, OwnedUserId, RoomId,
     api::client::sync::sync_events::{
         self,
         v3::{InvitedRoom, KnockedRoom},
     },
-    events::{AnyGlobalAccountDataEvent, presence::PresenceEvent},
+    events::{AnyGlobalAccountDataEvent, presence::PresenceEvent, relation::RelationType},
     serde::Raw,
     time::Instant,
 };
@@ -49,7 +51,29 @@ use crate::{Client, Result, Room, event_handler::HandlerKind};
 /// The notifications of a sync response, grouped by room.
 ///
 /// See [`Client::register_sync_notifications_handler`].
-pub type SyncNotifications = BTreeMap<OwnedRoomId, Vec<Notification>>;
+#[derive(Clone, Debug, Default)]
+pub struct SyncNotifications {
+    /// The notifications computed from the push rules, grouped by room.
+    pub notifications: BTreeMap<OwnedRoomId, Vec<Notification>>,
+
+    /// The edits (events with an `m.replace` relation) sent by other users
+    /// that the push rules didn't notify about, grouped by room.
+    ///
+    /// The push rules usually suppress notifications for edits, these are
+    /// reported separately so that the handler can decide what to do with
+    /// them. Their [`Notification::actions`] are the actions computed from the
+    /// push rules, which don't contain [`Action::Notify`].
+    ///
+    /// [`Action::Notify`]: ruma::push::Action::Notify
+    pub edits: BTreeMap<OwnedRoomId, Vec<Notification>>,
+}
+
+impl SyncNotifications {
+    /// Whether there are neither notifications nor edits.
+    pub fn is_empty(&self) -> bool {
+        self.notifications.values().all(Vec::is_empty) && self.edits.values().all(Vec::is_empty)
+    }
+}
 
 /// The processed response of a `/sync` request.
 #[derive(Clone, Default)]
@@ -176,6 +200,7 @@ impl Client {
         // Before the Event Cache receives the new events, so it still tells
         // which ones were already known.
         Box::pin(self.remove_notifications_for_known_events(&mut response.notifications)).await;
+        let edits = Box::pin(self.edits_for_sync_notifications_handlers(&response)).await;
 
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.event_cache() {
@@ -183,7 +208,7 @@ impl Client {
         }
 
         // Finally, let's call the sync response handler.
-        self.call_sync_response_handlers(&response).await?;
+        self.call_sync_response_handlers(&response, edits).await?;
 
         Ok(response)
     }
@@ -252,6 +277,101 @@ impl Client {
         notifications.retain(|_, room_notifications| !room_notifications.is_empty());
     }
 
+    /// Collect the new edits of the joined rooms of a sync response, for the
+    /// handlers registered with
+    /// [`Client::register_sync_notifications_handler`].
+    ///
+    /// Only the edits sent by other users, that didn't produce a notification
+    /// and that the Event Cache doesn't know about yet are kept. Like
+    /// [`Client::remove_notifications_for_known_events`], this must be called
+    /// before the Event Cache receives the events of the sync response, and
+    /// after the notifications for known events have been removed. It does
+    /// nothing if there isn't any such handler.
+    pub(crate) async fn edits_for_sync_notifications_handlers(
+        &self,
+        response: &BaseSyncResponse,
+    ) -> BTreeMap<OwnedRoomId, Vec<Notification>> {
+        let mut edits = BTreeMap::new();
+
+        if self.sync_notifications_handlers().await.is_empty() {
+            return edits;
+        }
+
+        let Some(own_user_id) = self.user_id() else { return edits };
+        let event_cache = self.event_cache();
+
+        for (room_id, updates) in &response.rooms.joined {
+            let notified_event_ids: Vec<OwnedEventId> = response
+                .notifications
+                .get(room_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|notification| match &notification.event {
+                    RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
+                        raw.get_field::<OwnedEventId>("event_id").ok().flatten()
+                    }
+                    RawAnySyncOrStrippedTimelineEvent::Stripped(_) => None,
+                })
+                .collect();
+
+            let candidates: Vec<_> = updates
+                .timeline
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(extract_relation(event.raw()), Some((RelationType::Replacement, _)))
+                        && event
+                            .raw()
+                            .get_field::<OwnedUserId>("sender")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|sender| sender != own_user_id)
+                        && event.event_id().is_some_and(|event_id| {
+                            !notified_event_ids.iter().any(|notified| *notified == event_id)
+                        })
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let room_event_cache = match &event_cache {
+                Some(event_cache) => match event_cache.room(room_id).await {
+                    Ok((room_event_cache, _drop_handles)) => Some(room_event_cache),
+                    Err(err) => {
+                        warn!(?room_id, "Can't check for already known edits: {err}");
+                        None
+                    }
+                },
+                None => None,
+            };
+
+            let mut room_edits = Vec::with_capacity(candidates.len());
+
+            for event in candidates {
+                if let (Some(room_event_cache), Some(event_id)) =
+                    (&room_event_cache, event.event_id())
+                    && matches!(room_event_cache.find_event(event_id).await, Ok(Some(_)))
+                {
+                    trace!(?room_id, ?event_id, "Not reporting an already known edit");
+                    continue;
+                }
+
+                room_edits.push(Notification {
+                    actions: event.push_actions().map(<[_]>::to_vec).unwrap_or_default(),
+                    event: RawAnySyncOrStrippedTimelineEvent::Sync(event.raw().clone()),
+                });
+            }
+
+            if !room_edits.is_empty() {
+                edits.insert(room_id.clone(), room_edits);
+            }
+        }
+
+        edits
+    }
+
     /// Calls event handlers and notification handlers after a sync response has
     /// been processed.
     ///
@@ -259,9 +379,14 @@ impl Client {
     /// persisted in the store, if needs be. This function is only calling the
     /// event, room update and notification handlers.
     #[tracing::instrument(skip(self, response))]
+    ///
+    /// `edits` are the edits to report to the handlers registered with
+    /// [`Client::register_sync_notifications_handler`], see
+    /// [`Client::edits_for_sync_notifications_handlers`].
     pub(crate) async fn call_sync_response_handlers(
         &self,
         response: &BaseSyncResponse,
+        edits: BTreeMap<OwnedRoomId, Vec<Notification>>,
     ) -> Result<()> {
         let _timer = timer!(Level::TRACE, "_method");
 
@@ -391,12 +516,14 @@ impl Client {
 
         // Then the handlers of all the notifications of the sync response at
         // once.
-        if notifications.values().any(|room_notifications| !room_notifications.is_empty()) {
+        let sync_notifications = SyncNotifications { notifications: notifications.clone(), edits };
+
+        if !sync_notifications.is_empty() {
             let futures: Vec<_> = self
                 .sync_notifications_handlers()
                 .await
                 .iter()
-                .map(|handler| (handler)(notifications.clone(), self.clone()))
+                .map(|handler| (handler)(sync_notifications.clone(), self.clone()))
                 .collect();
 
             // Run them with the `self.sync_notifications_handlers` lock no

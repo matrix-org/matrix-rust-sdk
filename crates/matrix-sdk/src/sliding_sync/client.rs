@@ -323,6 +323,7 @@ impl Client {
         // Before the Event Cache receives the new events, so it still tells
         // which ones were already known.
         Box::pin(self.remove_notifications_for_known_events(&mut response.notifications)).await;
+        let edits = Box::pin(self.edits_for_sync_notifications_handlers(&response)).await;
 
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.event_cache() {
@@ -330,7 +331,7 @@ impl Client {
         }
 
         // Finally, let's call the sync response handler.
-        self.call_sync_response_handlers(&response).await?;
+        self.call_sync_response_handlers(&response, edits).await?;
 
         Ok(response)
     }
@@ -444,6 +445,7 @@ impl SlidingSyncResponseProcessor {
         // which ones were already known.
         Box::pin(self.client.remove_notifications_for_known_events(&mut response.notifications))
             .await;
+        let edits = Box::pin(self.client.edits_for_sync_notifications_handlers(&response)).await;
 
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.client.event_cache() {
@@ -451,7 +453,7 @@ impl SlidingSyncResponseProcessor {
         }
 
         // Finally, let's call the sync response handler.
-        self.client.call_sync_response_handlers(&response).await?;
+        self.client.call_sync_response_handlers(&response, edits).await?;
 
         Ok(response)
     }

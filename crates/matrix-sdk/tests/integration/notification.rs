@@ -7,8 +7,11 @@ use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory,
 };
 use ruma::{
-    OwnedRoomId, RoomId, event_id,
-    events::{AnyStrippedStateEvent, StateEventType},
+    EventId, OwnedRoomId, RoomId, event_id,
+    events::{
+        AnyStrippedStateEvent, Mentions, StateEventType,
+        room::message::RoomMessageEventContentWithoutRelation,
+    },
     serde::Raw,
 };
 use strass::assert_let;
@@ -290,7 +293,8 @@ async fn test_sync_notifications_handler() {
         .await;
 
     // They are all received at once, grouped by room.
-    let mut notifications = assert_ready!(receiver_stream);
+    let SyncNotifications { mut notifications, edits } = assert_ready!(receiver_stream);
+    assert!(edits.is_empty());
     assert_eq!(notifications.len(), 2);
 
     let joined_room_notifications = notifications.remove(<&RoomId>::from(joined_room_id)).unwrap();
@@ -312,5 +316,114 @@ async fn test_sync_notifications_handler() {
     );
     assert_eq!(raw_event.deserialize().unwrap().state_key(), user_id);
 
+    assert_pending!(receiver_stream);
+}
+
+/// The event IDs of the given notifications of timeline events.
+fn sync_event_ids(notifications: &[Notification]) -> Vec<String> {
+    notifications
+        .iter()
+        .map(|notification| {
+            assert_let!(RawAnySyncOrStrippedTimelineEvent::Sync(raw_event) = &notification.event);
+            raw_event.deserialize().unwrap().event_id().to_string()
+        })
+        .collect()
+}
+
+#[async_test]
+async fn test_sync_notifications_handler_edits() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = <&RoomId>::from(TestRoom::Default);
+    let user_id = client.user_id().unwrap().to_owned();
+    let bob = User::Bob;
+    let f = EventFactory::new().default_room();
+
+    let (sender, receiver) = mpsc::channel::<SyncNotifications>(10);
+    let mut receiver_stream = ReceiverStream::new(receiver);
+
+    client
+        .register_sync_notifications_handler(move |notifications, _client| {
+            let sender = sender.clone();
+            async move {
+                sender.send(notifications).await.unwrap();
+            }
+        })
+        .await;
+
+    // Set up the room state, no notifications.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_bulk([f.member(&user_id).display_name("example").into_raw_sync_state()]),
+        )
+        .await;
+    assert_pending!(receiver_stream);
+
+    let edit = |event_id: &str, body: &str| {
+        f.text_msg(format!("* {body}"))
+            .edit(event_id!("$aaa"), RoomMessageEventContentWithoutRelation::text_plain(body))
+            .event_id(EventId::parse(event_id).unwrap())
+    };
+    let bob_edit = edit("$edit_bob", "Hello there!").sender(bob).into_raw_sync();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_timeline_bulk([
+                f.text_msg("Hello example!")
+                    .event_id(event_id!("$aaa"))
+                    .sender(bob)
+                    .into_raw_sync(),
+                // An edit by another user, which doesn't notify: it's reported as an edit.
+                bob_edit.clone(),
+                // An edit by the current user isn't reported.
+                edit("$edit_own", "Hello you!").sender(&user_id).into_raw_sync(),
+                // An edit mentioning the current user notifies: it's only reported as a
+                // notification.
+                edit("$edit_mention", "Hello example!")
+                    .sender(bob)
+                    .mentions(Mentions::with_user_ids([user_id.clone()]))
+                    .into_raw_sync(),
+            ]),
+        )
+        .await;
+
+    let SyncNotifications { notifications, edits } = assert_ready!(receiver_stream);
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(sync_event_ids(&notifications[room_id]), ["$aaa", "$edit_mention"]);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(sync_event_ids(&edits[room_id]), ["$edit_bob"]);
+    assert!(!edits[room_id][0].actions.iter().any(|action| action.should_notify()));
+    assert_pending!(receiver_stream);
+
+    // The homeserver sends the edit again, with a new one: only the new one is
+    // reported.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_timeline_bulk([
+                bob_edit,
+                edit("$edit_bob_2", "Hello again!").sender(bob).into_raw_sync(),
+            ]),
+        )
+        .await;
+
+    let SyncNotifications { notifications, edits } = assert_ready!(receiver_stream);
+    assert!(notifications.is_empty());
+    assert_eq!(edits.len(), 1);
+    assert_eq!(sync_event_ids(&edits[room_id]), ["$edit_bob_2"]);
+    assert_pending!(receiver_stream);
+
+    // Sending the same edit again doesn't call the handler.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_timeline_event(
+                edit("$edit_bob_2", "Hello again!").sender(bob).into_raw_sync(),
+            ),
+        )
+        .await;
     assert_pending!(receiver_stream);
 }
