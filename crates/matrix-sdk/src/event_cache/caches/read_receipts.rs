@@ -831,12 +831,7 @@ impl<'a> FromIterator<ReadReceiptTuple<'a>> for MaybeReceiptEventContent {
         T: IntoIterator<Item = ReadReceiptTuple<'a>>,
     {
         let mut default = Self(None);
-
-        let mut iterator = iterator.into_iter().peekable();
-
-        if iterator.peek().is_some() {
-            default.extend(iterator);
-        }
+        default.extend(iterator);
 
         default
     }
@@ -858,6 +853,17 @@ impl Extend<OwnedReadReceiptTuple> for MaybeReceiptEventContent {
     where
         I: IntoIterator<Item = OwnedReadReceiptTuple>,
     {
+        let mut iterator = iterator.into_iter().peekable();
+
+        if iterator.peek().is_none() {
+            // `iterator` is empty.
+            return;
+        }
+
+        // Now we can create the default value for `MaybeReceiptEventContent`.
+        // Doing that before would create an empty receipt event content even if
+        // the iterator is empty.
+
         let receipt_event_content =
             self.get_or_insert_with(|| ReceiptEventContent(BTreeMap::new()));
 
@@ -890,8 +896,8 @@ mod tests {
     };
 
     use super::{
-        EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, RoomReadReceiptEventFilter,
-        marks_as_unread, select_best_receipt, stop_on_event_ids,
+        EventFilter, MaybeReceiptEventContent, OwnedReadReceiptTuple, ReadReceiptsExt as _,
+        RoomReadReceiptEventFilter, marks_as_unread, select_best_receipt, stop_on_event_ids,
     };
     use crate::event_cache::caches::{
         event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
@@ -1644,6 +1650,15 @@ mod tests {
     fn test_maybe_receipt_event_content_from_empty_iterator() {
         let maybe: MaybeReceiptEventContent = empty().collect();
 
+        assert!(maybe.is_none());
+    }
+
+    #[test]
+    fn test_maybe_receipt_event_content_extend_from_empty_iterator() {
+        let mut maybe = MaybeReceiptEventContent::none();
+        assert!(maybe.is_none());
+
+        maybe.extend(empty::<OwnedReadReceiptTuple>());
         assert!(maybe.is_none());
     }
 
