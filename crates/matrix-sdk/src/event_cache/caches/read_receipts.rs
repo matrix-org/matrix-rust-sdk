@@ -775,6 +775,7 @@ pub(super) type OwnedReadReceiptTuple = (OwnedEventId, (ReceiptType, (OwnedUserI
 /// It is useful because it implements [`FromIterator`], similarly to
 /// [`ReceiptEventContent`], except it produces `None` if source iterator is
 /// empty instead of an empty `BTreeMap`.
+#[derive(Debug)]
 pub struct MaybeReceiptEventContent(Option<ReceiptEventContent>);
 
 impl MaybeReceiptEventContent {
