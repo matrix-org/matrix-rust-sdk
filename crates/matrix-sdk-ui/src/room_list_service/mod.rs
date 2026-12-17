@@ -59,7 +59,7 @@ mod state;
 use std::{pin::pin, sync::Arc, time::Duration};
 
 use async_stream::stream;
-use eyeball::Subscriber;
+use eyeball::{SharedObservable, Subscriber};
 use futures_util::{Stream, StreamExt};
 use matrix_sdk::{
     Client, Error as SlidingSyncError, Room, SlidingSync, SlidingSyncList, SlidingSyncMode,
@@ -134,6 +134,10 @@ pub struct RoomListService {
     ///
     /// `RoomListService` is a simple state-machine.
     state_machine: StateMachine,
+
+    /// The state of the ongoing sync, set when each sync starts. Used by
+    /// [`Self::sync_indicator`].
+    syncing_state: SharedObservable<State>,
 }
 
 impl RoomListService {
@@ -282,7 +286,12 @@ impl RoomListService {
             .map(Arc::new)
             .map_err(Error::SlidingSync)?;
 
-        Ok(Self { client, sliding_sync, state_machine })
+        Ok(Self {
+            client,
+            sliding_sync,
+            state_machine,
+            syncing_state: SharedObservable::new(State::Init),
+        })
     }
 
     /// Start to sync the room list.
@@ -319,6 +328,7 @@ impl RoomListService {
 
                 // Calculate the next state, and run the associated actions.
                 let next_state = self.state_machine.next(&self.sliding_sync).await?;
+                self.syncing_state.set(next_state.clone());
 
                 // Do the sync.
                 match sync.next().await {
@@ -337,6 +347,7 @@ impl RoomListService {
                         debug!(expected_state = ?next_state, "New state is an error");
 
                         let next_state = State::Error { from: Box::new(next_state) };
+                        self.syncing_state.set(next_state.clone());
                         self.state_machine.set(next_state);
 
                         yield Err(Error::SlidingSync(error));
@@ -349,6 +360,7 @@ impl RoomListService {
                         debug!(expected_state = ?next_state, "New state is a termination");
 
                         let next_state = State::Terminated { from: Box::new(next_state) };
+                        self.syncing_state.set(next_state.clone());
                         self.state_machine.set(next_state);
 
                         break;
@@ -409,7 +421,7 @@ impl RoomListService {
         delay_before_showing: Duration,
         delay_before_hiding: Duration,
     ) -> impl Stream<Item = SyncIndicator> + use<> {
-        let mut state = self.state();
+        let mut state = self.syncing_state.subscribe();
 
         stream! {
             // Ensure the `SyncIndicator` is always hidden to start with.
@@ -421,11 +433,11 @@ impl RoomListService {
 
             loop {
                 let (sync_indicator, yield_delay) = match current_state {
-                    State::SettingUp | State::Error { .. } => {
+                    State::SettingUp | State::Recovering | State::Error { .. } => {
                         (SyncIndicator::Show, delay_before_showing)
                     }
 
-                    State::Init | State::Recovering | State::Running | State::Terminated { .. } => {
+                    State::Init | State::Running | State::Terminated { .. } => {
                         (SyncIndicator::Hide, delay_before_hiding)
                     }
                 };
