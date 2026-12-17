@@ -101,7 +101,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    ops::{ControlFlow, Deref, DerefMut, Not},
+    ops::{ControlFlow, Deref, DerefMut},
 };
 
 use matrix_sdk_base::{
@@ -362,7 +362,11 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         // This type is built from a `RoomEventCacheState`. The room event cache
         // contains all events, including in-thread events. We need to filter
         // them!
-        (self.with_threading_support && extract_thread_root(event.raw()).is_some()).not()
+
+        // If threads are disabled, we accept `event`.
+        !self.with_threading_support
+        // or, we accept `event` if and only if it doesn't have a thread root.
+        || extract_thread_root(event.raw()).is_none()
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
