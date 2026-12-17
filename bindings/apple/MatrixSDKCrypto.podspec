@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
 
     s.name                  = "MatrixSDKCrypto"
-    s.version               = "0.4.1" # Version is only incremented manually and locally before pushing to CocoaPods
+    s.version               = "0.21.0" # Kept in sync with the matrix-sdk-crypto crate by `cargo xtask release`
     s.summary               = "Uniffi based bindings for the Rust SDK crypto crate."
     s.homepage              = "https://github.com/matrix-org/matrix-rust-sdk"
     s.license               = { :type => "Apache License, Version 2.0", :file => "LICENSE" }

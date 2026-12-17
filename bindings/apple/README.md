@@ -99,20 +99,18 @@ the case of SDK, and as a CocoaPods podspec in the case of Crypto SDK.
 
 2. Tag the commit you just used to build the release and push the tag to GitHub
 
-   Use `matrix-sdk-crypto-ffi-<major>.<minor>.<patch>` tag name
+   Use `matrix-sdk-crypto-ffi-<version>` as the tag name, where `<version>` is
+   the `s.version` in [`MatrixSDKCrypto.podspec`](./MatrixSDKCrypto.podspec)
 
 3. Create a new
    [GitHub release](https://github.com/matrix-org/matrix-rust-sdk/releases)
    using this tag (see
    [example](https://github.com/matrix-org/matrix-rust-sdk/releases/tag/matrix-sdk-crypto-ffi-0.3.4))
 4. Upload the previously generated .zip file to this release
-5. Increment the version in
-   [`MatrixSDKCrypto.podspec`](./MatrixSDKCrypto.podspec)
 
-   Note that this is not automated and is a local-only change. To determine the
-   most recent published version, run
-   `pod repo update && pod search MatrixSDKCrypto` or check git tags via
-   `git tag | grep matrix-sdk-crypto-ffi`
+The podspec version is not bumped by hand: it is kept in sync with the
+`matrix-sdk-crypto` crate by `cargo xtask release prepare` (see
+`pre-release-replacements` in `crates/matrix-sdk-crypto/Cargo.toml`).
 
-6. Push new Podspec version to Cocoapods via
-   `pod trunk push MatrixSDKCrypto.podspec --allow-warnings`
+The CocoaPods trunk is frozen, so the podspec is no longer pushed there and must
+be referenced via git instead.

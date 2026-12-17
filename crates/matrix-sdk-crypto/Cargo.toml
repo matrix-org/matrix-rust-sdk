@@ -13,6 +13,13 @@ include = [".cargo/mermaid.html", "**/*.rs", "README.md"]
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs", "--generate-link-to-definition"]
 
+# Keep the MatrixSDKCrypto FFI podspecs in sync with this crate's version.
+[package.metadata.release]
+pre-release-replacements = [
+    { file = "../../bindings/apple/MatrixSDKCrypto.podspec", search = 's\.version(\s*)= "[^"]*"', replace = 's.version${1}= "{{version}}"', exactly = 1 },
+    { file = "../../bindings/apple/MatrixSDKCrypto-Local.podspec", search = 's\.version(\s*)= "[^"]*"', replace = 's.version${1}= "{{version}}"', exactly = 1 },
+]
+
 # rustls-wbpki: `cargo-machete` doesn't consider lib renames unless
 # `--with-metadata` is passed, but this errors CI further.
 
