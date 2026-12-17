@@ -114,22 +114,8 @@ impl From<matrix_sdk_crypto::store::types::RoomKeyInfo> for RoomKeyInfo {
 /// A high level state machine that handles E2EE for Matrix.
 #[derive(uniffi::Object)]
 pub struct OlmMachine {
-    pub(crate) inner: ManuallyDrop<InnerMachine>,
+    pub(crate) inner: InnerMachine,
     pub(crate) runtime: Runtime,
-}
-
-impl Drop for OlmMachine {
-    fn drop(&mut self) {
-        // Dropping the inner OlmMachine must happen within a tokio context
-        // because deadpool drops sqlite connections in the DB pool on tokio's
-        // blocking threadpool to avoid blocking async worker threads.
-        let _guard = self.runtime.enter();
-        // SAFETY: self.inner is never used again, which is the only requirement
-        // for ManuallyDrop::drop to be used safely.
-        unsafe {
-            ManuallyDrop::drop(&mut self.inner);
-        }
-    }
 }
 
 /// A pair of outgoing room key requests, both of those are sendToDevice
@@ -215,7 +201,7 @@ impl OlmMachine {
             OlmMachineBuilder::new(&user_id, device_id).with_crypto_store(Arc::new(store)).build(),
         )?;
 
-        Ok(Arc::new(OlmMachine { inner: ManuallyDrop::new(inner), runtime }))
+        Ok(Arc::new(OlmMachine { inner, runtime }))
     }
 
     /// Get the user ID of the owner of this `OlmMachine`.
