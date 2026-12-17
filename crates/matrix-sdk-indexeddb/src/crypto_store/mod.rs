@@ -30,7 +30,7 @@ use indexed_db_futures::{
     transaction::{Transaction, TransactionMode},
 };
 use js_sys::Array;
-use matrix_sdk_base::cross_process_lock::{
+use matrix_sdk_common::cross_process_lock::{
     CrossProcessLockGeneration, FIRST_CROSS_PROCESS_LOCK_GENERATION,
 };
 use matrix_sdk_crypto::{

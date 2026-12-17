@@ -20,7 +20,7 @@ default = ["e2e-encryption", "state-store", "event-cache-store", "media-store"]
 event-cache-store = ["dep:matrix-sdk-base", "media-store", "indexed-type-serializer"]
 media-store = ["dep:matrix-sdk-base", "indexed-type-serializer"]
 state-store = ["dep:matrix-sdk-base", "growable-bloom-filter", "safe-encode-traits"]
-e2e-encryption = ["dep:matrix-sdk-base", "dep:matrix-sdk-crypto", "safe-encode-serializer"]
+e2e-encryption = ["dep:matrix-sdk-common", "dep:matrix-sdk-crypto", "safe-encode-serializer"]
 safe-encode-traits = []
 safe-encode-serializer = ["dep:matrix-sdk-crypto", "safe-encode-traits"]
 indexed-type-serializer = ["safe-encode-serializer"]
@@ -48,6 +48,7 @@ indexed_db_futures = { workspace = true, features = [
 itertools.workspace = true
 js-sys.workspace = true
 matrix-sdk-base = { workspace = true, features = ["js"], optional = true }
+matrix-sdk-common = { workspace = true, features = ["js"], optional = true }
 matrix-sdk-crypto = { workspace = true, features = ["js"], optional = true }
 matrix-sdk-store-encryption.workspace = true
 rmp-serde.workspace = true
