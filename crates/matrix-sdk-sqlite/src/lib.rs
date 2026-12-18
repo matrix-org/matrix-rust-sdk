@@ -474,6 +474,7 @@ pub(crate) mod test_workspace {
     #[cfg(not(target_family = "wasm"))]
     fn root_dir() -> &'static Path {
         use std::sync::LazyLock;
+
         use tempfile::{TempDir, tempdir};
 
         static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
