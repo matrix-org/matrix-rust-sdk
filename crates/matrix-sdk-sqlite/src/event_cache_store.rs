@@ -44,10 +44,7 @@ use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, events::relation::RelationType,
 };
 use rusqlite::{OptionalExtension, ToSql, Transaction, params, params_from_iter};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, error, instrument, trace};
 
 use crate::{
@@ -219,7 +216,7 @@ impl SqliteEventCacheStore {
 
         let _timer = timer!("open_with_config");
 
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        connection::create_parent_dir(&config.path).await?;
 
         let db_path = config.path.join(DATABASE_NAME);
         let pool_config = config.pool_config();
@@ -227,12 +224,17 @@ impl SqliteEventCacheStore {
 
         let pool = config.build_pool_of_connections(DATABASE_NAME)?;
 
-        let this =
-            Self::open_with_pool(pool, db_path, pool_config, runtime_config, config.secret.clone())
-                .await?;
+        let this = Self::open_with_pool(
+            pool,
+            db_path,
+            pool_config,
+            runtime_config.clone(),
+            config.secret.clone(),
+        )
+        .await?;
 
         // Apply runtime config on the write connection.
-        this.write().await?.apply_runtime_config(runtime_config).await?;
+        this.write().await?.apply_runtime_config(&runtime_config).await?;
 
         Ok(this)
     }
@@ -246,7 +248,7 @@ impl SqliteEventCacheStore {
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
     ) -> Result<Self, OpenStoreError> {
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, &runtime_config).await;
 
         let conn = pool.get().await?;
 
@@ -364,7 +366,7 @@ impl SqliteEventCacheStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
         )
         .await?;
         Ok(())
@@ -732,7 +734,8 @@ async fn run_migrations(conn: &SqliteAsyncConn, version: u8) -> Result<()> {
     Ok(())
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 impl EventCacheStore for SqliteEventCacheStore {
     type Error = Error;
 
@@ -2000,7 +2003,7 @@ impl EventCacheStore for SqliteEventCacheStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
             "Event cache store",
         )
         .await?)
@@ -2161,13 +2164,7 @@ fn insert_chunk(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        sync::{
-            LazyLock,
-            atomic::{AtomicU32, Ordering::SeqCst},
-        },
-    };
+    use std::path::PathBuf;
 
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
@@ -2180,20 +2177,15 @@ mod tests {
     };
     use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
     use ruma::{EventId, OwnedEventId, event_id, room_id};
-    use tempfile::{TempDir, tempdir};
 
     use super::{SqliteEventCacheStore, keys};
     use crate::{
-        SqliteStoreConfig,
+        SqliteStoreConfig, test_workspace,
         utils::{EncryptableStore, SqliteAsyncConnExt},
     };
 
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
-
     fn new_event_cache_store_workspace() -> PathBuf {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        TMP_DIR.path().join(name)
+        test_workspace::new_dir("event-cache")
     }
 
     async fn get_event_cache_store() -> Result<SqliteEventCacheStore, EventCacheStoreError> {
@@ -2415,11 +2407,6 @@ mod tests {
 
 #[cfg(test)]
 mod encrypted_tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::{
         event_cache::store::{EventCacheStore, EventCacheStoreError},
         event_cache_store_integration_tests, event_cache_store_integration_tests_time,
@@ -2430,16 +2417,12 @@ mod encrypted_tests {
         events::{relation::RelationType, room::message::RoomMessageEventContentWithoutRelation},
         room_id, user_id,
     };
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteEventCacheStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn get_event_cache_store() -> Result<SqliteEventCacheStore, EventCacheStoreError> {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("event-cache-enc");
 
         tracing::info!("using event cache store @ {}", tmpdir_path.to_str().unwrap());
 
@@ -2521,23 +2504,14 @@ mod encrypted_tests {
 
 #[cfg(test)]
 mod close_reopen_tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::{event_cache::store::EventCacheStore, linked_chunk::LinkedChunkId};
     use matrix_sdk_test::{TestRoom, async_test};
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteEventCacheStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn new_store() -> SqliteEventCacheStore {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("event-cache-close-reopen");
         SqliteEventCacheStore::open(tmpdir_path, None).await.unwrap()
     }
 
@@ -2546,7 +2520,7 @@ mod close_reopen_tests {
         let store = new_store().await;
 
         // Close should complete quickly without hitting the 5s timeout.
-        let start = std::time::Instant::now();
+        let start = ruma::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();
 
@@ -2689,6 +2663,7 @@ mod close_reopen_tests {
         assert!(result.is_ok(), "write should succeed immediately after reopen");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_close_waits_for_held_read_connection_to_drain() {
         let store = new_store().await;

@@ -38,6 +38,7 @@ use std::{
     cmp::max,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use deadpool::managed::PoolConfig;
@@ -121,6 +122,18 @@ impl fmt::Debug for SqliteStoreConfig {
 /// connection for read operations.
 const POOL_MINIMUM_SIZE: usize = 2;
 
+/// Return the default CPU count used to size the connection pool.
+fn default_cpu_count() -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        num_cpus::get_physical()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        1
+    }
+}
+
 impl SqliteStoreConfig {
     /// Create a new [`SqliteStoreConfig`] with a path representing the
     /// directory containing the store database.
@@ -130,7 +143,7 @@ impl SqliteStoreConfig {
     {
         Self {
             path: path.as_ref().to_path_buf(),
-            pool_config: PoolConfig::new(max(POOL_MINIMUM_SIZE, num_cpus::get_physical() * 4)),
+            pool_config: PoolConfig::new(max(POOL_MINIMUM_SIZE, default_cpu_count() * 4)),
             runtime_config: RuntimeConfig::default(),
             secret: None,
         }
@@ -151,7 +164,7 @@ impl SqliteStoreConfig {
     {
         Self::new(path)
             // Maximum one connection per physical thread.
-            .pool_max_size(num_cpus::get_physical())
+            .pool_max_size(default_cpu_count())
             // Cache size is 500Kib.
             .cache_size(500_000)
             // Journal size limit is 2Mib.
@@ -313,6 +326,20 @@ impl SqliteStoreConfig {
         self
     }
 
+    /// Specify the name of a custom SQLite [VFS] to use when opening the
+    /// database.
+    ///
+    /// When not set (the default), SQLite's default VFS is used. On
+    /// `wasm32-unknown-unknown`, this defaults to `memvfs` unless another VFS
+    /// (such as `opfs-sahpool` from `sqlite-wasm-vfs`) has been registered as
+    /// the default.
+    ///
+    /// [VFS]: https://sqlite.org/vfs.html
+    pub fn vfs(mut self, vfs: impl Into<String>) -> Self {
+        self.runtime_config.vfs = Some(vfs.into().into());
+        self
+    }
+
     /// Returns the pool configuration.
     pub(crate) fn pool_config(&self) -> PoolConfig {
         self.pool_config
@@ -320,7 +347,7 @@ impl SqliteStoreConfig {
 
     /// Returns the runtime configuration.
     pub(crate) fn runtime_config(&self) -> RuntimeConfig {
-        self.runtime_config
+        self.runtime_config.clone()
     }
 
     /// Build a pool of active connections to a particular database.
@@ -329,13 +356,7 @@ impl SqliteStoreConfig {
         database_name: &str,
     ) -> Result<connection::Pool, connection::CreatePoolError> {
         let path = self.path.join(database_name);
-        let manager = connection::Manager::new(path, self.runtime_config);
-
-        connection::Pool::builder(manager)
-            .config(self.pool_config)
-            .runtime(connection::RUNTIME)
-            .build()
-            .map_err(connection::CreatePoolError::Build)
+        connection::build_pool(path, self.pool_config, self.runtime_config.clone())
     }
 }
 
@@ -380,7 +401,7 @@ impl Synchronous {
 /// The per-connection part is applied by
 /// [`connection::Manager`] to every connection it creates. The rest is applied
 /// by [`utils::SqliteAsyncConnExt::apply_runtime_config`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RuntimeConfig {
     /// If `true`, [`utils::SqliteAsyncConnExt::optimize`] will be called.
     optimize: bool,
@@ -400,6 +421,9 @@ pub(crate) struct RuntimeConfig {
     /// If `true`, [`vacuum::convert_to_incremental_auto_vacuum`] converts
     /// existing databases when a store is opened.
     convert_to_incremental_auto_vacuum: bool,
+
+    /// Optional SQLite VFS name to pass when opening connections.
+    vfs: Option<Arc<str>>,
 }
 
 impl RuntimeConfig {
@@ -432,6 +456,70 @@ impl Default for RuntimeConfig {
             synchronous: Synchronous::default(),
             // Converting existing databases is costly, it is opt-in.
             convert_to_incremental_auto_vacuum: false,
+            // Use SQLite's default VFS unless explicitly overridden.
+            vfs: None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_workspace {
+    use std::{
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU32, Ordering::SeqCst},
+    };
+
+    static NUM: AtomicU32 = AtomicU32::new(0);
+
+    #[cfg(not(target_family = "wasm"))]
+    fn root_dir() -> &'static Path {
+        use std::sync::LazyLock;
+
+        use tempfile::{TempDir, tempdir};
+
+        static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
+        TMP_DIR.path()
+    }
+
+    pub(crate) fn new_dir(prefix: &str) -> PathBuf {
+        let id = NUM.fetch_add(1, SeqCst);
+        named_dir(prefix, &id.to_string())
+    }
+
+    pub(crate) fn named_dir(prefix: &str, name: &str) -> PathBuf {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            root_dir().join(format!("{prefix}-{name}"))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            PathBuf::from(format!("{prefix}/{name}"))
+        }
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(clippy::unused_async))]
+    pub(crate) async fn remove_dir(dir: &Path) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            use sqlite_wasm_rs::vfs::{VfsFilesManager as _, memvfs::MemVfsUtil};
+
+            let Some(prefix) = dir.to_str() else {
+                return;
+            };
+            // SAFETY: WASM tests run single-threaded on the installing thread.
+            let Ok(util) = (unsafe { MemVfsUtil::get() }) else {
+                return;
+            };
+            let Ok(names) = util.names();
+            for name in names {
+                if name == prefix || name.starts_with(&format!("{prefix}/")) {
+                    let _ = util.remove(&name);
+                }
+            }
         }
     }
 }
@@ -445,13 +533,17 @@ mod tests {
 
     use zeroize::Zeroizing;
 
-    use super::{POOL_MINIMUM_SIZE, Secret, SqliteStoreConfig, Synchronous};
+    use super::{POOL_MINIMUM_SIZE, Secret, SqliteStoreConfig, Synchronous, default_cpu_count};
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_new() {
         let store_config = SqliteStoreConfig::new(Path::new("foo"));
 
-        assert_eq!(store_config.pool_config.max_size, num_cpus::get_physical() * 4);
+        assert_eq!(
+            store_config.pool_config.max_size,
+            std::cmp::max(POOL_MINIMUM_SIZE, default_cpu_count() * 4)
+        );
         assert!(store_config.runtime_config.optimize);
         assert_eq!(store_config.runtime_config.cache_size, 2_000_000);
         assert_eq!(store_config.runtime_config.journal_size_limit, 10_000_000);
@@ -462,18 +554,23 @@ mod tests {
         assert!(store_config.runtime_config.convert_to_incremental_auto_vacuum);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_with_low_memory_config() {
         let store_config = SqliteStoreConfig::with_low_memory_config(Path::new("foo"));
 
-        assert_eq!(store_config.pool_config.max_size, num_cpus::get_physical());
+        assert_eq!(
+            store_config.pool_config.max_size,
+            std::cmp::max(POOL_MINIMUM_SIZE, default_cpu_count())
+        );
         assert!(store_config.runtime_config.optimize);
         assert_eq!(store_config.runtime_config.cache_size, 500_000);
         assert_eq!(store_config.runtime_config.journal_size_limit, 2_000_000);
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Full);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_store_config_when_passphrase() {
         let store_config = SqliteStoreConfig::new(Path::new("foo"))
             .passphrase(Some("bar"))
@@ -492,7 +589,8 @@ mod tests {
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Off);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_store_config_when_key() {
         let store_config = SqliteStoreConfig::new(Path::new("foo"))
             .key(Some(&[
@@ -520,14 +618,16 @@ mod tests {
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Extra);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_store_config_path() {
         let store_config = SqliteStoreConfig::new(Path::new("foo")).path(Path::new("bar"));
 
         assert_eq!(store_config.path, PathBuf::from("bar"));
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_pool_size_has_a_minimum() {
         let store_config = SqliteStoreConfig::new(Path::new("foo")).pool_max_size(1);
 
