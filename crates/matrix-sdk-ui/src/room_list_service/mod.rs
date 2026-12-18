@@ -316,6 +316,8 @@ impl RoomListService {
             let sync = self.sliding_sync.sync();
             let mut sync = pin!(sync);
 
+            let _syncing_state_guard = SyncingStateGuard(&self.syncing_state);
+
             // This is a state machine implementation. Things happen in this
             // order:
             //
@@ -626,12 +628,26 @@ pub enum SyncIndicator {
     Hide,
 }
 
+/// Marks the ongoing sync as stopped if the [`RoomListService::sync`] stream
+/// is dropped.
+struct SyncingStateGuard<'a>(&'a SharedObservable<State>);
+
+impl Drop for SyncingStateGuard<'_> {
+    fn drop(&mut self) {
+        let state = self.0.get();
+
+        if matches!(state, State::SettingUp | State::Recovering | State::Running) {
+            self.0.set(State::Terminated { from: Box::new(state) });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, pin::pin};
+    use std::{future::ready, pin::pin, time::Duration};
 
     use futures_util::StreamExt;
-    use matrix_sdk::{SlidingSyncMode, test_utils::mocks::MatrixMockServer};
+    use matrix_sdk::{SlidingSyncMode, test_utils::mocks::MatrixMockServer, timeout::timeout};
     use matrix_sdk_test::{TestError, async_test};
     use ruma::{api::client::sync::sync_events::msc4186, assign, uint};
 
@@ -706,6 +722,36 @@ mod tests {
 
         // State is `Error`, as a regular session expiration would generate!
         assert_eq!(room_list.state_machine.get(), State::Error { from: Box::new(State::Running) });
+
+        Ok(())
+    }
+
+    #[async_test]
+    async fn test_dropping_the_sync_stream_stops_the_syncing_state() -> Result<(), Error> {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_list = RoomListService::new(client).await?;
+
+        server
+            .mock_sliding_sync()
+            .with_delay(Duration::from_millis(200))
+            .ok(msc4186::Response::new("0".to_owned()))
+            .mount()
+            .await;
+
+        {
+            let sync = room_list.sync();
+            let mut sync = pin!(sync);
+
+            // Drop the stream while the first sync is ongoing.
+            assert!(timeout(sync.next(), Duration::from_millis(50)).await.is_err());
+            assert_eq!(room_list.syncing_state.get(), State::SettingUp);
+        }
+
+        assert_eq!(
+            room_list.syncing_state.get(),
+            State::Terminated { from: Box::new(State::SettingUp) }
+        );
 
         Ok(())
     }
