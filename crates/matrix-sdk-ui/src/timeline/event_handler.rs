@@ -1189,6 +1189,18 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
                         })
                 });
 
+                // The read marker sits right after the last read item, so this
+                // newer event belongs after it.
+                let timeline_item_index = if self
+                    .items
+                    .get(timeline_item_index)
+                    .is_some_and(|item| item.is_read_marker())
+                {
+                    timeline_item_index + 1
+                } else {
+                    timeline_item_index
+                };
+
                 trace!(
                     ?event_index,
                     ?timeline_item_index,
