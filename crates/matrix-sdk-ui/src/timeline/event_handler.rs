@@ -1189,12 +1189,11 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
                         })
                 });
 
-                // The read marker sits right after the last read item, so this
-                // newer event belongs after it.
-                let timeline_item_index = if self
-                    .items
-                    .get(timeline_item_index)
-                    .is_some_and(|item| item.is_read_marker())
+                // Newer events go after the read marker, except our own, which
+                // the read marker skips.
+                let is_own_event = self.ctx.sender == self.meta.own_user_id;
+                let timeline_item_index = if !is_own_event
+                    && self.items.get(timeline_item_index).is_some_and(|item| item.is_read_marker())
                 {
                     timeline_item_index + 1
                 } else {

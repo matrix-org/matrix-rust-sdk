@@ -383,3 +383,54 @@ async fn test_read_marker_with_back_paginated_batch() {
     assert_eq!(items[4].as_event().unwrap().event_id(), Some(&*event_id_c));
     assert_eq!(items[5].as_event().unwrap().event_id(), Some(&*event_id_d));
 }
+
+#[async_test]
+async fn test_read_marker_with_back_paginated_own_event() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+
+    let own_user = timeline.controller.room_data_provider.own_user_id().to_owned();
+
+    let event_id_a = owned_event_id!("$a");
+    let event_id_o = owned_event_id!("$o");
+    let event_id_b = owned_event_id!("$b");
+    let event_id_d = owned_event_id!("$d");
+
+    // Given a timeline with only the latest event, D, loaded, and whose fully
+    // read event, A, isn't loaded yet.
+    timeline.controller.handle_fully_read_marker(event_id_a.clone()).await;
+    timeline.handle_live_event(f.text_msg("D").sender(User::Bob).event_id(&event_id_d)).await;
+
+    // When the event cache emits chronological `Insert`s that include the
+    // fully read event, followed by our own event, O, and another user's
+    // event, B (as it does after a back-pagination).
+    timeline
+        .handle_event_update(
+            vec![
+                VectorDiff::Insert {
+                    index: 0,
+                    value: f.text_msg("A").sender(User::Bob).event_id(&event_id_a).into_event(),
+                },
+                VectorDiff::Insert {
+                    index: 1,
+                    value: f.text_msg("O").sender(&own_user).event_id(&event_id_o).into_event(),
+                },
+                VectorDiff::Insert {
+                    index: 2,
+                    value: f.text_msg("B").sender(User::Bob).event_id(&event_id_b).into_event(),
+                },
+            ],
+            RemoteEventOrigin::Pagination,
+        )
+        .await;
+
+    // Then the read marker skips our own event and goes right before B.
+    let items = timeline.controller.items().await;
+    assert_eq!(items.len(), 6);
+    assert!(items[0].is_date_divider());
+    assert_eq!(items[1].as_event().unwrap().event_id(), Some(&*event_id_a));
+    assert_eq!(items[2].as_event().unwrap().event_id(), Some(&*event_id_o));
+    assert!(items[3].is_read_marker());
+    assert_eq!(items[4].as_event().unwrap().event_id(), Some(&*event_id_b));
+    assert_eq!(items[5].as_event().unwrap().event_id(), Some(&*event_id_d));
+}
