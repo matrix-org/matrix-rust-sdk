@@ -846,7 +846,9 @@ mod tests {
     #[cfg(feature = "experimental-x509-identity-verification")]
     #[async_test]
     async fn test_private_identity_ignores_fallible_x509_signer() {
-        use std::{pin::Pin, time::Duration};
+        use std::time::Duration;
+
+        use matrix_sdk_common::BoxFuture;
 
         use crate::{
             SignatureError,
@@ -859,21 +861,11 @@ mod tests {
         struct FailingRawX509Signer;
 
         impl RawX509Signer for FailingRawX509Signer {
-            #[cfg(not(target_family = "wasm"))]
-            fn sign(
-                &self,
+            fn sign<'a>(
+                &'a self,
+                _signing_user_id: &'a UserId,
                 _message: Vec<u8>,
-            ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>> + Send>>
-            {
-                Box::pin(async { Err(SignatureError::MissingSigningKey) })
-            }
-
-            #[cfg(target_family = "wasm")]
-            fn sign(
-                &self,
-                _message: Vec<u8>,
-            ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>>>>
-            {
+            ) -> BoxFuture<'a, Result<RawX509Signature, SignatureError>> {
                 Box::pin(async { Err(SignatureError::MissingSigningKey) })
             }
 

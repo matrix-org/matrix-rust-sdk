@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{future::ready, pin::Pin, sync::Arc, time::Duration};
+use std::{future::ready, sync::Arc, time::Duration};
 
 use cms::cert::x509::{Certificate, der};
+use matrix_sdk_common::BoxFuture;
+use ruma::UserId;
 use rustls::{
     SignatureScheme,
     crypto::ring,
@@ -127,24 +129,11 @@ impl RawX509Signer for RustRawX509Signer {
     /// Create a signature for the given message using our private key
     ///
     /// Returns (key ID, signature)
-    #[cfg(not(target_family = "wasm"))]
-    fn sign(
-        &self,
+    fn sign<'a>(
+        &'a self,
+        _signing_user_id: &'a UserId,
         message: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>> + Send>> {
-        let ret = self.sign_impl(&message);
-        Box::pin(ready(ret))
-    }
-
-    // (On WASM this is identical except the return value is not Send)
-    /// Create a signature for the given message using our private key
-    ///
-    /// Returns (key ID, signature)
-    #[cfg(target_family = "wasm")]
-    fn sign(
-        &self,
-        message: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>>>> {
+    ) -> BoxFuture<'a, Result<RawX509Signature, SignatureError>> {
         let ret = self.sign_impl(&message);
         Box::pin(ready(ret))
     }
@@ -167,6 +156,7 @@ impl std::fmt::Debug for RustRawX509Signer {
 mod tests {
     use cms::cert::x509::der;
     use matrix_sdk_test::async_test;
+    use ruma::user_id;
 
     use crate::x509::{
         RawX509Signer, raw_x509_signature::X509SignatureScheme,
@@ -178,7 +168,8 @@ mod tests {
         let x509_sign =
             RustRawX509Signer::new_from_pem_data(TEST_CERT_CHAIN, TEST_CERT_KEY).unwrap();
 
-        let sig = x509_sign.sign(b"hello world".to_vec()).await.unwrap();
+        let sig =
+            x509_sign.sign(user_id!("@alice:localhost"), b"hello world".to_vec()).await.unwrap();
 
         assert_eq!(sig.certificate_chain, TEST_CERT_CHAIN);
         assert_eq!(sig.signature_scheme, X509SignatureScheme::RsaPssSha512);
