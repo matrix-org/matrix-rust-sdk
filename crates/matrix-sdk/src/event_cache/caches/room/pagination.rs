@@ -18,6 +18,7 @@
 //! [`RoomEventCache`]: super::super::super::RoomEventCache
 
 use std::{
+    collections::BTreeSet,
     fmt,
     iter::empty,
     pin::Pin,
@@ -30,6 +31,7 @@ use futures_core::{Stream, ready};
 use matrix_sdk_base::{
     event_cache::{Event, Gap},
     linked_chunk::{ChunkContent, LinkedChunkId, Update},
+    serde_helpers::extract_thread_root,
 };
 use pin_project_lite::pin_project;
 use ruma::api::Direction;
@@ -47,7 +49,7 @@ use super::{
             BackPaginationOutcome, LoadMoreEventsBackwardsOutcome, PaginatedCache, Pagination,
         },
     },
-    RoomEventCacheInner, RoomEventCacheUpdate,
+    RoomEventCacheInner, RoomEventCacheUpdate, StaleThreadSummaries,
 };
 use crate::{event_cache::caches::pagination::SharedPaginationStatus, room::MessagesOptions};
 
@@ -453,6 +455,21 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
                 }),
                 Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
             );
+        }
+
+        // The in-thread events that have been loaded make the summary of their
+        // thread out of date. This cache doesn't know the thread caches: let
+        // the Event Cache update them.
+        let thread_ids = events
+            .iter()
+            .filter_map(|event| extract_thread_root(event.raw()))
+            .collect::<BTreeSet<_>>();
+
+        if !thread_ids.is_empty() {
+            // It fails if and only if the Event Cache is shutting down.
+            let _ = self
+                .stale_thread_summaries_sender
+                .send(StaleThreadSummaries { room_id: self.room_id.clone(), thread_ids });
         }
 
         Ok(Some(BackPaginationOutcome { events, reached_start, from_network: true }))
