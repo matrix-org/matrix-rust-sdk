@@ -167,7 +167,7 @@ pub(crate) trait SqliteAsyncConnExt {
     ///
     /// This is called when the store is opened, after the migrations, so it
     /// also checkpoints the WAL, once for all the steps of the opening.
-    async fn apply_runtime_config(&self, runtime_config: RuntimeConfig) -> Result<()> {
+    async fn apply_runtime_config(&self, runtime_config: &RuntimeConfig) -> Result<()> {
         if runtime_config.optimize {
             self.optimize().await?;
         }

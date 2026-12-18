@@ -38,6 +38,7 @@ use std::{
     cmp::max,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use deadpool::managed::PoolConfig;
@@ -325,6 +326,20 @@ impl SqliteStoreConfig {
         self
     }
 
+    /// Specify the name of a custom SQLite [VFS] to use when opening the
+    /// database.
+    ///
+    /// When not set (the default), SQLite's default VFS is used. On
+    /// `wasm32-unknown-unknown`, this defaults to `memvfs` unless another VFS
+    /// (such as `opfs-sahpool` from `sqlite-wasm-vfs`) has been registered as
+    /// the default.
+    ///
+    /// [VFS]: https://sqlite.org/vfs.html
+    pub fn vfs(mut self, vfs: impl Into<String>) -> Self {
+        self.runtime_config.vfs = Some(vfs.into().into());
+        self
+    }
+
     /// Returns the pool configuration.
     pub(crate) fn pool_config(&self) -> PoolConfig {
         self.pool_config
@@ -332,7 +347,7 @@ impl SqliteStoreConfig {
 
     /// Returns the runtime configuration.
     pub(crate) fn runtime_config(&self) -> RuntimeConfig {
-        self.runtime_config
+        self.runtime_config.clone()
     }
 
     /// Build a pool of active connections to a particular database.
@@ -341,7 +356,7 @@ impl SqliteStoreConfig {
         database_name: &str,
     ) -> Result<connection::Pool, connection::CreatePoolError> {
         let path = self.path.join(database_name);
-        connection::build_pool(path, self.pool_config, self.runtime_config)
+        connection::build_pool(path, self.pool_config, self.runtime_config.clone())
     }
 }
 
@@ -386,7 +401,7 @@ impl Synchronous {
 /// The per-connection part is applied by
 /// [`connection::Manager`] to every connection it creates. The rest is applied
 /// by [`utils::SqliteAsyncConnExt::apply_runtime_config`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RuntimeConfig {
     /// If `true`, [`utils::SqliteAsyncConnExt::optimize`] will be called.
     optimize: bool,
@@ -406,6 +421,9 @@ pub(crate) struct RuntimeConfig {
     /// If `true`, [`vacuum::convert_to_incremental_auto_vacuum`] converts
     /// existing databases when a store is opened.
     convert_to_incremental_auto_vacuum: bool,
+
+    /// Optional SQLite VFS name to pass when opening connections.
+    vfs: Option<Arc<str>>,
 }
 
 impl RuntimeConfig {
@@ -438,6 +456,8 @@ impl Default for RuntimeConfig {
             synchronous: Synchronous::default(),
             // Converting existing databases is costly, it is opt-in.
             convert_to_incremental_auto_vacuum: false,
+            // Use SQLite's default VFS unless explicitly overridden.
+            vfs: None,
         }
     }
 }

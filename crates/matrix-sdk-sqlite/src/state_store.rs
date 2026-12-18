@@ -125,11 +125,12 @@ impl SqliteStateStore {
 
         let pool = config.build_pool_of_connections(DATABASE_NAME)?;
         let pool_config = config.pool_config;
-        let runtime_config = config.runtime_config;
+        let runtime_config = config.runtime_config();
 
         let this =
-            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
-        this.write().await?.apply_runtime_config(runtime_config).await?;
+            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config.clone())
+                .await?;
+        this.write().await?.apply_runtime_config(&runtime_config).await?;
 
         Ok(this)
     }
@@ -143,7 +144,7 @@ impl SqliteStateStore {
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
         let db_path = pool.manager().database_path.clone();
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, &runtime_config).await;
 
         let conn = pool.get().await?;
 
@@ -2665,7 +2666,7 @@ impl StateStore for SqliteStateStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
             "State store",
         )
         .await?)
@@ -2685,7 +2686,7 @@ impl StateStore for SqliteStateStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
         )
         .await?;
         Ok(())

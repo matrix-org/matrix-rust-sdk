@@ -18,14 +18,10 @@ use std::{
 };
 
 use deadpool::managed::{self, Metrics, PoolConfig, RecycleError};
-use rusqlite::OpenFlags;
 use tokio::sync::Mutex;
 
 use super::{Connection, CreatePoolError, Pool};
 use crate::OpenStoreError;
-
-/// SQLite VFS name for the in-memory VFS registered by `sqlite-wasm-rs`.
-const MEMVFS_NAME: &str = "memvfs";
 
 /// Error returned when interacting with a [`WasmConnection`].
 #[derive(Debug)]
@@ -60,13 +56,14 @@ impl WasmConnection {
 }
 
 /// [`Manager`][managed::Manager] for creating and recycling SQLite
-/// [`Connection`]s on WASM using `memvfs`.
+/// [`Connection`]s on WASM.
 ///
-/// `sqlite-wasm-rs`'s `memvfs` requires at most one active SQLite connection
-/// per database because its locks are no-ops. This manager lazily opens a
-/// single `rusqlite::Connection` and shares it across all handles checked out
-/// from the pool; when every handle is dropped (e.g. on store close), the
-/// underlying SQLite connection is closed as well.
+/// WASM SQLite VFS implementations (such as `memvfs` and `opfs-sahpool`)
+/// require at most one active SQLite connection per database because locks are
+/// no-ops or uncoordinated. This manager lazily opens a single
+/// `rusqlite::Connection` and shares it across all handles checked out from the
+/// pool; when every handle is dropped (e.g. on store close), the underlying
+/// SQLite connection is closed as well.
 #[derive(Debug)]
 pub struct Manager {
     pub(crate) database_path: PathBuf,
@@ -75,7 +72,7 @@ pub struct Manager {
 }
 
 impl Manager {
-    /// Creates a new [`Manager`] for a database backed by `memvfs`.
+    /// Creates a new [`Manager`] for a database on WASM.
     #[must_use]
     pub(crate) fn new(database_path: PathBuf, runtime_config: crate::RuntimeConfig) -> Self {
         Self { database_path, runtime_config, shared_conn: StdMutex::new(Weak::new()) }
@@ -94,11 +91,7 @@ impl managed::Manager for Manager {
             return Ok(WasmConnection(conn));
         }
 
-        let conn = rusqlite::Connection::open_with_flags_and_vfs(
-            &self.database_path,
-            OpenFlags::default(),
-            MEMVFS_NAME,
-        )?;
+        let conn = super::open_connection(&self.database_path, self.runtime_config.vfs.as_deref())?;
         conn.execute_batch(&self.runtime_config.connection_pragmas())?;
 
         let conn = Arc::new(StdMutex::new(conn));

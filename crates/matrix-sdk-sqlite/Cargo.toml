@@ -93,5 +93,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 gloo-timers = { workspace = true, features = ["futures"] }
 wasm-bindgen-test.workspace = true
 
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+sqlite-wasm-vfs = { version = "0.3.0", features = ["sahpool"] }
+
 [lints]
 workspace = true

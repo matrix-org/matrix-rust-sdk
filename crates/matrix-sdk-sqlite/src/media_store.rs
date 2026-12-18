@@ -132,12 +132,17 @@ impl SqliteMediaStore {
 
         let pool = config.build_pool_of_connections(DATABASE_NAME)?;
 
-        let this =
-            Self::open_with_pool(pool, db_path, pool_config, runtime_config, config.secret.clone())
-                .await?;
+        let this = Self::open_with_pool(
+            pool,
+            db_path,
+            pool_config,
+            runtime_config.clone(),
+            config.secret.clone(),
+        )
+        .await?;
 
         // Apply runtime config on the write connection.
-        this.write().await?.apply_runtime_config(runtime_config).await?;
+        this.write().await?.apply_runtime_config(&runtime_config).await?;
 
         Ok(this)
     }
@@ -151,7 +156,7 @@ impl SqliteMediaStore {
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
     ) -> Result<Self, OpenStoreError> {
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, &runtime_config).await;
 
         let conn = pool.get().await?;
 
@@ -263,7 +268,7 @@ impl SqliteMediaStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
         )
         .await?;
         Ok(())
@@ -477,7 +482,7 @@ impl MediaStore for SqliteMediaStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
             "Media store",
         )
         .await?)

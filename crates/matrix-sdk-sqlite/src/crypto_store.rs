@@ -169,8 +169,9 @@ impl SqliteCryptoStore {
         let runtime_config = config.runtime_config();
 
         let this =
-            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
-        this.write().await?.apply_runtime_config(runtime_config).await?;
+            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config.clone())
+                .await?;
+        this.write().await?.apply_runtime_config(&runtime_config).await?;
 
         Ok(this)
     }
@@ -183,7 +184,7 @@ impl SqliteCryptoStore {
         pool_config: PoolConfig,
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, &runtime_config).await;
 
         let conn = pool.get().await?;
 
@@ -225,7 +226,15 @@ impl SqliteCryptoStore {
         Ok(request)
     }
 
+    #[cfg(not(feature = "testing"))]
     fn get_static_account(&self) -> Option<StaticAccountData> {
+        self.static_account.read().unwrap().clone()
+    }
+
+    /// Return the cached static account data (exposed for integration tests).
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn get_static_account(&self) -> Option<StaticAccountData> {
         self.static_account.read().unwrap().clone()
     }
 
@@ -1931,7 +1940,7 @@ impl CryptoStore for SqliteCryptoStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
         )
         .await?;
         Ok(())

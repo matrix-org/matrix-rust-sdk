@@ -31,7 +31,10 @@ use crate::{
 };
 
 /// Convert an existing in-memory database to incremental auto-vacuum in place.
-pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool, runtime_config: RuntimeConfig) {
+pub(crate) async fn convert_to_incremental_auto_vacuum(
+    pool: &Pool,
+    runtime_config: &RuntimeConfig,
+) {
     if !runtime_config.convert_to_incremental_auto_vacuum {
         return;
     }

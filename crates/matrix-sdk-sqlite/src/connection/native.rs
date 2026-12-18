@@ -50,9 +50,10 @@ impl managed::Manager for Manager {
     async fn create(&self) -> Result<Self::Type, Self::Error> {
         let path = self.database_path.clone();
         let pragmas = self.runtime_config.connection_pragmas();
+        let vfs = self.runtime_config.vfs.clone();
 
         SyncWrapper::new(RUNTIME, move || {
-            let conn = rusqlite::Connection::open(path)?;
+            let conn = super::open_connection(&path, vfs.as_deref())?;
             conn.execute_batch(&pragmas)?;
 
             Ok(conn)

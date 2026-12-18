@@ -69,7 +69,13 @@ mod native;
 #[cfg(target_family = "wasm")]
 mod wasm;
 
-use std::{convert::Infallible, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 #[cfg(not(target_family = "wasm"))]
 pub use deadpool::managed::reexports::*;
@@ -100,6 +106,19 @@ deadpool::managed_reexports!(
 
 /// Type representing a connection to SQLite from the [`Pool`].
 pub type Connection = Object;
+
+/// Open a raw SQLite connection at `path`, optionally selecting a named VFS.
+pub(crate) fn open_connection(
+    path: &Path,
+    vfs: Option<&str>,
+) -> rusqlite::Result<rusqlite::Connection> {
+    match vfs {
+        Some(vfs) => {
+            rusqlite::Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs)
+        }
+        None => rusqlite::Connection::open(path),
+    }
+}
 
 /// Gracefully close the store-owned write connection.
 ///
@@ -306,8 +325,8 @@ pub(crate) async fn reopen_connections(
 
     use crate::utils::SqliteAsyncConnExt as _;
 
-    let connections = build_connections(db_path, pool_config, runtime_config).await?;
-    connections.write_connection.lock().await.apply_runtime_config(runtime_config).await?;
+    let connections = build_connections(db_path, pool_config, runtime_config.clone()).await?;
+    connections.write_connection.lock().await.apply_runtime_config(&runtime_config).await?;
     *guard = Some(connections);
 
     Ok(())
