@@ -24,6 +24,7 @@ use matrix_sdk_ui::sync_service::{State, SyncService};
 use ruma::presence::PresenceState;
 use serde_json::json;
 use stream_assert::{assert_next_matches, assert_pending};
+use tokio::{sync::Notify, time::timeout};
 use wiremock::{Match as _, Mock, MockGuard, MockServer, Request, ResponseTemplate};
 
 use crate::sliding_sync::{
@@ -464,4 +465,78 @@ async fn test_sync_service_offline_mode_restarting() {
 
     assert_next_matches_with_timeout!(states, 2000, State::Running);
     assert_next_matches_with_timeout!(states, 2000, State::Offline);
+}
+
+#[async_test]
+async fn test_sync_service_expired_room_list_session_restarts() {
+    assert_expired_session_restarts("room-list", false).await;
+}
+
+#[async_test]
+async fn test_sync_service_expired_encryption_session_restarts() {
+    assert_expired_session_restarts("encryption", false).await;
+}
+
+#[async_test]
+async fn test_sync_service_offline_mode_expired_session_restarts() {
+    assert_expired_session_restarts("room-list", true).await;
+}
+
+/// Fails the first request of the `expired_conn_id` connection with an expired
+/// session, and asserts the sync service restarts without changing its state.
+async fn assert_expired_session_restarts(expired_conn_id: &'static str, offline_mode: bool) {
+    let mock_server = MatrixMockServer::new().await;
+    let client = mock_server.client_builder().build().await;
+
+    let mut builder = SyncService::builder(client);
+    if offline_mode {
+        builder = builder.with_offline_mode();
+    }
+    let sync_service = builder.build().await.unwrap();
+    let mut states = sync_service.state();
+
+    let expired_requests = Arc::new(Mutex::new(0));
+    let restarted = Arc::new(Notify::new());
+
+    Mock::given(SlidingSyncMatcher)
+        .respond_with({
+            let expired_requests = expired_requests.clone();
+            let restarted = restarted.clone();
+            move |request: &Request| {
+                let partial_request: PartialSlidingSyncRequest = request.body_json().unwrap();
+                let conn_id = partial_request.conn_id.as_deref();
+                assert_matches!(conn_id, Some("room-list" | "encryption"));
+
+                if conn_id == Some(expired_conn_id) {
+                    let mut count = expired_requests.lock().unwrap();
+                    *count += 1;
+
+                    if *count == 1 {
+                        return ResponseTemplate::new(400).set_body_json(json!({
+                            "errcode": "M_UNKNOWN_POS",
+                            "error": "Unknown position",
+                        }));
+                    }
+
+                    // The connection is back after the expired session.
+                    if *count == 2 {
+                        restarted.notify_one();
+                    }
+                }
+
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "pos": "1" }))
+                    .set_delay(Duration::from_millis(50))
+            }
+        })
+        .mount(&mock_server)
+        .await;
+
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+
+    timeout(Duration::from_secs(2), restarted.notified()).await.expect("sync never restarted");
+
+    // The session restarted without ever leaving the running state.
+    assert_pending!(states);
 }

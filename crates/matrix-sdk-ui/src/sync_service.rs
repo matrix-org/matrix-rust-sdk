@@ -322,6 +322,30 @@ impl SyncTaskSupervisor {
                     error!("when awaiting encryption sync: {err:#}");
                 }
 
+                // An expired session is a normal reset, not a connectivity
+                // problem. Both services are already stopped and their sessions
+                // expired, so restart them without touching the state.
+                if report.has_expired() {
+                    // Both child tasks have been awaited, so their reports are
+                    // already queued. Discard them, otherwise the next `recv()`
+                    // would treat the stopped sibling's report as a fresh
+                    // termination. `SyncService::stop()` may have queued a
+                    // `Supervisor` report while we were stopping the children,
+                    // so check for it before restarting.
+                    let mut stop_requested = false;
+
+                    while let Ok(pending) = receiver.try_recv() {
+                        stop_requested |= matches!(pending.origin, TerminationOrigin::Supervisor);
+                    }
+
+                    if stop_requested {
+                        state.set(State::Idle);
+                        break;
+                    }
+
+                    continue;
+                }
+
                 let has_unknown_token = report.has_unknown_token();
 
                 if let Some(error) = report.error {
