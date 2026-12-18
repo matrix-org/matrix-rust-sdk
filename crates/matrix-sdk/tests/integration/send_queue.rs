@@ -4828,7 +4828,7 @@ async fn test_sending_event_still_saves_sync_gap() {
     // The room receives one event from the sync. This is mandatory, otherwise
     // the event will not be inserted in the Event Cache by the Send Queue
     // (because the Event Cache is empty, see the documentation of
-    // `RoomEventCacheInner::test_sending_event_still_saves_sync_gap`).
+    // `RoomEventCache::insert_sent_event_from_send_queue`).
     server
         .mock_sync()
         .ok_and_run(&client, |builder| {

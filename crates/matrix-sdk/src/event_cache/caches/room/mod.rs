@@ -275,7 +275,7 @@ impl RoomEventCache {
     pub(super) async fn handle_joined_room_update(
         &self,
         timeline: Timeline,
-        read_receipts: MaybeReceiptEventContent,
+        read_receipts: &MaybeReceiptEventContent,
         account_data: Vec<Raw<AnyRoomAccountDataEvent>>,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
@@ -296,7 +296,7 @@ impl RoomEventCache {
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
     ) -> Result<()> {
         self.inner
-            .handle_timeline(timeline, MaybeReceiptEventContent::none(), ambiguity_changes, None)
+            .handle_timeline(timeline, &MaybeReceiptEventContent::none(), ambiguity_changes, None)
             .await?;
 
         Ok(())
@@ -419,7 +419,7 @@ impl RoomEventCacheInner {
     async fn handle_timeline(
         &self,
         timeline: Timeline,
-        read_receipts: MaybeReceiptEventContent,
+        read_receipts: &MaybeReceiptEventContent,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
     ) -> Result<()> {
@@ -448,7 +448,7 @@ impl RoomEventCacheInner {
                 .handle_timeline_inner(
                     state,
                     Timeline { limited: false, prev_batch: None, events: vec![event] },
-                    MaybeReceiptEventContent::none(),
+                    &MaybeReceiptEventContent::none(),
                     BTreeMap::new(),
                     None,
                 )
@@ -462,7 +462,7 @@ impl RoomEventCacheInner {
         &self,
         mut state: StateLockWriteGuard<'_, RoomEventCacheState>,
         timeline: Timeline,
-        read_receipts: MaybeReceiptEventContent,
+        read_receipts: &MaybeReceiptEventContent,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
     ) -> Result<()> {
@@ -478,7 +478,7 @@ impl RoomEventCacheInner {
         trace!("adding new events");
 
         let (stored_prev_batch_token, timeline_event_diffs) =
-            state.handle_sync(timeline, &read_receipts).await?;
+            state.handle_sync(timeline, read_receipts).await?;
 
         // Now that all events have been added, we can trigger the
         // `pagination_token_notifier`.
@@ -866,7 +866,7 @@ mod timed_tests {
         room_event_cache
             .handle_joined_room_update(
                 timeline,
-                MaybeReceiptEventContent::none(),
+                &MaybeReceiptEventContent::none(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -945,7 +945,7 @@ mod timed_tests {
         room_event_cache
             .handle_joined_room_update(
                 timeline,
-                MaybeReceiptEventContent::none(),
+                &MaybeReceiptEventContent::none(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -1283,7 +1283,7 @@ mod timed_tests {
         room_event_cache
             .handle_joined_room_update(
                 timeline,
-                MaybeReceiptEventContent::none(),
+                &MaybeReceiptEventContent::none(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -1465,7 +1465,7 @@ mod timed_tests {
                     prev_batch: Some("raclette".to_owned()),
                     events: vec![f.text_msg("hey yo").into_event()],
                 },
-                MaybeReceiptEventContent::none(),
+                &MaybeReceiptEventContent::none(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -1534,7 +1534,7 @@ mod timed_tests {
                     prev_batch: Some("fondue".to_owned()),
                     events: vec![f.text_msg("sup").into_event()],
                 },
-                MaybeReceiptEventContent::none(),
+                &MaybeReceiptEventContent::none(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -1910,7 +1910,7 @@ mod timed_tests {
                     prev_batch: Some("fondue".to_owned()),
                     events: vec![ev3, f.text_msg("sup").event_id(evid4).into_event()],
                 },
-                MaybeReceiptEventContent::none(),
+                &MaybeReceiptEventContent::none(),
                 Default::default(),
                 Default::default(),
                 Default::default(),
@@ -2789,7 +2789,7 @@ mod timed_tests {
         room_event_cache
             .handle_joined_room_update(
                 Default::default(),
-                MaybeReceiptEventContent::none(),
+                &MaybeReceiptEventContent::none(),
                 account_data,
                 Default::default(),
                 Default::default(),
