@@ -688,13 +688,14 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             }
         }
 
-        let in_memory_duplicated_count = in_memory_duplicated_event_ids.len();
-        in_memory_duplicated_event_ids
-            .retain(|(event_id, _)| !send_queue_events.iter().any(|(_, id)| id == event_id));
-        let syncs_send_queue_events =
-            in_memory_duplicated_event_ids.len() != in_memory_duplicated_count;
+        let is_send_queue_event =
+            |event_id: &OwnedEventId| send_queue_events.iter().any(|(_, id)| id == event_id);
+        let sync_has_send_queue_events = in_memory_duplicated_event_ids
+            .iter()
+            .any(|(event_id, _)| is_send_queue_event(event_id));
+        in_memory_duplicated_event_ids.retain(|(event_id, _)| !is_send_queue_event(event_id));
 
-        if all_duplicates && !syncs_send_queue_events && missed_twice.is_empty() {
+        if all_duplicates && !sync_has_send_queue_events && missed_twice.is_empty() {
             // No new events, none of our sent events returned or given up on,
             // and no gap (per the previous check), thus no need to change the
             // room state. We're done!
