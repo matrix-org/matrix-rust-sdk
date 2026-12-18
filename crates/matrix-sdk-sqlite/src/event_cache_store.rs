@@ -139,7 +139,7 @@ impl Encryption {
     }
 
     /// Decode a thread ID (which is an [`EventId`]).
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(test)]
     fn decode_thread_id(&self, encoded_thread_id: &[u8]) -> Result<OwnedEventId> {
         let as_slice = self.decode_value(encoded_thread_id)?;
         let as_str = str::from_utf8(as_slice.as_ref())?;
@@ -368,7 +368,7 @@ impl SqliteEventCacheStore {
     }
 
     /// Returns the pool size status, for testing purposes.
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(test)]
     async fn pool_max_size(&self) -> Option<usize> {
         let guard = self.connections.lock().await;
         guard.as_ref().map(|conns| conns.pool.status().max_size)
@@ -2157,15 +2157,9 @@ fn insert_chunk(
     Ok(())
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        sync::{
-            LazyLock,
-            atomic::{AtomicU32, Ordering::SeqCst},
-        },
-    };
+    use std::path::PathBuf;
 
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
@@ -2178,20 +2172,15 @@ mod tests {
     };
     use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
     use ruma::{EventId, OwnedEventId, event_id, room_id};
-    use tempfile::{TempDir, tempdir};
 
     use super::{SqliteEventCacheStore, keys};
     use crate::{
-        SqliteStoreConfig,
+        SqliteStoreConfig, test_workspace,
         utils::{EncryptableStore, SqliteAsyncConnExt},
     };
 
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
-
     fn new_event_cache_store_workspace() -> PathBuf {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        TMP_DIR.path().join(name)
+        test_workspace::new_dir("event-cache")
     }
 
     async fn get_event_cache_store() -> Result<SqliteEventCacheStore, EventCacheStoreError> {
@@ -2411,13 +2400,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod encrypted_tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::{
         event_cache::store::{EventCacheStore, EventCacheStoreError},
         event_cache_store_integration_tests, event_cache_store_integration_tests_time,
@@ -2428,16 +2412,12 @@ mod encrypted_tests {
         events::{relation::RelationType, room::message::RoomMessageEventContentWithoutRelation},
         room_id, user_id,
     };
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteEventCacheStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn get_event_cache_store() -> Result<SqliteEventCacheStore, EventCacheStoreError> {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("event-cache-enc");
 
         tracing::info!("using event cache store @ {}", tmpdir_path.to_str().unwrap());
 
@@ -2517,25 +2497,16 @@ mod encrypted_tests {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod close_reopen_tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::{event_cache::store::EventCacheStore, linked_chunk::LinkedChunkId};
     use matrix_sdk_test::{TestRoom, async_test};
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteEventCacheStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn new_store() -> SqliteEventCacheStore {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("event-cache-close-reopen");
         SqliteEventCacheStore::open(tmpdir_path, None).await.unwrap()
     }
 
@@ -2544,7 +2515,7 @@ mod close_reopen_tests {
         let store = new_store().await;
 
         // Close should complete quickly without hitting the 5s timeout.
-        let start = std::time::Instant::now();
+        let start = ruma::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();
 
@@ -2687,6 +2658,7 @@ mod close_reopen_tests {
         assert!(result.is_ok(), "write should succeed immediately after reopen");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_close_waits_for_held_read_connection_to_drain() {
         let store = new_store().await;

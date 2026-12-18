@@ -443,6 +443,67 @@ impl Default for RuntimeConfig {
 }
 
 #[cfg(test)]
+pub(crate) mod test_workspace {
+    use std::{
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU32, Ordering::SeqCst},
+    };
+
+    static NUM: AtomicU32 = AtomicU32::new(0);
+
+    #[cfg(not(target_family = "wasm"))]
+    fn root_dir() -> &'static Path {
+        use std::sync::LazyLock;
+        use tempfile::{TempDir, tempdir};
+
+        static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
+        TMP_DIR.path()
+    }
+
+    pub(crate) fn new_dir(prefix: &str) -> PathBuf {
+        let id = NUM.fetch_add(1, SeqCst);
+        named_dir(prefix, &id.to_string())
+    }
+
+    pub(crate) fn named_dir(prefix: &str, name: &str) -> PathBuf {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            root_dir().join(format!("{prefix}-{name}"))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            PathBuf::from(format!("{prefix}/{name}"))
+        }
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(clippy::unused_async))]
+    pub(crate) async fn remove_dir(dir: &Path) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            use sqlite_wasm_rs::vfs::{VfsFilesManager as _, memvfs::MemVfsUtil};
+
+            let Some(prefix) = dir.to_str() else {
+                return;
+            };
+            // SAFETY: WASM tests run single-threaded on the installing thread.
+            let Ok(util) = (unsafe { MemVfsUtil::get() }) else {
+                return;
+            };
+            let Ok(names) = util.names();
+            for name in names {
+                if name == prefix || name.starts_with(&format!("{prefix}/")) {
+                    let _ = util.remove(&name);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::{
         ops::Not,
@@ -453,7 +514,8 @@ mod tests {
 
     use super::{POOL_MINIMUM_SIZE, Secret, SqliteStoreConfig, Synchronous, default_cpu_count};
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_new() {
         let store_config = SqliteStoreConfig::new(Path::new("foo"));
 
@@ -471,7 +533,8 @@ mod tests {
         assert!(store_config.runtime_config.convert_to_incremental_auto_vacuum);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_with_low_memory_config() {
         let store_config = SqliteStoreConfig::with_low_memory_config(Path::new("foo"));
 
@@ -485,7 +548,8 @@ mod tests {
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Full);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_store_config_when_passphrase() {
         let store_config = SqliteStoreConfig::new(Path::new("foo"))
             .passphrase(Some("bar"))
@@ -504,7 +568,8 @@ mod tests {
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Off);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_store_config_when_key() {
         let store_config = SqliteStoreConfig::new(Path::new("foo"))
             .key(Some(&[
@@ -532,14 +597,16 @@ mod tests {
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Extra);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_store_config_path() {
         let store_config = SqliteStoreConfig::new(Path::new("foo")).path(Path::new("bar"));
 
         assert_eq!(store_config.path, PathBuf::from("bar"));
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_pool_size_has_a_minimum() {
         let store_config = SqliteStoreConfig::new(Path::new("foo")).pool_max_size(1);
 

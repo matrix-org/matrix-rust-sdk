@@ -3945,6 +3945,7 @@ dependencies = [
  "deadpool-sync",
  "fs4 1.1.1",
  "glob",
+ "gloo-timers",
  "itertools 0.15.0",
  "matrix-sdk-base",
  "matrix-sdk-common",
@@ -3967,6 +3968,7 @@ dependencies = [
  "tracing",
  "uniffi",
  "vodozemac",
+ "wasm-bindgen-test",
  "web-time",
  "zeroize",
 ]

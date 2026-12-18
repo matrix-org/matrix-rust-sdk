@@ -270,7 +270,7 @@ impl SqliteMediaStore {
     }
 
     /// Returns the pool size status, for testing purposes.
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(test)]
     async fn pool_max_size(&self) -> Option<usize> {
         let guard = self.connections.lock().await;
         guard.as_ref().map(|conns| conns.pool.status().max_size)
@@ -774,16 +774,9 @@ impl MediaStoreInner for SqliteMediaStore {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        sync::{
-            LazyLock,
-            atomic::{AtomicU32, Ordering::SeqCst},
-        },
-        time::Duration,
-    };
+    use std::{path::PathBuf, time::Duration};
 
     use matrix_sdk_base::{
         media::{
@@ -795,17 +788,12 @@ mod tests {
     };
     use matrix_sdk_test::async_test;
     use ruma::{events::room::MediaSource, media::Method, mxc_uri, uint};
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteMediaStore;
-    use crate::{SqliteStoreConfig, utils::SqliteAsyncConnExt};
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::{SqliteStoreConfig, test_workspace, utils::SqliteAsyncConnExt};
 
     fn new_media_store_workspace() -> PathBuf {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        TMP_DIR.path().join(name)
+        test_workspace::new_dir("media")
     }
 
     async fn get_media_store() -> Result<SqliteMediaStore, MediaStoreError> {
@@ -870,7 +858,7 @@ mod tests {
 
         // Since the precision of the timestamp is in seconds, wait so the
         // timestamps differ.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        matrix_sdk_common::sleep::sleep(Duration::from_secs(3)).await;
 
         media_store
             .add_media_content(
@@ -890,7 +878,7 @@ mod tests {
 
         // Since the precision of the timestamp is in seconds, wait so the
         // timestamps differ.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        matrix_sdk_common::sleep::sleep(Duration::from_secs(3)).await;
 
         // Access the file so its last access is more recent.
         let _ = media_store
@@ -908,29 +896,20 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod close_reopen_tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::media::{
         MediaFormat, MediaRequestParameters,
         store::{IgnoreMediaRetentionPolicy, MediaStore},
     };
     use matrix_sdk_test::async_test;
     use ruma::{events::room::MediaSource, mxc_uri};
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteMediaStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn new_store() -> SqliteMediaStore {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("media-close-reopen");
         SqliteMediaStore::open(tmpdir_path, None).await.unwrap()
     }
 
@@ -946,7 +925,7 @@ mod close_reopen_tests {
         let store = new_store().await;
 
         // Close should complete quickly without hitting any timeout.
-        let start = std::time::Instant::now();
+        let start = ruma::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();
 
@@ -1111,6 +1090,7 @@ mod close_reopen_tests {
         assert!(result.is_ok(), "write should succeed immediately after reopen");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_close_waits_for_held_read_connection_to_drain() {
         let store = new_store().await;
@@ -1145,27 +1125,18 @@ mod close_reopen_tests {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod encrypted_tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::{
         media::store::MediaStoreError, media_store_inner_integration_tests,
         media_store_integration_tests, media_store_integration_tests_time,
     };
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteMediaStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn get_media_store() -> Result<SqliteMediaStore, MediaStoreError> {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("media-enc");
 
         tracing::info!("using media store @ {}", tmpdir_path.to_str().unwrap());
 

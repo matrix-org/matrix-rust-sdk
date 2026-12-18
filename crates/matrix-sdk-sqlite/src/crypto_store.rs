@@ -1942,26 +1942,29 @@ impl CryptoStore for SqliteCryptoStore {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests {
-    use std::{path::Path, sync::LazyLock};
+    #[cfg(not(target_family = "wasm"))]
+    use std::path::Path;
 
+    #[cfg(not(target_family = "wasm"))]
     use matrix_sdk_common::deserialized_responses::WithheldCode;
+    #[cfg(not(target_family = "wasm"))]
+    use matrix_sdk_crypto::olm::SenderDataType;
     use matrix_sdk_crypto::{
-        cryptostore_integration_tests, cryptostore_integration_tests_time, olm::SenderDataType,
-        store::CryptoStore,
+        cryptostore_integration_tests, cryptostore_integration_tests_time, store::CryptoStore,
     };
     use matrix_sdk_test::async_test;
+    #[cfg(not(target_family = "wasm"))]
     use ruma::{device_id, room_id, user_id};
     use similar_asserts::assert_eq;
+    #[cfg(not(target_family = "wasm"))]
     use tempfile::{TempDir, tempdir};
-    use tokio::fs;
 
     use super::SqliteCryptoStore;
-    use crate::SqliteStoreConfig;
+    use crate::{SqliteStoreConfig, test_workspace};
 
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-
+    #[cfg(not(target_family = "wasm"))]
     struct TestDb {
         // Needs to be kept alive because the Drop implementation for TempDir
         // deletes the directory.
@@ -1969,6 +1972,7 @@ mod tests {
         database: SqliteCryptoStore,
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn copy_db(data_path: &str) -> TempDir {
         let db_name = super::DATABASE_NAME;
 
@@ -1985,6 +1989,7 @@ mod tests {
         tmpdir
     }
 
+    #[cfg(not(target_family = "wasm"))]
     async fn get_test_db(data_path: &str, passphrase: Option<&str>) -> TestDb {
         let tmpdir = copy_db(data_path);
 
@@ -1998,7 +2003,7 @@ mod tests {
     #[async_test]
     async fn test_pool_size() {
         let store_open_config =
-            SqliteStoreConfig::new(TMP_DIR.path().join("test_pool_size")).pool_max_size(42);
+            SqliteStoreConfig::new(test_workspace::new_dir("crypto-pool-size")).pool_max_size(42);
 
         let store = SqliteCryptoStore::open_with_config(&store_open_config).await.unwrap();
 
@@ -2009,6 +2014,7 @@ mod tests {
 
     /// Test that we didn't regress in our storage layer by loading data from a
     /// pre-filled database, or in other words use a test vector for this.
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_open_test_vector_store() {
         let TestDb { _dir: _, database } = get_test_db("testing/data/storage", None).await;
@@ -2075,6 +2081,7 @@ mod tests {
 
     /// Test that we didn't regress in our storage layer by loading data from a
     /// pre-filled database, or in other words use a test vector for this.
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_open_test_vector_encrypted_store() {
         let TestDb { _dir: _, database } = get_test_db(
@@ -2367,8 +2374,9 @@ mod tests {
         use crate::utils::{EncryptableStore, SqliteAsyncConnExt};
 
         // Create a database with version 16
-        let tmpdir = tempdir().unwrap();
-        let config = SqliteStoreConfig::new(tmpdir.path());
+        let tmpdir = test_workspace::new_dir("crypto-secrets-migration");
+        crate::connection::create_parent_dir(&tmpdir).await.unwrap();
+        let config = SqliteStoreConfig::new(&tmpdir);
         let pool = config.build_pool_of_connections(super::DATABASE_NAME).unwrap();
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
@@ -2417,6 +2425,7 @@ mod tests {
             .unwrap();
 
         // After we open the store, the data will be migrated
+        old_data_store.close().await.unwrap();
         let store = SqliteCryptoStore::open_with_config(&config).await.unwrap();
 
         // and we should be able to read the secrets from the inbox
@@ -2440,8 +2449,9 @@ mod tests {
         use crate::utils::{EncryptableStore, SqliteAsyncConnExt};
 
         // Create a database with version 16
-        let tmpdir = tempdir().unwrap();
-        let config = SqliteStoreConfig::new(tmpdir.path());
+        let tmpdir = test_workspace::new_dir("crypto-secrets-migration");
+        crate::connection::create_parent_dir(&tmpdir).await.unwrap();
+        let config = SqliteStoreConfig::new(&tmpdir);
         let pool = config.build_pool_of_connections(super::DATABASE_NAME).unwrap();
         let conn = pool.get().await.unwrap();
         let version = super::initialize_store(&conn, 0).await.unwrap();
@@ -2576,10 +2586,10 @@ mod tests {
         passphrase: Option<&str>,
         clear_data: bool,
     ) -> SqliteCryptoStore {
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::named_dir("crypto-plain", name);
 
         if clear_data {
-            let _ = fs::remove_dir_all(&tmpdir_path).await;
+            test_workspace::remove_dir(&tmpdir_path).await;
         }
 
         SqliteCryptoStore::open(tmpdir_path.to_str().unwrap(), passphrase)
@@ -2591,28 +2601,23 @@ mod tests {
     cryptostore_integration_tests_time!();
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod encrypted_tests {
-    use std::sync::LazyLock;
-
     use matrix_sdk_crypto::{cryptostore_integration_tests, cryptostore_integration_tests_time};
-    use tempfile::{TempDir, tempdir};
-    use tokio::fs;
 
     use super::SqliteCryptoStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
+    use crate::test_workspace;
 
     async fn get_store(
         name: &str,
         passphrase: Option<&str>,
         clear_data: bool,
     ) -> SqliteCryptoStore {
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::named_dir("crypto-enc", name);
         let pass = passphrase.unwrap_or("default_test_password");
 
         if clear_data {
-            let _ = fs::remove_dir_all(&tmpdir_path).await;
+            test_workspace::remove_dir(&tmpdir_path).await;
         }
 
         SqliteCryptoStore::open(tmpdir_path.to_str().unwrap(), Some(pass))
@@ -2624,20 +2629,16 @@ mod encrypted_tests {
     cryptostore_integration_tests_time!();
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod close_reopen_tests {
-    use std::sync::LazyLock;
-
     use matrix_sdk_crypto::store::CryptoStore;
     use matrix_sdk_test::async_test;
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteCryptoStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
+    use crate::test_workspace;
 
     async fn new_store(name: &str) -> SqliteCryptoStore {
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::named_dir("crypto-close-reopen", name);
         SqliteCryptoStore::open(tmpdir_path, None).await.unwrap()
     }
 
@@ -2646,7 +2647,7 @@ mod close_reopen_tests {
         let store = new_store("close_no_timeout").await;
 
         // Close should complete quickly without hitting the 5s timeout.
-        let start = std::time::Instant::now();
+        let start = ruma::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();
 
@@ -2757,6 +2758,7 @@ mod close_reopen_tests {
         assert!(guard.is_none(), "all connections should be released after close");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_close_waits_for_held_read_connection_to_drain() {
         let store = new_store("held_read_drain").await;

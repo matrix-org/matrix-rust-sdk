@@ -959,25 +959,30 @@ mod unit_tests {
 
     use super::*;
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_can_generate_host_parameters() {
         assert_eq!(host_parameters(1).to_string(), "?");
         assert_eq!(host_parameters(2).to_string(), "?,?");
         assert_eq!(host_parameters(5).to_string(), "?,?,?,?,?");
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     #[should_panic(expected = "Can't generate zero host parameters")]
     fn test_generating_zero_host_parameters_panics() {
         host_parameters(0);
     }
 
-    #[test]
+    #[cfg_attr(not(target_family = "wasm"), test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
     fn test_time_to_timestamp() {
         assert_eq!(time_to_timestamp(SystemTime::UNIX_EPOCH), 0);
         assert_eq!(time_to_timestamp(SystemTime::UNIX_EPOCH + Duration::from_secs(60)), 60);
 
-        // Fallback value on overflow.
+        // Fallback value on overflow (`web_time::SystemTime` cannot represent
+        // timestamps before `UNIX_EPOCH`).
+        #[cfg(not(target_family = "wasm"))]
         assert_eq!(time_to_timestamp(SystemTime::UNIX_EPOCH - Duration::from_secs(60)), 0);
     }
 }
