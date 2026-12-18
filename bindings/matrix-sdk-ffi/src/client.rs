@@ -2487,6 +2487,17 @@ impl Client {
     ///   event that advertised the SFU. If `None`, the homeserver uses its own
     ///   server name.
     ///
+    /// The stable endpoint is used if the homeserver advertises the
+    /// `org.matrix.msc4195.stable` feature, the unstable one otherwise.
+    ///
+    /// When a `slot_id` of `m.call#ROOM` (the unstable MSC4196 format) is
+    /// passed in and the stable endpoint is selected, the slot ID is
+    /// remapped to `m.call#room` (the stable format) on the request.
+    ///
+    /// When a `slot_id` of `m.call#room` (the stable format) is passed in and
+    /// the unstable endpoint is selected, the slot ID is remapped to
+    /// `m.call#ROOM` (the unstable MSC4196 format).
+    ///
     /// Homeservers that don't implement the endpoint respond with an
     /// `M_UNRECOGNIZED` error.
     pub async fn rtc_livekit_get_token(
@@ -2517,6 +2528,17 @@ impl Client {
     /// * `member_id` - The `member.id` property of the `m.rtc.member` event.
     /// * `delay_id` - The ID of the delayed `m.rtc.member` leave event to
     ///   delegate.
+    ///
+    /// The stable endpoint is used if the homeserver advertises the
+    /// `org.matrix.msc4195.stable` feature, the unstable one otherwise.
+    ///
+    /// When a `slot_id` of `m.call#ROOM` (the unstable MSC4196 format) is
+    /// passed in and the stable endpoint is selected, the slot ID is
+    /// remapped to `m.call#room` (the stable format) on the request.
+    ///
+    /// When a `slot_id` of `m.call#room` (the stable format) is passed in and
+    /// the unstable endpoint is selected, the slot ID is remapped to
+    /// `m.call#ROOM` (the unstable MSC4196 format).
     ///
     /// Homeservers that don't implement the endpoint respond with an
     /// `M_UNRECOGNIZED` error.
