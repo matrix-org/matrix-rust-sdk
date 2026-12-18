@@ -31,7 +31,8 @@ use matrix_sdk_base::{
 use matrix_sdk_search::{
     error::IndexError,
     index::{
-        IndexableEvent, RoomIndex, RoomIndexOperation, SearchResult, builder::RoomIndexBuilder,
+        IndexableEvent, RoomIndex, RoomIndexOperation, SearchResult,
+        builder::{RoomIndexBuilder, index_folder_name},
     },
 };
 use ruma::{
@@ -274,7 +275,7 @@ impl SearchIndexGuard<'_> {
             || match self.search_index_store_kind {
                 SearchIndexStoreKind::UnencryptedDirectory(path)
                 | SearchIndexStoreKind::EncryptedDirectory(path, _) => {
-                    path.join(room_id.as_str()).exists()
+                    path.join(index_folder_name(room_id)).exists()
                 }
                 SearchIndexStoreKind::InMemory => false,
             }
@@ -662,6 +663,7 @@ async fn parse_timeline_event(
 
 #[cfg(test)]
 mod tests {
+    use matrix_sdk_search::index::builder::index_folder_name;
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
     use ruma::{
         event_id, events::room::message::RoomMessageEventContentWithoutRelation, room_id, user_id,
@@ -733,7 +735,7 @@ mod tests {
         // … and so does an empty batch of operations: none creates an index.
         guard.bulk_execute(Vec::new(), room_id).unwrap();
 
-        assert!(!dir.path().join(room_id.as_str()).exists());
+        assert!(!dir.path().join(index_folder_name(room_id)).exists());
     }
 
     #[cfg(feature = "experimental-search")]
@@ -767,7 +769,7 @@ mod tests {
             .await;
 
         // Let the indexer open the room index.
-        let room_index = dir.path().join(room_id.as_str());
+        let room_index = dir.path().join(index_folder_name(room_id));
         for _ in 0..50 {
             if room_index.exists() {
                 break;
