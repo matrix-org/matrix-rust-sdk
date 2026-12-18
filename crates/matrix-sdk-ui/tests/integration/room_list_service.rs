@@ -3002,12 +3002,13 @@ async fn test_sync_indicator() -> Result<(), Error> {
 
         // Request 3.
         {
-            // The syncing state is `Running` again. The `SyncIndicator` must
-            // be `Hide`.
+            // The syncing state is `Running` again: it doesn't change, so the
+            // `SyncIndicator` stays `Hide` and nothing is emitted. The sync
+            // then fails: the `SyncIndicator` must be `Show`.
             assert_next_sync_indicator!(
                 sync_indicator,
-                SyncIndicator::Hide,
-                under DELAY_BEFORE_HIDING + request_margin,
+                SyncIndicator::Show,
+                under request_delay + DELAY_BEFORE_SHOWING + request_margin,
             );
         }
 

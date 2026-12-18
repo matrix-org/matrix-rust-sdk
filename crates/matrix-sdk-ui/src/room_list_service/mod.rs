@@ -328,7 +328,7 @@ impl RoomListService {
 
                 // Calculate the next state, and run the associated actions.
                 let next_state = self.state_machine.next(&self.sliding_sync).await?;
-                self.syncing_state.set(next_state.clone());
+                self.syncing_state.set_if_not_eq(next_state.clone());
 
                 // Do the sync.
                 match sync.next().await {
