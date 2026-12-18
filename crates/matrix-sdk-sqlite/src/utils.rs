@@ -22,8 +22,8 @@ use std::{
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use deadpool_sync::InteractError;
 use itertools::Itertools;
+use matrix_sdk_common::SendOutsideWasm;
 use matrix_sdk_store_encryption::{EncryptableValue, StoreCipher};
 use ruma::{OwnedEventId, OwnedRoomId, serde::Raw, time::SystemTime};
 use rusqlite::{
@@ -36,7 +36,7 @@ use zeroize::Zeroize;
 
 use crate::{
     OpenStoreError, RuntimeConfig, Secret,
-    connection::Connection as SqliteAsyncConn,
+    connection::{Connection as SqliteAsyncConn, map_interact_err},
     error::{Error, Result},
 };
 
@@ -69,65 +69,70 @@ impl rusqlite::ToSql for Key {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 pub(crate) trait SqliteAsyncConnExt {
     async fn execute<P>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
     ) -> rusqlite::Result<usize>
     where
-        P: Params + Send + 'static;
+        P: Params + SendOutsideWasm + 'static;
 
-    async fn execute_batch(&self, sql: impl AsRef<str> + Send + 'static) -> rusqlite::Result<()>;
+    async fn execute_batch(
+        &self,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
+    ) -> rusqlite::Result<()>;
 
     async fn prepare<T, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         f: F,
     ) -> rusqlite::Result<T>
     where
-        T: Send + 'static,
-        F: FnOnce(Statement<'_>) -> rusqlite::Result<T> + Send + 'static;
+        T: SendOutsideWasm + 'static,
+        F: FnOnce(Statement<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static;
 
     async fn query_row<T, P, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
         f: F,
     ) -> rusqlite::Result<T>
     where
-        T: Send + 'static,
-        P: Params + Send + 'static,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static;
+        T: SendOutsideWasm + 'static,
+        P: Params + SendOutsideWasm + 'static,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static;
 
     async fn query_one<T, P, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
         f: F,
     ) -> rusqlite::Result<T>
     where
-        T: Send + 'static,
-        P: Params + Send + 'static,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static;
+        T: SendOutsideWasm + 'static,
+        P: Params + SendOutsideWasm + 'static,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static;
 
+    #[cfg_attr(not(feature = "crypto-store"), allow(dead_code))]
     async fn query_many<T, P, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
         f: F,
     ) -> rusqlite::Result<Vec<T>>
     where
-        T: Send + 'static,
-        P: Params + Send + 'static,
-        F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static;
+        T: SendOutsideWasm + 'static,
+        P: Params + SendOutsideWasm + 'static,
+        F: FnMut(&Row<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static;
 
     async fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
     where
-        T: Send + 'static,
-        E: From<rusqlite::Error> + Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static;
+        T: SendOutsideWasm + 'static,
+        E: From<rusqlite::Error> + SendOutsideWasm + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, E> + SendOutsideWasm + 'static;
 
     /// Like `deadpool::managed::Object::with_transaction`, but starts the
     /// transaction in immediate (write) mode from the beginning, precluding
@@ -135,9 +140,9 @@ pub(crate) trait SqliteAsyncConnExt {
     /// may involve both reads and writes, and start with a read.
     async fn with_immediate_transaction<T, E, F>(&self, f: F) -> Result<T, E>
     where
-        T: Send + 'static,
-        E: From<rusqlite::Error> + Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static;
+        T: SendOutsideWasm + 'static,
+        E: From<rusqlite::Error> + SendOutsideWasm + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, E> + SendOutsideWasm + 'static;
 
     /// Chunk a large query over some keys.
     ///
@@ -152,8 +157,10 @@ pub(crate) trait SqliteAsyncConnExt {
         do_query: Query,
     ) -> Result<Vec<Res>>
     where
-        Res: Send + 'static,
-        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>> + Send + 'static;
+        Res: SendOutsideWasm + 'static,
+        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>>
+            + SendOutsideWasm
+            + 'static;
 
     /// Apply the database-wide part of the [`RuntimeConfig`]; the
     /// per-connection pragmas are applied by [`crate::connection::Manager`].
@@ -348,22 +355,26 @@ fn is_busy_error(error: &rusqlite::Error) -> bool {
     )
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 impl SqliteAsyncConnExt for SqliteAsyncConn {
     async fn execute<P>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
     ) -> rusqlite::Result<usize>
     where
-        P: Params + Send + 'static,
+        P: Params + SendOutsideWasm + 'static,
     {
         self.interact(move |conn| conn.execute(sql.as_ref(), params))
             .await
             .map_err(map_interact_err)?
     }
 
-    async fn execute_batch(&self, sql: impl AsRef<str> + Send + 'static) -> rusqlite::Result<()> {
+    async fn execute_batch(
+        &self,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
+    ) -> rusqlite::Result<()> {
         self.interact(move |conn| conn.execute_batch(sql.as_ref()))
             .await
             .map_err(map_interact_err)?
@@ -371,26 +382,26 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
 
     async fn prepare<T, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         f: F,
     ) -> rusqlite::Result<T>
     where
-        T: Send + 'static,
-        F: FnOnce(Statement<'_>) -> rusqlite::Result<T> + Send + 'static,
+        T: SendOutsideWasm + 'static,
+        F: FnOnce(Statement<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static,
     {
         self.interact(move |conn| f(conn.prepare(sql.as_ref())?)).await.map_err(map_interact_err)?
     }
 
     async fn query_row<T, P, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
         f: F,
     ) -> rusqlite::Result<T>
     where
-        T: Send + 'static,
-        P: Params + Send + 'static,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+        T: SendOutsideWasm + 'static,
+        P: Params + SendOutsideWasm + 'static,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static,
     {
         self.interact(move |conn| conn.query_row(sql.as_ref(), params, f))
             .await
@@ -399,30 +410,31 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
 
     async fn query_one<T, P, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
         f: F,
     ) -> rusqlite::Result<T>
     where
-        T: Send + 'static,
-        P: Params + Send + 'static,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+        T: SendOutsideWasm + 'static,
+        P: Params + SendOutsideWasm + 'static,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static,
     {
         self.interact(move |conn| conn.query_one(sql.as_ref(), params, f))
             .await
             .map_err(map_interact_err)?
     }
 
+    #[cfg_attr(not(feature = "crypto-store"), allow(dead_code))]
     async fn query_many<T, P, F>(
         &self,
-        sql: impl AsRef<str> + Send + 'static,
+        sql: impl AsRef<str> + SendOutsideWasm + 'static,
         params: P,
         f: F,
     ) -> rusqlite::Result<Vec<T>>
     where
-        T: Send + 'static,
-        P: Params + Send + 'static,
-        F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+        T: SendOutsideWasm + 'static,
+        P: Params + SendOutsideWasm + 'static,
+        F: FnMut(&Row<'_>) -> rusqlite::Result<T> + SendOutsideWasm + 'static,
     {
         self.interact(move |conn| {
             let mut stmt = conn.prepare(sql.as_ref())?;
@@ -434,9 +446,9 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
 
     async fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
     where
-        T: Send + 'static,
-        E: From<rusqlite::Error> + Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
+        T: SendOutsideWasm + 'static,
+        E: From<rusqlite::Error> + SendOutsideWasm + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, E> + SendOutsideWasm + 'static,
     {
         self.interact(move |conn| {
             let txn = conn.transaction()?;
@@ -451,9 +463,9 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
 
     async fn with_immediate_transaction<T, E, F>(&self, f: F) -> Result<T, E>
     where
-        T: Send + 'static,
-        E: From<rusqlite::Error> + Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
+        T: SendOutsideWasm + 'static,
+        E: From<rusqlite::Error> + SendOutsideWasm + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, E> + SendOutsideWasm + 'static,
     {
         self.interact(move |conn| -> Result<T, E> {
             // Start the transaction in IMMEDIATE mode since all updates may
@@ -489,28 +501,15 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
         do_query: Query,
     ) -> Result<Vec<Res>>
     where
-        Res: Send + 'static,
-        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>> + Send + 'static,
+        Res: SendOutsideWasm + 'static,
+        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>>
+            + SendOutsideWasm
+            + 'static,
     {
         self.with_transaction(move |txn| {
             txn.chunk_large_query_over(keys_to_chunk, result_capacity, do_query)
         })
         .await
-    }
-}
-
-/// Map an [`InteractError`] into a [`rusqlite::Error`].
-///
-/// An [`InteractError::Panic`] will panic. An [`InteractError::Cancelled`] will
-/// generate a [`rusqlite::Error::SqliteFailure`] with the
-/// [`rusqlite::ffi::SQLITE_ABORT`] code.
-pub(super) fn map_interact_err(error: InteractError) -> rusqlite::Error {
-    match error {
-        InteractError::Panic(p) => panic!("{p:?}"),
-        InteractError::Cancelled => rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
-            None,
-        ),
     }
 }
 
@@ -523,8 +522,10 @@ pub(crate) trait SqliteTransactionExt {
         do_query: Query,
     ) -> Result<Vec<Res>>
     where
-        Res: Send + 'static,
-        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>> + Send + 'static;
+        Res: SendOutsideWasm + 'static,
+        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>>
+            + SendOutsideWasm
+            + 'static;
 }
 
 /// Represent the new chunk prepared by
@@ -565,8 +566,10 @@ impl SqliteTransactionExt for Transaction<'_> {
         do_query: Query,
     ) -> Result<Vec<Res>>
     where
-        Res: Send + 'static,
-        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>> + Send + 'static,
+        Res: SendOutsideWasm + 'static,
+        Query: Fn(&Transaction<'_>, ChunkFromLargeQuery<Key>) -> Result<Vec<Res>>
+            + SendOutsideWasm
+            + 'static,
     {
         // Divide by 2 to allow space for more static parameters (not part of
         // `keys_to_chunk`).
@@ -617,7 +620,7 @@ pub(crate) trait SqliteKeyValueStoreConnExt {
     fn set_kv(&self, key: &str, value: &[u8]) -> rusqlite::Result<()>;
 
     /// Store the given value for the given key by serializing it.
-    fn set_serialized_kv<T: Serialize + Send>(&self, key: &str, value: T) -> Result<()> {
+    fn set_serialized_kv<T: Serialize + SendOutsideWasm>(&self, key: &str, value: T) -> Result<()> {
         let serialized_value = rmp_serde::to_vec_named(&value)?;
         self.set_kv(key, &serialized_value)?;
 
@@ -625,6 +628,7 @@ pub(crate) trait SqliteKeyValueStoreConnExt {
     }
 
     /// Removes the current key and value if exists.
+    #[cfg_attr(not(feature = "crypto-store"), allow(dead_code))]
     fn clear_kv(&self, key: &str) -> rusqlite::Result<()>;
 
     /// Set the version of the database.
@@ -659,7 +663,8 @@ impl SqliteKeyValueStoreConnExt for rusqlite::Connection {
 ///     "value" BLOB NOT NULL
 /// );
 /// ```
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 pub(crate) trait SqliteKeyValueStoreAsyncConnExt: SqliteAsyncConnExt {
     /// Whether the `kv` table exists in this database.
     async fn kv_table_exists(&self) -> rusqlite::Result<bool> {
@@ -692,13 +697,14 @@ pub(crate) trait SqliteKeyValueStoreAsyncConnExt: SqliteAsyncConnExt {
     async fn set_kv(&self, key: &str, value: Vec<u8>) -> rusqlite::Result<()>;
 
     /// Store the given value for the given key by serializing it.
-    async fn set_serialized_kv<T: Serialize + Send + 'static>(
+    async fn set_serialized_kv<T: Serialize + SendOutsideWasm + 'static>(
         &self,
         key: &str,
         value: T,
     ) -> Result<()>;
 
     /// Clears the given value for the given key.
+    #[cfg_attr(not(feature = "crypto-store"), allow(dead_code))]
     async fn clear_kv(&self, key: &str) -> rusqlite::Result<()>;
 
     /// Get the version of the database.
@@ -807,7 +813,8 @@ pub(crate) trait SqliteKeyValueStoreAsyncConnExt: SqliteAsyncConnExt {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 impl SqliteKeyValueStoreAsyncConnExt for SqliteAsyncConn {
     async fn set_kv(&self, key: &str, value: Vec<u8>) -> rusqlite::Result<()> {
         let key = key.to_owned();
@@ -816,7 +823,7 @@ impl SqliteKeyValueStoreAsyncConnExt for SqliteAsyncConn {
         Ok(())
     }
 
-    async fn set_serialized_kv<T: Serialize + Send + 'static>(
+    async fn set_serialized_kv<T: Serialize + SendOutsideWasm + 'static>(
         &self,
         key: &str,
         value: T,

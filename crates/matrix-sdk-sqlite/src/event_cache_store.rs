@@ -44,10 +44,7 @@ use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, events::relation::RelationType,
 };
 use rusqlite::{OptionalExtension, ToSql, Transaction, params, params_from_iter};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, error, instrument, trace};
 
 use crate::{
@@ -142,7 +139,7 @@ impl Encryption {
     }
 
     /// Decode a thread ID (which is an [`EventId`]).
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     fn decode_thread_id(&self, encoded_thread_id: &[u8]) -> Result<OwnedEventId> {
         let as_slice = self.decode_value(encoded_thread_id)?;
         let as_str = str::from_utf8(as_slice.as_ref())?;
@@ -219,7 +216,7 @@ impl SqliteEventCacheStore {
 
         let _timer = timer!("open_with_config");
 
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        connection::create_parent_dir(&config.path).await?;
 
         let db_path = config.path.join(DATABASE_NAME);
         let pool_config = config.pool_config();
@@ -371,7 +368,7 @@ impl SqliteEventCacheStore {
     }
 
     /// Returns the pool size status, for testing purposes.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     async fn pool_max_size(&self) -> Option<usize> {
         let guard = self.connections.lock().await;
         guard.as_ref().map(|conns| conns.pool.status().max_size)
@@ -732,7 +729,8 @@ async fn run_migrations(conn: &SqliteAsyncConn, version: u8) -> Result<()> {
     Ok(())
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 impl EventCacheStore for SqliteEventCacheStore {
     type Error = Error;
 
@@ -2159,7 +2157,7 @@ fn insert_chunk(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::{
         path::PathBuf,
@@ -2413,7 +2411,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod encrypted_tests {
     use std::sync::{
         LazyLock,
@@ -2519,7 +2517,7 @@ mod encrypted_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod close_reopen_tests {
     use std::sync::{
         LazyLock,

@@ -1673,19 +1673,19 @@ macro_rules! cryptostore_integration_tests_time {
                 assert!(acquired55.is_none()); // not acquired
 
                 // Ok you can take another nap then.
-                sleep(Duration::from_millis(250)).await;
+                sleep(Duration::from_millis(260)).await;
 
                 // At some point, we do get the lock.
                 let acquired6 = store.try_take_leased_lock(0, "key", "bob").await.unwrap();
                 assert_eq!(acquired6, Some(2)); // new lock generation!
 
-                sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(5)).await;
 
                 // The other gets it almost immediately too.
                 let acquired7 = store.try_take_leased_lock(0, "key", "alice").await.unwrap();
                 assert_eq!(acquired7, Some(3)); // new lock generation!
 
-                sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(5)).await;
 
                 // But when we take a longer lease…
                 let acquired8 = store.try_take_leased_lock(300, "key", "bob").await.unwrap();

@@ -35,15 +35,13 @@ use std::{
 use deadpool::managed::PoolConfig;
 use tracing::{error, info, warn};
 
+use super::INCREMENTAL_AUTO_VACUUM;
 use crate::{
     RuntimeConfig,
     connection::{self, Pool, SqliteConnections},
     error::{Error, Result},
     utils::SqliteAsyncConnExt as _,
 };
-
-/// The value of `PRAGMA auto_vacuum` for `INCREMENTAL`.
-pub(crate) const INCREMENTAL_AUTO_VACUUM: u8 = 2;
 
 /// Suffix of the file the compacted copy of a database is written to.
 const COMPACTED_COPY_SUFFIX: &str = "-vacuum";

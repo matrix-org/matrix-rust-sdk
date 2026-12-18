@@ -64,19 +64,31 @@
 //! [spawn_blocking]: https://github.com/deadpool-rs/deadpool/blob/d6f7d58756f0cc7bdd1f3d54d820c1332d67e4d5/crates/deadpool-sync/src/lib.rs#L113-L131
 //! [WAL]: https://www.sqlite.org/wal.html
 
+#[cfg(not(target_family = "wasm"))]
+mod native;
+#[cfg(target_family = "wasm")]
+mod wasm;
+
 use std::{convert::Infallible, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
+#[cfg(not(target_family = "wasm"))]
 pub use deadpool::managed::reexports::*;
-use deadpool::managed::{self, Metrics, PoolConfig, RecycleError};
-use deadpool_sync::SyncWrapper;
-use tokio::{
-    runtime::Handle,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use deadpool::managed::{self, PoolConfig};
+use matrix_sdk_common::sleep::sleep;
+use ruma::time::Instant;
+#[cfg(not(target_family = "wasm"))]
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{info, warn};
 
-/// The default runtime used by `matrix-sdk-sqlite` for `deadpool`.
-pub const RUNTIME: Runtime = Runtime::Tokio1;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use self::native::{
+    Manager, build_pool, create_parent_dir, drop_connection, map_interact_err,
+};
+#[cfg(target_family = "wasm")]
+pub(crate) use self::wasm::{
+    Manager, build_pool, create_parent_dir, drop_connection, map_interact_err,
+};
 
 deadpool::managed_reexports!(
     "matrix-sdk-sqlite",
@@ -89,54 +101,6 @@ deadpool::managed_reexports!(
 /// Type representing a connection to SQLite from the [`Pool`].
 pub type Connection = Object;
 
-/// [`Manager`][managed::Manager] for creating and recycling SQLite
-/// [`Connection`]s.
-#[derive(Debug)]
-pub struct Manager {
-    pub(crate) database_path: PathBuf,
-    runtime_config: crate::RuntimeConfig,
-}
-
-impl Manager {
-    /// Creates a new [`Manager`] for a database.
-    #[must_use]
-    pub(crate) fn new(database_path: PathBuf, runtime_config: crate::RuntimeConfig) -> Self {
-        Self { database_path, runtime_config }
-    }
-}
-
-impl managed::Manager for Manager {
-    type Type = SyncWrapper<rusqlite::Connection>;
-    type Error = rusqlite::Error;
-
-    async fn create(&self) -> Result<Self::Type, Self::Error> {
-        let path = self.database_path.clone();
-        let pragmas = self.runtime_config.connection_pragmas();
-
-        SyncWrapper::new(RUNTIME, move || {
-            let conn = rusqlite::Connection::open(path)?;
-            conn.execute_batch(&pragmas)?;
-
-            Ok(conn)
-        })
-        .await
-    }
-
-    async fn recycle(
-        &self,
-        conn: &mut Self::Type,
-        _: &Metrics,
-    ) -> managed::RecycleResult<Self::Error> {
-        if conn.is_mutex_poisoned() {
-            return Err(RecycleError::Message(
-                "Mutex is poisoned. Connection is considered unusable.".into(),
-            ));
-        }
-
-        Ok(())
-    }
-}
-
 /// Gracefully close the store-owned write connection.
 ///
 /// Callers are expected to remove the enclosing [`SqliteConnectionsInner`] from
@@ -146,7 +110,7 @@ impl managed::Manager for Manager {
 /// 1. Waits for any in-flight write to complete by acquiring the lock.
 /// 2. Runs a WAL checkpoint (TRUNCATE) to flush pending data to the main
 ///    database file and release WAL locks.
-/// 3. Drops the store-owned `Arc` on a blocking thread.
+/// 3. Drops the store-owned `Arc` (on a blocking thread on non-WASM targets).
 ///
 /// This is still best effort: if another cloned `Arc` or an
 /// `OwnedMutexGuard<Connection>` is still alive elsewhere, the underlying
@@ -174,8 +138,7 @@ pub(crate) async fn close_locked_connection(
 
     drop(guard);
 
-    // Drop the store-owned Arc on a blocking thread.
-    let _ = tokio::task::spawn_blocking(move || drop(write_connection)).await;
+    drop_connection(write_connection).await;
 }
 
 /// Live database connections held by each SQLite store.
@@ -198,9 +161,9 @@ pub(crate) struct SqliteConnectionsInner {
 /// It derefs to `Mutex<Option<SqliteConnectionsInner>>`, where `Some` means the
 /// store is active and `None` means it is closed.
 ///
-/// On top of that, it makes sure the connections are dropped within the context
-/// of a Tokio runtime. Dropping a [`deadpool_sync::SyncWrapper`] (i.e. a
-/// [`Connection`], or a [`Pool`] holding idle ones) calls
+/// On non-WASM targets, it also makes sure the connections are dropped within
+/// the context of a Tokio runtime. Dropping a [`deadpool_sync::SyncWrapper`]
+/// (i.e. a [`Connection`], or a [`Pool`] holding idle ones) calls
 /// `tokio::task::spawn_blocking`, which panics when called from a thread that
 /// isn't running inside a Tokio runtime. This can happen when the last owner of
 /// the store is dropped from a foreign thread, e.g. by the FFI bindings.
@@ -209,17 +172,22 @@ pub(crate) struct SqliteConnectionsInner {
 /// created is captured, and entered when the connections are dropped.
 pub(crate) struct SqliteConnections {
     inner: Mutex<Option<SqliteConnectionsInner>>,
+    #[cfg(not(target_family = "wasm"))]
     runtime: Handle,
 }
 
 impl SqliteConnections {
     /// Create a new wrapper for an active store.
     ///
-    /// This must be called from within a Tokio runtime for the connections to
-    /// be safely dropped from any thread later on.
+    /// On non-WASM targets, this must be called from within a Tokio runtime for
+    /// the connections to be safely dropped from any thread later on.
     #[allow(clippy::unused_async)]
     pub async fn new(connections: SqliteConnectionsInner) -> Self {
-        Self { inner: Mutex::new(Some(connections)), runtime: Handle::current() }
+        Self {
+            inner: Mutex::new(Some(connections)),
+            #[cfg(not(target_family = "wasm"))]
+            runtime: Handle::current(),
+        }
     }
 }
 
@@ -238,8 +206,10 @@ impl Drop for SqliteConnections {
             return;
         };
 
-        // Enter the runtime, so the `SyncWrapper`s can be dropped on a blocking
-        // task of this runtime, whatever the current thread is.
+        // Enter the runtime on non-WASM targets, so the `SyncWrapper`s can be
+        // dropped on a blocking task of this runtime, whatever the current
+        // thread is.
+        #[cfg(not(target_family = "wasm"))]
         let _guard = self.runtime.enter();
 
         drop(connections);
@@ -276,7 +246,7 @@ pub(crate) async fn close_connections(connections: &SqliteConnections, label: &s
     );
 
     // Close the write connection: wait for any in-flight write to finish, run a
-    // WAL checkpoint, then drop on a blocking thread.
+    // WAL checkpoint, then drop.
     close_connection(write_connection).await;
 
     let status = pool.status();
@@ -301,9 +271,9 @@ pub(crate) const POOL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Returns `false` if some connections are still alive after `timeout`.
 pub(crate) async fn wait_for_pool_to_drain(pool: &Pool, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     while pool.status().size > 0 {
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let status = pool.status();
             warn!(
                 size = status.size,
@@ -313,7 +283,7 @@ pub(crate) async fn wait_for_pool_to_drain(pool: &Pool, timeout: Duration) -> bo
             );
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
     }
 
     true
@@ -354,20 +324,18 @@ pub(crate) async fn build_connections(
     runtime_config: crate::RuntimeConfig,
 ) -> crate::error::Result<SqliteConnectionsInner> {
     // Rebuild the pool (connections are created lazily on first get()).
-    let pool = Pool::builder(Manager::new(db_path, runtime_config))
-        .config(pool_config)
-        .runtime(RUNTIME)
-        .build()
-        .map_err(|e| crate::error::Error::InvalidData {
+    let pool = build_pool(db_path, pool_config, runtime_config).map_err(|e| {
+        crate::error::Error::InvalidData {
             details: format!("Failed to rebuild connection pool: {e}"),
-        })?;
+        }
+    })?;
 
     let write_conn = pool.get().await?;
 
     Ok(SqliteConnectionsInner { pool, write_connection: Arc::new(Mutex::new(write_conn)) })
 }
 
-#[cfg(all(test, feature = "state-store"))]
+#[cfg(all(test, not(target_family = "wasm"), feature = "state-store"))]
 mod tests {
     use std::thread;
 

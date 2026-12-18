@@ -37,10 +37,7 @@ use matrix_sdk_base::{
 use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, time::SystemTime};
 use rusqlite::{OptionalExtension, params_from_iter};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, instrument};
 
 use crate::{
@@ -127,7 +124,7 @@ impl SqliteMediaStore {
 
         let _timer = timer!("open_with_config");
 
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        connection::create_parent_dir(&config.path).await?;
 
         let db_path = config.path.join(DATABASE_NAME);
         let pool_config = config.pool_config();
@@ -273,7 +270,7 @@ impl SqliteMediaStore {
     }
 
     /// Returns the pool size status, for testing purposes.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     async fn pool_max_size(&self) -> Option<usize> {
         let guard = self.connections.lock().await;
         guard.as_ref().map(|conns| conns.pool.status().max_size)
@@ -312,7 +309,8 @@ async fn run_migrations(conn: &SqliteAsyncConn, version: u8) -> Result<()> {
     Ok(())
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 impl MediaStore for SqliteMediaStore {
     type Error = Error;
 
@@ -776,7 +774,7 @@ impl MediaStoreInner for SqliteMediaStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::{
         path::PathBuf,
@@ -910,7 +908,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod close_reopen_tests {
     use std::sync::{
         LazyLock,
@@ -1147,7 +1145,7 @@ mod close_reopen_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod encrypted_tests {
     use std::sync::{
         LazyLock,

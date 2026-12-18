@@ -121,6 +121,18 @@ impl fmt::Debug for SqliteStoreConfig {
 /// connection for read operations.
 const POOL_MINIMUM_SIZE: usize = 2;
 
+/// Return the default CPU count used to size the connection pool.
+fn default_cpu_count() -> usize {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        num_cpus::get_physical()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        1
+    }
+}
+
 impl SqliteStoreConfig {
     /// Create a new [`SqliteStoreConfig`] with a path representing the
     /// directory containing the store database.
@@ -130,7 +142,7 @@ impl SqliteStoreConfig {
     {
         Self {
             path: path.as_ref().to_path_buf(),
-            pool_config: PoolConfig::new(max(POOL_MINIMUM_SIZE, num_cpus::get_physical() * 4)),
+            pool_config: PoolConfig::new(max(POOL_MINIMUM_SIZE, default_cpu_count() * 4)),
             runtime_config: RuntimeConfig::default(),
             secret: None,
         }
@@ -151,7 +163,7 @@ impl SqliteStoreConfig {
     {
         Self::new(path)
             // Maximum one connection per physical thread.
-            .pool_max_size(num_cpus::get_physical())
+            .pool_max_size(default_cpu_count())
             // Cache size is 500Kib.
             .cache_size(500_000)
             // Journal size limit is 2Mib.
@@ -329,13 +341,7 @@ impl SqliteStoreConfig {
         database_name: &str,
     ) -> Result<connection::Pool, connection::CreatePoolError> {
         let path = self.path.join(database_name);
-        let manager = connection::Manager::new(path, self.runtime_config);
-
-        connection::Pool::builder(manager)
-            .config(self.pool_config)
-            .runtime(connection::RUNTIME)
-            .build()
-            .map_err(connection::CreatePoolError::Build)
+        connection::build_pool(path, self.pool_config, self.runtime_config)
     }
 }
 
@@ -445,13 +451,16 @@ mod tests {
 
     use zeroize::Zeroizing;
 
-    use super::{POOL_MINIMUM_SIZE, Secret, SqliteStoreConfig, Synchronous};
+    use super::{POOL_MINIMUM_SIZE, Secret, SqliteStoreConfig, Synchronous, default_cpu_count};
 
     #[test]
     fn test_new() {
         let store_config = SqliteStoreConfig::new(Path::new("foo"));
 
-        assert_eq!(store_config.pool_config.max_size, num_cpus::get_physical() * 4);
+        assert_eq!(
+            store_config.pool_config.max_size,
+            std::cmp::max(POOL_MINIMUM_SIZE, default_cpu_count() * 4)
+        );
         assert!(store_config.runtime_config.optimize);
         assert_eq!(store_config.runtime_config.cache_size, 2_000_000);
         assert_eq!(store_config.runtime_config.journal_size_limit, 10_000_000);
@@ -466,7 +475,10 @@ mod tests {
     fn test_with_low_memory_config() {
         let store_config = SqliteStoreConfig::with_low_memory_config(Path::new("foo"));
 
-        assert_eq!(store_config.pool_config.max_size, num_cpus::get_physical());
+        assert_eq!(
+            store_config.pool_config.max_size,
+            std::cmp::max(POOL_MINIMUM_SIZE, default_cpu_count())
+        );
         assert!(store_config.runtime_config.optimize);
         assert_eq!(store_config.runtime_config.cache_size, 500_000);
         assert_eq!(store_config.runtime_config.journal_size_limit, 2_000_000);

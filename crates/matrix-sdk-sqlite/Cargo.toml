@@ -7,6 +7,11 @@ description = "Sqlite storage backend for matrix-sdk"
 license = "Apache-2.0"
 rust-version.workspace = true
 
+[package.metadata.cargo-machete]
+# sqlite-wasm-rs: enables the wasm-bindgen host callbacks via the `js` feature.
+# web-time: enables serde support on `ruma::time::SystemTime` for wasm32.
+ignored = ["sqlite-wasm-rs", "web-time"]
+
 [package.metadata.docs.rs]
 rustdoc-args = ["--generate-link-to-definition"]
 
@@ -15,8 +20,15 @@ default = ["state-store", "event-cache-store", "media-store"]
 testing = ["matrix-sdk-crypto?/testing"]
 
 bundled = ["rusqlite/bundled"]
-crypto-store = ["dep:matrix-sdk-common", "dep:matrix-sdk-crypto"]
+crypto-store = ["dep:matrix-sdk-crypto"]
 event-cache-store = ["dep:matrix-sdk-base"]
+js = [
+    "matrix-sdk-common/js",
+    "matrix-sdk-base?/js",
+    "matrix-sdk-crypto?/js",
+    "matrix-sdk-store-encryption/js",
+    "sqlite-wasm-rs/wasm-bindgen",
+]
 media-store = ["dep:matrix-sdk-base"]
 state-store = ["dep:matrix-sdk-base"]
 uniffi = ["dep:uniffi"]
@@ -32,15 +44,12 @@ experimental-push-secrets = [
 as_variant.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
-deadpool-sync = { version = "0.2.0", default-features = false }
-fs4 = { version = "1.1.1", default-features = false }
+deadpool = { version = "0.13.1", default-features = false, features = ["managed"] }
 itertools.workspace = true
 matrix-sdk-base = { workspace = true, optional = true }
 matrix-sdk-crypto = { workspace = true, optional = true }
-matrix-sdk-common = { workspace = true, optional = true }
+matrix-sdk-common.workspace = true
 matrix-sdk-store-encryption.workspace = true
-num_cpus = { version = "1.17.0", default-features = false }
 rmp-serde.workspace = true
 ruma.workspace = true
 rusqlite = { version = "0.43.0", default-features = false, features = ["limits", "fallible_uint", "cache"] }
@@ -48,21 +57,35 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = { version = "0.1.20", default-features = false }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "rt"] }
+tokio.workspace = true
 tracing.workspace = true
 uniffi = { workspace = true, optional = true }
 vodozemac.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+deadpool = { version = "0.13.1", default-features = false, features = ["rt_tokio_1"] }
+deadpool-sync = { version = "0.2.0", default-features = false }
+fs4 = { version = "1.1.1", default-features = false }
+num_cpus = { version = "1.17.0", default-features = false }
+tokio = { workspace = true, features = ["fs", "rt", "time"] }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+rusqlite = { version = "0.43.0", default-features = false, features = ["ffi-sqlite-wasm-rs"] }
+sqlite-wasm-rs = { version = "0.6.3", default-features = false }
+web-time = { version = "1.1.0", features = ["serde"] }
+
 [dev-dependencies]
 assert_matches.workspace = true
-glob = "0.3.4"
 matrix-sdk-base = { workspace = true, features = ["testing"] }
 matrix-sdk-common.workspace = true
 matrix-sdk-crypto = { workspace = true, features = ["testing"] }
 matrix-sdk-test.workspace = true
 matrix-sdk-test-utils.workspace = true
 similar-asserts.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+glob = "0.3.4"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
