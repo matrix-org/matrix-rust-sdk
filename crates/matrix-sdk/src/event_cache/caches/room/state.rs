@@ -662,11 +662,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         if !from_send_queue {
             let missed_once = mem::take(&mut self.state.send_queue_events_missed_by_sync);
 
-            send_queue_events.retain(|(position, event_id)| {
+            send_queue_events.retain(|(position, event_id, event)| {
                 if events.iter().any(|event| event.event_id() == Some(event_id)) {
                     true
                 } else if missed_once.contains(event_id) {
-                    missed_twice.push(*position);
+                    missed_twice.push((*position, event.clone()));
                     false
                 } else {
                     self.state.send_queue_events_missed_by_sync.push(event_id.clone());
@@ -674,22 +674,17 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 }
             });
 
-            for position in &missed_twice {
-                let linked_chunk = &mut self.state.room_linked_chunk;
-                let mut event = linked_chunk
-                    .revents()
-                    .find_map(|(p, event)| (p == *position).then(|| event.clone()))
-                    .expect("a send queue event must exist at its position");
-
+            for (position, mut event) in missed_twice.iter().cloned() {
                 event.waiting_on_remote_echo = false;
-                linked_chunk
-                    .replace_event_at(*position, event)
+                self.state
+                    .room_linked_chunk
+                    .replace_event_at(position, event)
                     .expect("a send queue event must exist at its position");
             }
         }
 
         let is_send_queue_event =
-            |event_id: &OwnedEventId| send_queue_events.iter().any(|(_, id)| id == event_id);
+            |event_id: &OwnedEventId| send_queue_events.iter().any(|(_, id, _)| id == event_id);
         let sync_has_send_queue_events = in_memory_duplicated_event_ids
             .iter()
             .any(|(event_id, _)| is_send_queue_event(event_id));
@@ -761,7 +756,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// Only the ones after the last gap count: sync won't return the ones
     /// before it. And since events from sync go before them, there are none
     /// before an event from someone else.
-    fn send_queue_events_after_last_gap(&self) -> Vec<(Position, OwnedEventId)> {
+    fn send_queue_events_after_last_gap(&self) -> Vec<(Position, OwnedEventId, Event)> {
         let own_user_id = &self.state.own_user_id;
 
         let mut send_queue_events = self
@@ -781,7 +776,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             })
             .take_while(|(_, event)| event.sender().as_ref() == Some(own_user_id))
             .filter(|(_, event)| event.waiting_on_remote_echo)
-            .filter_map(|(position, event)| Some((position, event.event_id()?.to_owned())))
+            .filter_map(|(position, event)| {
+                Some((position, event.event_id()?.to_owned(), event.clone()))
+            })
             .collect::<Vec<_>>();
 
         send_queue_events.reverse();
@@ -802,12 +799,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         for event in events {
             if let Some(index) = send_queue_events
                 .iter()
-                .position(|(_, event_id)| event.event_id() == Some(event_id))
+                .position(|(_, event_id, _)| event.event_id() == Some(event_id))
             {
-                let (position, _) = send_queue_events.remove(index);
+                let (position, ..) = send_queue_events.remove(index);
                 replacements.push((position, event.clone()));
             } else {
-                let anchor = send_queue_events.first().map(|(position, _)| *position);
+                let anchor = send_queue_events.first().map(|(position, ..)| *position);
 
                 match insertions.last_mut() {
                     Some((last_anchor, group)) if *last_anchor == anchor => {
