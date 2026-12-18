@@ -23,8 +23,9 @@ use matrix_sdk_common::timer;
 use ruma::{
     JsOption, OwnedRoomId, RoomId, UserId,
     api::client::sync::sync_events::{
-        msc4186 as http,
+        UnreadNotificationsCount,
         v3::{InviteState, InvitedRoom, KnockState, KnockedRoom},
+        v4,
     },
     assign,
     events::{
@@ -59,7 +60,7 @@ pub async fn update_any_room(
     context: &mut Context,
     user_id: &UserId,
     room_creation_data: RoomCreationData<'_>,
-    room_response: &http::response::Room,
+    room_response: &v4::response::Room,
     rooms_account_data: &BTreeMap<OwnedRoomId, Vec<Raw<AnyRoomAccountDataEvent>>>,
     #[cfg(feature = "e2e-encryption")] e2ee: e2ee::E2EE<'_>,
     notification: notification::Notification<'_>,
@@ -74,7 +75,16 @@ pub async fn update_any_room(
     // Don't read state events from the `timeline` field, because they might be
     // incomplete or staled already. We must only read state events from
     // `required_state`.
-    let state = State::from_msc4186(room_response.required_state.clone());
+    let state = State::from_msc4186(match &room_response.data {
+        v4::response::RoomData::Full(data) => data
+            .required_state
+            .iter()
+            .filter_map(|entry| {
+                as_variant!(entry, v4::response::RequiredStateEntry::Event).cloned()
+            })
+            .collect(),
+        _ => Vec::new(),
+    });
     let mut raw_state_events = state.collect(&[]);
 
     let state_store = notification.state_store;
@@ -83,7 +93,8 @@ pub async fn update_any_room(
     let is_new_room = !state_store.room_exists(room_id);
 
     let mut raw_invite_state_events =
-        room_response.invite_state.as_ref().map(|events| state_events::stripped::collect(events));
+        as_variant!(&room_response.data, v4::response::RoomData::Stripped)
+            .map(|data| state_events::stripped::collect(&data.stripped_state));
 
     #[allow(unused_mut)] // Required for some feature flag combinations
     let (mut room, mut room_info, maybe_room_update_kind) = membership(
@@ -167,7 +178,8 @@ pub async fn update_any_room(
     )
     .await?;
 
-    let notification_count = room_response.unread_notifications.clone().into();
+    // The stable version of sliding sync doesn't have notification counts.
+    let notification_count = UnreadNotificationsCount::default().into();
     room_info.update_notification_count(notification_count);
 
     let ambiguity_changes = ambiguity_cache.changes.remove(room_id).unwrap_or_default();
@@ -316,10 +328,18 @@ fn membership(
 fn properties(
     context: &mut Context,
     room_id: &RoomId,
-    room_response: &http::response::Room,
+    room_response: &v4::response::Room,
     room_info: &mut RoomInfo,
     is_new_room: bool,
 ) {
+    if let v4::response::RoomData::Full(data) = &room_response.data {
+        full_room_properties(data, room_info);
+    }
+
+    recency_stamp(context, room_id, room_response, room_info, is_new_room);
+}
+
+fn full_room_properties(room_response: &v4::response::FullRoomData, room_info: &mut RoomInfo) {
     // Handle the room's avatar.
     //
     // It can be updated via the state events, or via the
@@ -349,8 +369,8 @@ fn properties(
                 .iter()
                 .map(|hero| RoomHero {
                     user_id: hero.user_id.clone(),
-                    display_name: hero.name.clone(),
-                    avatar_url: hero.avatar.clone(),
+                    display_name: hero.displayname.clone(),
+                    avatar_url: hero.avatar_url.clone(),
                 })
                 .collect(),
         );
@@ -361,7 +381,15 @@ fn properties(
     if room_response.limited {
         room_info.mark_members_missing();
     }
+}
 
+fn recency_stamp(
+    context: &mut Context,
+    room_id: &RoomId,
+    room_response: &v4::response::Room,
+    room_info: &mut RoomInfo,
+    is_new_room: bool,
+) {
     if let Some(recency_stamp) = &room_response.bump_stamp {
         let recency_stamp = u64::from(*recency_stamp).into();
 

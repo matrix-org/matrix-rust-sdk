@@ -32,7 +32,7 @@ use std::{
 use async_stream::stream;
 pub use client::{Version, VersionBuilder};
 use futures_core::stream::Stream;
-use matrix_sdk_base::RequestedRequiredStates;
+use matrix_sdk_base::{RequestedRequiredStates, sliding_sync::response_to_stable};
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::executor::JoinHandleExt as _;
 use matrix_sdk_common::{executor::spawn, timer};
@@ -314,10 +314,20 @@ impl SlidingSync {
     #[instrument(skip_all)]
     async fn handle_response(
         &self,
+        #[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut))]
         mut sliding_sync_response: http::Response,
         position: &mut SlidingSyncPositionMarkers,
         requested_required_states: RequestedRequiredStates,
     ) -> Result<UpdateSummary, crate::Error> {
+        // To-device and E2EE are processed from the unstable response, see
+        // `response_to_stable`.
+        #[cfg(feature = "e2e-encryption")]
+        let (to_device, e2ee) = (
+            sliding_sync_response.extensions.to_device.take(),
+            std::mem::take(&mut sliding_sync_response.extensions.e2ee),
+        );
+        let mut sliding_sync_response = response_to_stable(sliding_sync_response);
+
         let pos = Some(sliding_sync_response.pos.clone());
 
         let must_process_rooms_response = self.must_process_rooms_response().await;
@@ -367,7 +377,7 @@ impl SlidingSync {
                 #[cfg(feature = "e2e-encryption")]
                 if self.is_e2ee_enabled() {
                     response_processor
-                        .handle_encryption(&sliding_sync_response.extensions, &state_store_guard)
+                        .handle_encryption(to_device.as_ref(), &e2ee, &state_store_guard)
                         .await?
                 }
 
