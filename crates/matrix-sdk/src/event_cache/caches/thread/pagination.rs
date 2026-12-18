@@ -166,11 +166,23 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         let chunk_content = new_first_chunk.content.clone();
 
         // We've reached the start on disk, if and only if, there was no chunk
-        // prior to the one we just loaded.
+        // prior to the one we just loaded, and it starts with the thread root.
+        // Live events of a thread that was never back-paginated are stored
+        // without a gap before them, so the first chunk on disk may not reach
+        // the start of the thread: in that case, the next call resumes
+        // back-pagination from the network.
         //
         // This value is correct, if and only if, it is used for a chunk content
         // of kind `Items`.
-        let reached_start = new_first_chunk.previous.is_none();
+        let reached_start = new_first_chunk.previous.is_none()
+            && matches!(
+                &chunk_content,
+                ChunkContent::Items(events)
+                    if events
+                        .first()
+                        .and_then(|event| event.event_id())
+                        .is_some_and(|event_id| self.cache.thread_id == event_id)
+            );
 
         if let Err(err) = state.thread_linked_chunk_mut().insert_new_chunk_as_first(new_first_chunk)
         {
