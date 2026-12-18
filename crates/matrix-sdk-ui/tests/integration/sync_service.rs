@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -495,12 +498,11 @@ async fn assert_expired_session_restarts(expired_conn_id: &'static str, offline_
     let sync_service = builder.build().await.unwrap();
     let mut states = sync_service.state();
 
-    let expired_requests = Arc::new(Mutex::new(0));
+    let expired = AtomicBool::new(false);
     let restarted = Arc::new(Notify::new());
 
     Mock::given(SlidingSyncMatcher)
         .respond_with({
-            let expired_requests = expired_requests.clone();
             let restarted = restarted.clone();
             move |request: &Request| {
                 let partial_request: PartialSlidingSyncRequest = request.body_json().unwrap();
@@ -508,10 +510,7 @@ async fn assert_expired_session_restarts(expired_conn_id: &'static str, offline_
                 assert_matches!(conn_id, Some("room-list" | "encryption"));
 
                 if conn_id == Some(expired_conn_id) {
-                    let mut count = expired_requests.lock().unwrap();
-                    *count += 1;
-
-                    if *count == 1 {
+                    if !expired.swap(true, Ordering::SeqCst) {
                         return ResponseTemplate::new(400).set_body_json(json!({
                             "errcode": "M_UNKNOWN_POS",
                             "error": "Unknown position",
@@ -519,9 +518,7 @@ async fn assert_expired_session_restarts(expired_conn_id: &'static str, offline_
                     }
 
                     // The connection is back after the expired session.
-                    if *count == 2 {
-                        restarted.notify_one();
-                    }
+                    restarted.notify_one();
                 }
 
                 ResponseTemplate::new(200)
