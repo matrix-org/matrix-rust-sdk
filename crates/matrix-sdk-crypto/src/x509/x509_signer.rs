@@ -222,13 +222,15 @@ mod tests {
     use crate::{
         types::{CrossSigningKey, Signature, SigningKeys},
         x509::{
-            X509Signer, rust_raw_x509_signer::RustRawX509Signer,
-            tests::subject_key_identifier_extension,
+            X509Signer,
+            rust_raw_x509_signer::RustRawX509Signer,
+            tests::{set_up_default_crypto_provider, subject_key_identifier_extension},
         },
     };
 
     #[async_test]
     async fn test_can_sign() {
+        set_up_default_crypto_provider();
         let x509_signer = {
             let rust_raw_x509_signer =
                 RustRawX509Signer::new_from_pem_data(TEST_CERT_CHAIN, TEST_CERT_KEY).unwrap();

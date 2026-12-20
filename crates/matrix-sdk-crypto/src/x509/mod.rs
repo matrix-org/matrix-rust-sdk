@@ -333,14 +333,15 @@ pub(crate) mod tests {
         (x509_signer, x509_verifier)
     }
 
-    fn set_up_default_crypto_provider() {
+    pub(crate) fn set_up_default_crypto_provider() {
         // Ignore errors: they just mean that this method was called before.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     // Create three X.509 signers with different validity periods.
     pub(crate) fn signers_with_different_validity() -> (X509Signer, X509Signer, X509Signer) {
+        set_up_default_crypto_provider();
+
         let signing_key =
             KeyPair::generate_for(&rcgen::PKCS_RSA_SHA512).expect("Failed to generate key pair");
 
