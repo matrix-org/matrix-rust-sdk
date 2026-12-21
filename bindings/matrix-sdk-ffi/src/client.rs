@@ -72,7 +72,7 @@ use matrix_sdk::{
     EVENT_CACHE_STORE_DATABASE_NAME, MEDIA_STORE_DATABASE_NAME, STATE_STORE_DATABASE_NAME,
 };
 #[cfg(feature = "experimental-x509-identity-verification")]
-use matrix_sdk_base::crypto::x509::RawX509Signature;
+use matrix_sdk_base::crypto::x509::X509SignatureScheme;
 use matrix_sdk_common::{
     SendOutsideWasm, SyncOutsideWasm, cross_process_lock::CrossProcessLockConfig, stream::StreamExt,
 };
@@ -361,12 +361,21 @@ pub trait SyncNotificationListener: SyncOutsideWasm + SendOutsideWasm {
 /// X.509-certified key pair.
 #[cfg(feature = "experimental-x509-identity-verification")]
 #[matrix_sdk_ffi_macros::export(with_foreign)]
+#[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
 pub trait RawX509Signer: SyncOutsideWasm + SendOutsideWasm + Debug {
     /// Create a signature for the given message using our private key
     ///
-    /// Note: the matrix-rust-sdk implementation supports asynchronous signing,
-    /// but (for now) in this FFI we only support synchronous.
-    fn sign(&self, message: Vec<u8>) -> Result<RawX509Signature, ClientError>;
+    /// # Arguments
+    ///
+    /// * `signing_user_id`: The user we are signing for. Can be used by
+    ///   implementations to check that we have a valid certificate.
+    /// * `message`: The message to be signed.
+    async fn sign(
+        &self,
+        signing_user_id: String,
+        message: Vec<u8>,
+    ) -> Result<RawX509Signature, ClientError>;
 
     /// Return the "not after" time for the certificate's validity period as a
     /// number of milliseconds since the UNIX epoch.
@@ -384,6 +393,48 @@ pub trait RawX509Verifier: SyncOutsideWasm + SendOutsideWasm + Debug {
     /// Also validates that the certificate used for the signature is issued via
     /// one of our trusted CAs.
     fn verify(&self, message: Vec<u8>, sig: RawX509Signature) -> bool;
+}
+
+/// A signature produced by a [`RawX509Signer`], or checked by a
+/// [`RawX509Verifier`].
+// This mirrors `matrix_sdk_crypto::x509::RawX509Signature`. It is defined here
+// rather than exported from `matrix-sdk-crypto` because uniffi's Kotlin
+// bindings cannot return a `RustBuffer`-backed type from another crate out of
+// an async callback-interface method.
+//
+// (https://github.com/mozilla/uniffi-rs/issues/2675, I think).
+#[cfg(feature = "experimental-x509-identity-verification")]
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RawX509Signature {
+    /// The raw bytes of the signature.
+    pub signature_bytes: Vec<u8>,
+
+    /// The PEM-encoded certificate chain, starting with the device's own
+    /// certificate, followed by intermediate certificates.
+    pub certificate_chain: String,
+
+    /// The algorithm that the signer used to construct the signature.
+    pub signature_scheme: X509SignatureScheme,
+}
+
+#[cfg(feature = "experimental-x509-identity-verification")]
+impl From<RawX509Signature> for matrix_sdk_base::crypto::x509::RawX509Signature {
+    fn from(value: RawX509Signature) -> Self {
+        let RawX509Signature { signature_bytes, certificate_chain, signature_scheme } = value;
+        Self { signature_bytes, certificate_chain, signature_scheme }
+    }
+}
+
+#[cfg(feature = "experimental-x509-identity-verification")]
+impl From<matrix_sdk_base::crypto::x509::RawX509Signature> for RawX509Signature {
+    fn from(value: matrix_sdk_base::crypto::x509::RawX509Signature) -> Self {
+        let matrix_sdk_base::crypto::x509::RawX509Signature {
+            signature_bytes,
+            certificate_chain,
+            signature_scheme,
+        } = value;
+        Self { signature_bytes, certificate_chain, signature_scheme }
+    }
 }
 
 #[derive(Clone, Copy, uniffi::Record)]

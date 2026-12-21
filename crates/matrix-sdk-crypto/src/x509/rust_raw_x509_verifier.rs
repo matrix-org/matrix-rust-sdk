@@ -138,6 +138,7 @@ impl RawX509Verifier for RustRawX509Verifier {
 #[cfg(test)]
 mod tests {
     use matrix_sdk_test::async_test;
+    use ruma::user_id;
     use strass::assert_let;
 
     use crate::x509::{
@@ -157,7 +158,8 @@ mod tests {
         let x509_sign = RustRawX509Signer::new_from_pem_data(&cert_pem, &key_pem).unwrap();
 
         // After we sign a text
-        let sig = x509_sign.sign(b"hello world".to_vec()).await.unwrap();
+        let sig =
+            x509_sign.sign(user_id!("@alice:localhost"), b"hello world".to_vec()).await.unwrap();
 
         let x509_verify = RustRawX509Verifier::new_from_pem_data(&cert_pem).unwrap();
 
