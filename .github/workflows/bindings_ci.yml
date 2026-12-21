@@ -197,7 +197,7 @@ jobs:
 
   complement-crypto:
     name: "Run Complement Crypto tests"
-    uses: matrix-org/complement-crypto/.github/workflows/single_sdk_tests.yml@6a66de0c450cbf5e1dddecb381a6a8ab08c71e13
+    uses: matrix-org/complement-crypto/.github/workflows/single_sdk_tests.yml@1e2944564b1aede33c5cc283fa37157e3f15ff91
     with:
         use_rust_sdk: "." # use local checkout
         use_complement_crypto: "MATCHING_BRANCH"
