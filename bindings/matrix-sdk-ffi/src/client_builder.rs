@@ -49,7 +49,7 @@ use super::client::Client;
 #[cfg(feature = "experimental-x509-identity-verification")]
 use super::client::{RawX509Signer, RawX509Verifier};
 #[cfg(not(target_family = "wasm"))]
-use crate::http_client::HttpSettings;
+use crate::http_client::{HttpCertificate, HttpSettings};
 #[cfg(any(feature = "sqlite", feature = "indexeddb"))]
 use crate::store;
 use crate::{
@@ -786,6 +786,31 @@ impl ClientBuilder {
     pub fn http_settings(self: Arc<Self>, settings: HttpSettings) -> Arc<Self> {
         let mut builder = unwrap_or_clone_arc(self);
         builder.http_settings = settings;
+        Arc::new(builder)
+    }
+
+    /// Update parts of the current [`HttpSettings`], whilst leaving the rest of
+    /// it untouched. Any argument that is `None` leaves the corresponding
+    /// setting unchanged.
+    ///
+    /// Note: Calling [`ClientBuilder::http_settings`] afterwards replaces the
+    /// entire settings value, discarding what was set by this function.
+    #[uniffi::method(default(
+        additional_root_certificates = None,
+        disable_built_in_root_certificates = None
+    ))]
+    pub fn update_http_settings(
+        self: Arc<Self>,
+        additional_root_certificates: Option<Vec<Arc<HttpCertificate>>>,
+        disable_built_in_root_certificates: Option<bool>,
+    ) -> Arc<Self> {
+        let mut builder = unwrap_or_clone_arc(self);
+        if let Some(certificates) = additional_root_certificates {
+            builder.http_settings.additional_root_certificates = Some(certificates);
+        }
+        if let Some(disable) = disable_built_in_root_certificates {
+            builder.http_settings.disable_built_in_root_certificates = disable;
+        }
         Arc::new(builder)
     }
 }
