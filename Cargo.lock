@@ -3923,6 +3923,7 @@ dependencies = [
  "hmac",
  "matrix-sdk-test",
  "once_cell",
+ "percent-encoding",
  "rand 0.10.4",
  "ruma",
  "sha2 0.11.3",
