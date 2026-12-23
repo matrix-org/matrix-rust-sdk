@@ -14,6 +14,7 @@
 
 use std::{
     collections::BTreeMap,
+    iter,
     time::{Duration, SystemTime},
 };
 
@@ -26,11 +27,14 @@ use ruma::{
     canonical_json::to_canonical_value,
     device_id,
     events::{AnyToDeviceEvent, dummy::ToDeviceDummyEventContent},
-    user_id,
+    uint, user_id,
 };
 use serde_json::json;
 use strass::assert_let;
-use vodozemac::Ed25519SecretKey;
+use vodozemac::{
+    Ed25519SecretKey,
+    olm::{OlmMessage, PreKeyMessage},
+};
 
 use crate::{
     DecryptionSettings, DeviceData, OlmMachine, TrustRequirement,
@@ -315,4 +319,58 @@ async fn test_decrypt_to_device_message_with_unsigned_sender_keys() {
     assert_eq!(encrypted_event.get_field("type").unwrap(), Some("m.room.encrypted"));
 
     assert_eq!(utd_info.reason, ToDeviceUnableToDecryptReason::DecryptionFailure);
+}
+
+/// Test that a pre-key message which matches an existing session but can't be
+/// decrypted with it marks the sender's device to be unwedged.
+#[async_test]
+async fn test_undecryptable_pre_key_message_unwedges_sender_device() {
+    let (alice, bob) = get_machine_pair_with_setup_sessions_test_helper(
+        tests::alice_id(),
+        tests::user_id(),
+        false,
+    )
+    .await;
+
+    // Sessions are only unwedged once they are older than an hour.
+    let sessions = bob
+        .store()
+        .get_sessions(&alice.identity_keys().curve25519.to_base64())
+        .await
+        .unwrap()
+        .unwrap();
+    sessions.lock().await[0].creation_time =
+        SecondsSinceUnixEpoch(SecondsSinceUnixEpoch::now().get() - uint!(3601));
+
+    let mut alice_session = alice
+        .get_device(bob.user_id(), bob.device_id(), None)
+        .await
+        .unwrap()
+        .unwrap()
+        .get_most_recent_session()
+        .await
+        .unwrap()
+        .unwrap();
+    let ciphertext = alice_session.encrypt_helper("{}").await.unwrap();
+    assert_let!(OlmMessage::PreKey(message) = ciphertext);
+
+    // Break the MAC, which is at the end of the message.
+    let mut bytes = message.to_bytes();
+    *bytes.last_mut().unwrap() ^= 1;
+    let ciphertext = OlmMessage::PreKey(PreKeyMessage::from_bytes(&bytes).unwrap());
+
+    let event = ToDeviceEvent::new(
+        alice.user_id().to_owned(),
+        alice_session.build_encrypted_event(ciphertext, None).await.unwrap(),
+    );
+    let decryption_settings =
+        DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+    receive_to_device_event(&bob, &event, &decryption_settings).await;
+
+    let (_, request) = bob
+        .get_missing_sessions(iter::once(alice.user_id()))
+        .await
+        .unwrap()
+        .expect("Bob should claim a one-time key for Alice's device");
+    assert!(request.one_time_keys[alice.user_id()].contains_key(alice.device_id()));
 }

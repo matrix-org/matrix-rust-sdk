@@ -1406,7 +1406,7 @@ impl Account {
                         );
 
                         return Err(OlmError::SessionWedged(
-                            session.our_device_keys.user_id.to_owned(),
+                            sender.to_owned(),
                             session.sender_key(),
                         ));
                     }
