@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use ruma::{OwnedRoomId, RoomId};
 use tantivy::{
     Index,
@@ -48,12 +48,6 @@ pub fn index_folder_name(room_id: &RoomId) -> String {
     folder_name(room_id.as_str(), cfg!(windows))
 }
 
-/// The room whose index a directory holds: the inverse of
-/// [`index_folder_name`]. Returns `None` for a name that isn't one.
-pub fn room_of_index_folder(name: &str) -> Option<OwnedRoomId> {
-    room_id_of(name, cfg!(windows)).and_then(|id| RoomId::parse(id).ok())
-}
-
 /// The directory name for `id`; `encode` makes it one Windows accepts and
 /// keeps unchanged.
 fn folder_name(id: &str, encode: bool) -> String {
@@ -65,17 +59,6 @@ fn folder_name(id: &str, encode: bool) -> String {
         Some(rest) => format!("{rest}%2E"),
         None => name,
     }
-}
-
-/// The room ID a directory name stands for: the inverse of [`folder_name`].
-fn room_id_of(name: &str, encoded: bool) -> Option<String> {
-    if !encoded {
-        return Some(name.to_owned());
-    }
-    let id = percent_decode_str(name).decode_utf8().ok()?.into_owned();
-    // Decoding leaves malformed sequences as they are, so only accept a name
-    // that encoding gives back.
-    (folder_name(&id, true) == name).then_some(id)
 }
 
 /// Builder for [`RoomIndex`].
@@ -210,12 +193,13 @@ impl MemoryRoomIndexBuilder {
 
 #[cfg(test)]
 mod tests {
+    use percent_encoding::percent_decode_str;
     use ruma::room_id;
 
     use super::*;
 
     #[test]
-    fn folder_names_windows_accepts_and_back() {
+    fn folder_names_are_valid_on_windows_and_unique() {
         for id in [
             "!abc:example.org",
             "!a%3A:x",
@@ -231,9 +215,8 @@ mod tests {
                 "{name}"
             );
             assert!(!name.ends_with(['.', ' ']), "{name}");
-            assert_eq!(room_id_of(&name, true).as_deref(), Some(id));
+            assert_eq!(percent_decode_str(&name).decode_utf8().unwrap(), id);
             assert_eq!(folder_name(id, false), id, "other platforms keep the room ID");
-            assert_eq!(room_id_of(id, false).as_deref(), Some(id));
         }
         assert_eq!(folder_name("!abc:example.org", true), "!abc%3Aexample.org");
         assert_eq!(folder_name("!abc:example.org.", true), "!abc%3Aexample.org%2E");
@@ -241,16 +224,6 @@ mod tests {
             folder_name("!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ", true),
             "!5KTLlATGHQP6EkpyGaa0qFAPLMfLE6t3iqRpElqPEgQ"
         );
-    }
-
-    #[test]
-    fn folder_names_that_are_not_ones() {
-        for name in ["!a%", "!a%3", "!a%A\u{e9}", "!a%zz", "!a%FF", "!a%3Ax.", "!a%3ax"] {
-            assert_eq!(room_id_of(name, true), None, "{name}");
-        }
-        assert_eq!(room_of_index_folder("not a room"), None);
-        let room = room_id!("!abc:example.org");
-        assert_eq!(room_of_index_folder(&index_folder_name(room)).as_deref(), Some(room));
     }
 
     #[test]
