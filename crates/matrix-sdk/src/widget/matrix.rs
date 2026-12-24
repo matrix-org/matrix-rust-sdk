@@ -122,6 +122,10 @@ impl MatrixDriver {
     /// behalf, by calling the homeserver's `/rtc/livekit/get_token` endpoint
     /// ([MSC4195]).
     ///
+    /// The `slot_id` is passed through unchanged. The host remaps the slot
+    /// ID of the room-wide call based on the endpoint it uses (which the widget
+    /// cannot determine).
+    ///
     /// Errors are forwarded as-is, so that Matrix API errors reach the widget
     /// as `matrix_api_error` details.
     ///
@@ -143,6 +147,10 @@ impl MatrixDriver {
     /// Hands the delayed leave event of a MatrixRTC session over to the
     /// homeserver on the widget's behalf, by calling the homeserver's
     /// `/rtc/livekit/delegate_delayed_leave` endpoint ([MSC4195]).
+    ///
+    /// The `slot_id` is passed through unchanged. The host remaps the slot
+    /// ID of the room-wide call based on the endpoint it uses (which the widget
+    /// cannot determine).
     ///
     /// Errors are forwarded as-is, so that the widget can detect homeservers
     /// without support for the endpoint (`M_UNRECOGNIZED`).

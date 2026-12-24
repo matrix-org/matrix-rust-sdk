@@ -53,7 +53,7 @@ use strass::assert_let;
 use tracing::error;
 use wiremock::{
     Mock, ResponseTemplate,
-    matchers::{body_json, method, path_regex},
+    matchers::{body_json, body_partial_json, method, path, path_regex},
 };
 
 use crate::{recipients_of, record_sent_encrypted_to_device};
@@ -93,6 +93,34 @@ async fn run_test_driver(
         .await;
     let client = mock_server.client_builder().no_server_versions().build().await;
 
+    run_test_driver_with_client(mock_server, client, init_on_content_load, is_room_e2ee).await
+}
+
+/// Run a test driver against a homeserver that does or doesn't advertise the
+/// stable MSC4195 endpoints.
+async fn run_test_driver_with_msc4195(stable: bool) -> (MatrixMockServer, WidgetDriverHandle) {
+    let mock_server = MatrixMockServer::new().await;
+    let client = mock_server.client_builder().no_server_versions().build().await;
+
+    mock_server
+        .mock_versions()
+        .with_feature("org.matrix.msc4195.stable", stable)
+        .ok()
+        .mount()
+        .await;
+
+    let (_, mock_server, driver_handle) =
+        run_test_driver_with_client(mock_server, client, false, false).await;
+
+    (mock_server, driver_handle)
+}
+
+async fn run_test_driver_with_client(
+    mock_server: MatrixMockServer,
+    client: Client,
+    init_on_content_load: bool,
+    is_room_e2ee: bool,
+) -> (Client, MatrixMockServer, WidgetDriverHandle) {
     let room = mock_server.sync_default_joined_room(&client).await;
 
     if is_room_e2ee {
@@ -2270,6 +2298,57 @@ async fn test_rtc_livekit_get_token_without_server_name() {
     assert_eq!(response["response"], json!({ "jwt": "the-jwt" }));
 }
 
+/// The path prefixes of the MSC4195 endpoints.
+const MSC4195_UNSTABLE: &str = "/_matrix/client/unstable/io.element.msc4195";
+const MSC4195_STABLE: &str = "/_matrix/client/v1";
+
+/// Whether the homeserver advertises the stable MSC4195 endpoints, the slot ID
+/// that the widget sends and the path prefix and slot ID that the homeserver
+/// is expected to receive.
+const MSC4195_ROOM_WIDE_SLOT_CASES: [(bool, &str, &str, &str); 4] = [
+    (false, "m.call#room", MSC4195_UNSTABLE, "m.call#ROOM"),
+    (true, "m.call#room", MSC4195_STABLE, "m.call#room"),
+    (true, "m.call#ROOM", MSC4195_STABLE, "m.call#room"),
+    (false, "m.call#ROOM", MSC4195_UNSTABLE, "m.call#ROOM"),
+];
+
+#[async_test]
+async fn test_rtc_livekit_get_token_picks_room_wide_slot_id_for_endpoint() {
+    for (stable, widget_slot_id, prefix, sent_slot_id) in MSC4195_ROOM_WIDE_SLOT_CASES {
+        let (mock_server, driver_handle) = run_test_driver_with_msc4195(stable).await;
+
+        negotiate_capabilities(&driver_handle, json!(["org.matrix.msc4533.rtc_livekit_get_token"]))
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(format!("{prefix}/rtc/livekit/get_token")))
+            .and(body_partial_json(json!({ "slot_id": sent_slot_id })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jwt": "the-jwt" })))
+            .expect(1)
+            .mount(mock_server.server())
+            .await;
+
+        send_request(
+            &driver_handle,
+            "rtc-livekit-get-token",
+            "org.matrix.msc4533.rtc_livekit_get_token",
+            json!({
+                "server_name": "example.org",
+                "url": "wss://livekit.example.org",
+                "room_id": "!1:example.org",
+                "slot_id": widget_slot_id,
+                "member_id": "member-id",
+            }),
+        );
+
+        let response = recv_message(&driver_handle).await;
+        assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_get_token");
+        assert_eq!(response["response"], json!({ "jwt": "the-jwt" }));
+
+        mock_server.server().verify().await;
+    }
+}
+
 #[async_test]
 async fn test_rtc_livekit_get_token_propagates_homeserver_errors() {
     let (_, mock_server, driver_handle) = run_test_driver(false, false, &[]).await;
@@ -2385,6 +2464,46 @@ async fn test_rtc_livekit_delegate_delayed_leave() {
     assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave");
     assert_eq!(response["requestId"], "rtc-livekit-delegate-delayed-leave");
     assert_eq!(response["response"], json!({}));
+}
+
+#[async_test]
+async fn test_rtc_livekit_delegate_delayed_leave_picks_room_wide_slot_id_for_endpoint() {
+    for (stable, widget_slot_id, prefix, sent_slot_id) in MSC4195_ROOM_WIDE_SLOT_CASES {
+        let (mock_server, driver_handle) = run_test_driver_with_msc4195(stable).await;
+
+        negotiate_capabilities(
+            &driver_handle,
+            json!(["org.matrix.msc4533.rtc_livekit_delegate_delayed_leave"]),
+        )
+        .await;
+
+        Mock::given(method("POST"))
+            .and(path(format!("{prefix}/rtc/livekit/delegate_delayed_leave")))
+            .and(body_partial_json(json!({ "slot_id": sent_slot_id })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(mock_server.server())
+            .await;
+
+        send_request(
+            &driver_handle,
+            "rtc-livekit-delegate-delayed-leave",
+            "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave",
+            json!({
+                "url": "wss://livekit.example.org",
+                "room_id": "!1:example.org",
+                "slot_id": widget_slot_id,
+                "member_id": "member-id",
+                "delay_id": "delay-id",
+            }),
+        );
+
+        let response = recv_message(&driver_handle).await;
+        assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave");
+        assert_eq!(response["response"], json!({}));
+
+        mock_server.server().verify().await;
+    }
 }
 
 #[async_test]
