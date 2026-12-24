@@ -162,7 +162,7 @@ pub async fn build<'notification, 'e2ee>(
 /// them by thematics.
 pub mod builder {
     use ruma::{
-        api::client::sync::sync_events::{msc4186, v3},
+        api::client::sync::sync_events::{v3, v4},
         events::AnySyncTimelineEvent,
         serde::Raw,
     };
@@ -179,12 +179,15 @@ pub mod builder {
         }
     }
 
-    impl From<&msc4186::response::Room> for Timeline {
-        fn from(value: &msc4186::response::Room) -> Self {
-            Self {
-                limited: value.limited,
-                raw_events: value.timeline.clone(),
-                prev_batch: value.prev_batch.clone(),
+    impl From<&v4::response::Room> for Timeline {
+        fn from(value: &v4::response::Room) -> Self {
+            match &value.data {
+                v4::response::RoomData::Full(data) => Self {
+                    limited: data.limited,
+                    raw_events: data.timeline.clone(),
+                    prev_batch: data.prev_batch.clone(),
+                },
+                _ => Self { limited: false, raw_events: Vec::new(), prev_batch: None },
             }
         }
     }

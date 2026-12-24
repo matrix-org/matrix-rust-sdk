@@ -312,7 +312,7 @@ impl Client {
         let response = self
             .base_client()
             .process_sliding_sync(
-                response,
+                &matrix_sdk_base::sliding_sync::response_to_stable(response.clone()),
                 requested_required_states,
                 &self.base_client().state_store_lock().lock().await,
             )
@@ -352,7 +352,8 @@ impl SlidingSyncResponseProcessor {
     #[cfg(feature = "e2e-encryption")]
     pub async fn handle_encryption(
         &mut self,
-        extensions: &response::Extensions,
+        to_device: Option<&response::ToDevice>,
+        e2ee: &response::E2EE,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
         // This is an internal API misuse if this is triggered (calling
@@ -362,11 +363,7 @@ impl SlidingSyncResponseProcessor {
         self.to_device_events = if let Some(to_device_events) = self
             .client
             .base_client()
-            .process_sliding_sync_e2ee(
-                extensions.to_device.as_ref(),
-                &extensions.e2ee,
-                state_store_guard,
-            )
+            .process_sliding_sync_e2ee(to_device, e2ee, state_store_guard)
             .await?
         {
             // Some new keys might have been received, so trigger a backup if
@@ -383,7 +380,7 @@ impl SlidingSyncResponseProcessor {
 
     pub async fn handle_room_response(
         &mut self,
-        response: &http::Response,
+        response: &v4::Response,
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
@@ -516,7 +513,7 @@ async fn update_in_memory_caches(
 /// Update the receipts extension and compute the read receipt accordingly.
 async fn handle_receipts_extension(
     client: &Client,
-    response: &http::Response,
+    response: &v4::Response,
     sync_response: &mut SyncResponse,
     state_store_guard: &MutexGuard<'_, ()>,
 ) -> Result<()> {
@@ -987,7 +984,7 @@ mod tests {
             let state_store_guard = client.base_client().state_store_lock().lock().await;
             processor
                 .handle_room_response(
-                    &response,
+                    &matrix_sdk_base::sliding_sync::response_to_stable(response),
                     &RequestedRequiredStates::default(),
                     &state_store_guard,
                 )
@@ -1032,7 +1029,7 @@ mod tests {
             let state_store_guard = client.base_client().state_store_lock().lock().await;
             processor
                 .handle_room_response(
-                    &response,
+                    &matrix_sdk_base::sliding_sync::response_to_stable(response),
                     &RequestedRequiredStates::default(),
                     &state_store_guard,
                 )

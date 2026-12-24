@@ -14,16 +14,20 @@
 
 //! Extend `BaseClient` with capabilities to handle MSC4186.
 
+mod stable;
+
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
 use matrix_sdk_common::timer;
+#[cfg(any(feature = "e2e-encryption", all(test, not(target_family = "wasm"))))]
+use ruma::api::client::sync::sync_events::msc4186 as http;
 use ruma::{
-    OwnedRoomId, api::client::sync::sync_events::msc4186 as http,
-    events::receipt::SyncReceiptEvent, serde::Raw,
+    OwnedRoomId, api::client::sync::sync_events::v4, events::receipt::SyncReceiptEvent, serde::Raw,
 };
 use tokio::sync::MutexGuard;
 use tracing::{instrument, trace};
 
+pub use self::stable::response_to_stable;
 use super::BaseClient;
 use crate::{
     RequestedRequiredStates,
@@ -95,11 +99,11 @@ impl BaseClient {
     #[instrument(skip_all, level = "trace")]
     pub async fn process_sliding_sync(
         &self,
-        response: &http::Response,
+        response: &v4::Response,
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<SyncResponse> {
-        let http::Response { rooms, lists, extensions, .. } = response;
+        let v4::Response { rooms, lists, extensions, .. } = response;
 
         trace!(
             rooms = rooms.len(),
@@ -286,7 +290,7 @@ impl BaseClient {
     pub async fn process_sliding_sync_receipts_extension_for_room(
         &self,
         room_id: &OwnedRoomId,
-        response: &http::Response,
+        response: &v4::Response,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<Option<Raw<SyncReceiptEvent>>> {
         let mut context = processors::Context::default();
@@ -294,16 +298,20 @@ impl BaseClient {
         let mut save_context = false;
 
         // Handle the receipt ephemeral event.
-        let receipt_ephemeral_event = if let Some(receipt_ephemeral_event) =
-            response.extensions.receipts.rooms.get(room_id)
+        let receipt_ephemeral_event = if let Some(receipt_ephemeral_event) = response
+            .extensions
+            .receipts
+            .rooms
+            .get(room_id)
+            .map(processors::room::msc4186::extensions::receipt_event_from_content)
         {
             processors::room::msc4186::extensions::dispatch_receipt_ephemeral_event_for_room(
                 &mut context,
                 room_id,
-                receipt_ephemeral_event,
+                &receipt_ephemeral_event,
             );
             save_context = true;
-            Some(receipt_ephemeral_event.clone())
+            Some(receipt_ephemeral_event)
         } else {
             None
         };
@@ -353,7 +361,7 @@ mod tests {
     #[cfg(feature = "unstable-msc4426")]
     use stream_assert::{assert_pending, assert_ready};
 
-    use super::http;
+    use super::{http, response_to_stable};
     use crate::{
         BaseClient, DmRoomDefinition, EncryptionState, RequestedRequiredStates,
         RoomInfoNotableUpdate, RoomMembersUpdate, RoomState, SessionMeta,
@@ -376,7 +384,7 @@ mod tests {
 
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -421,7 +429,7 @@ mod tests {
 
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -433,7 +441,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn test_notification_count_set() {
+    async fn test_notification_count_is_ignored() {
         let client = logged_in_base_client(None).await;
 
         let mut response = http::Response::new("42".to_owned());
@@ -452,7 +460,7 @@ mod tests {
 
         let sync_response = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -461,11 +469,11 @@ mod tests {
 
         // Check it's present in the response.
         let room = sync_response.rooms.joined.get(room_id).unwrap();
-        assert_eq!(room.unread_notifications, count.clone().into());
+        assert_eq!(room.unread_notifications, Default::default());
 
         // Check it's been updated in the store.
         let room = client.get_room(room_id).expect("found room");
-        assert_eq!(room.unread_notification_counts(), count.into());
+        assert_eq!(room.unread_notification_counts(), Default::default());
     }
 
     #[async_test]
@@ -474,7 +482,7 @@ mod tests {
         let empty_response = http::Response::new("5".to_owned());
         client
             .process_sliding_sync(
-                &empty_response,
+                &response_to_stable(empty_response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -512,7 +520,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response_with_room(room_id, room),
+                &response_to_stable(response_with_room(room_id, room)),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -564,7 +572,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -597,7 +605,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response_with_room(room_id, room),
+                &response_to_stable(response_with_room(room_id, room)),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -614,7 +622,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response_with_room(room_id, room_response),
+                &response_to_stable(response_with_room(room_id, room_response)),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -674,7 +682,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -708,7 +716,7 @@ mod tests {
         // When the response is processed.
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -743,7 +751,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -791,7 +799,7 @@ mod tests {
         );
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -813,7 +821,7 @@ mod tests {
         );
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -840,7 +848,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -872,7 +880,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -912,7 +920,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -944,7 +952,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -983,11 +991,12 @@ mod tests {
 
         room.name = Some("name from sliding sync response".to_owned());
         set_room_name(&mut room, user_id!("@a:b.c"), "The Name".to_owned());
+        move_required_state_to_invite_state(&mut room);
 
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1018,7 +1027,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1045,7 +1054,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1084,7 +1093,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1109,7 +1118,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1123,7 +1132,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1393,7 +1402,7 @@ mod tests {
             let response = response_with_room(room_id, room);
             client
                 .process_sliding_sync(
-                    &response,
+                    &response_to_stable(response.clone()),
                     &RequestedRequiredStates::default(),
                     &client.state_store_lock().lock().await,
                 )
@@ -1412,7 +1421,7 @@ mod tests {
             let response = response_with_room(room_id, room);
             let sync_resp = client
                 .process_sliding_sync(
-                    &response,
+                    &response_to_stable(response.clone()),
                     &RequestedRequiredStates::default(),
                     &client.state_store_lock().lock().await,
                 )
@@ -1452,7 +1461,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1466,7 +1475,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1493,7 +1502,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1508,7 +1517,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1523,7 +1532,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1661,7 +1670,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1694,7 +1703,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1715,7 +1724,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1742,7 +1751,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1766,7 +1775,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1796,7 +1805,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1846,7 +1855,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1893,7 +1902,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1908,7 +1917,7 @@ mod tests {
         let response = response_with_room(room_id, http::response::Room::new());
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1933,7 +1942,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1952,7 +1961,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -1986,10 +1995,11 @@ mod tests {
         // avatar
         let mut room = room_with_avatar(mxc_uri!("mxc://e.uk/med1"), user_id);
         set_room_invited(&mut room, user_id, user_id);
+        move_required_state_to_invite_state(&mut room);
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2017,10 +2027,11 @@ mod tests {
         // avatar
         let mut room = room_with_canonical_alias(room_alias_id, user_id);
         set_room_invited(&mut room, user_id, user_id);
+        move_required_state_to_invite_state(&mut room);
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2047,7 +2058,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2076,7 +2087,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2137,7 +2148,7 @@ mod tests {
             let response = response_with_room(room_id, room);
             client
                 .process_sliding_sync(
-                    &response,
+                    &response_to_stable(response.clone()),
                     &RequestedRequiredStates::default(),
                     &client.state_store_lock().lock().await,
                 )
@@ -2195,7 +2206,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         let _sync_resp = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2240,7 +2251,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2262,7 +2273,7 @@ mod tests {
         );
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2308,7 +2319,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2335,7 +2346,7 @@ mod tests {
             let response = response_with_room(room_id, room);
             client
                 .process_sliding_sync(
-                    &response,
+                    &response_to_stable(response.clone()),
                     &RequestedRequiredStates::default(),
                     &client.state_store_lock().lock().await,
                 )
@@ -2356,7 +2367,7 @@ mod tests {
             let response = response_with_room(room_id, room);
             client
                 .process_sliding_sync(
-                    &response,
+                    &response_to_stable(response.clone()),
                     &RequestedRequiredStates::default(),
                     &client.state_store_lock().lock().await,
                 )
@@ -2377,7 +2388,7 @@ mod tests {
             let response = response_with_room(room_id, room);
             client
                 .process_sliding_sync(
-                    &response,
+                    &response_to_stable(response.clone()),
                     &RequestedRequiredStates::default(),
                     &client.state_store_lock().lock().await,
                 )
@@ -2405,7 +2416,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2438,7 +2449,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2468,7 +2479,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2514,7 +2525,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2552,7 +2563,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2582,7 +2593,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2628,7 +2639,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2647,7 +2658,7 @@ mod tests {
         // But getting it again won't trigger a new notable update…
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2680,7 +2691,7 @@ mod tests {
         response.extensions.account_data.rooms.insert(room_id.to_owned(), room_account_data_events);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2713,7 +2724,7 @@ mod tests {
         }
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2725,7 +2736,7 @@ mod tests {
 
         let sync_response = client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2749,7 +2760,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2799,7 +2810,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2838,7 +2849,7 @@ mod tests {
             .insert(room_id.to_owned(), stable_room_account_data_events);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2864,7 +2875,7 @@ mod tests {
             .insert(room_id.to_owned(), unstable_room_account_data_events);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2903,7 +2914,7 @@ mod tests {
             .insert(room_id.to_owned(), stable_room_account_data_events);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2934,7 +2945,7 @@ mod tests {
         let response = response_with_room(room_id, room_response);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2957,7 +2968,7 @@ mod tests {
         let response = response_with_room(room_id, room_response);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -2979,7 +2990,7 @@ mod tests {
         let response = response_with_room(room_id, room_response);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -3012,7 +3023,7 @@ mod tests {
             .push(make_global_account_data_event(DirectEventContent(direct_content)));
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -3028,7 +3039,7 @@ mod tests {
         let response = response_with_room(room_id_2, room_response);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -3097,7 +3108,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &requested_required_states,
                 &client.state_store_lock().lock().await,
             )
@@ -3155,7 +3166,7 @@ mod tests {
 
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &requested_required_states,
                 &client.state_store_lock().lock().await,
             )
@@ -3226,7 +3237,7 @@ mod tests {
         set_direct_with(&mut response, their_id.to_owned(), vec![room_id.to_owned()]);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -3246,7 +3257,7 @@ mod tests {
         let response = response_with_room(room_id, room);
         client
             .process_sliding_sync(
-                &response,
+                &response_to_stable(response.clone()),
                 &RequestedRequiredStates::default(),
                 &client.state_store_lock().lock().await,
             )
@@ -3350,6 +3361,16 @@ mod tests {
             RoomMemberEventContent::new(MembershipState::Invite),
             None,
         ));
+    }
+
+    /// In the stable version, the state of an invited room is in its invite
+    /// state.
+    fn move_required_state_to_invite_state(room: &mut http::response::Room) {
+        let required_state = std::mem::take(&mut room.required_state);
+
+        room.invite_state
+            .get_or_insert_default()
+            .extend(required_state.into_iter().map(Raw::cast_unchecked));
     }
 
     fn set_room_knocked(room: &mut http::response::Room, knocker: &UserId) {
