@@ -1209,9 +1209,9 @@ async fn test_back_paginate_thread_stored_without_its_start() {
     let f = EventFactory::new().room(room_id).sender(User::Alice);
     let reply = |id| f.text_msg("reply").event_id(id).in_thread(thread_root_id, thread_root_id);
 
-    // Two chunks of replies, without the thread root and without a gap: only the
-    // last chunk is loaded in memory, the first one comes from the store when
-    // paginating.
+    // Two chunks of replies, without the thread root and without a gap: only
+    // the last chunk is loaded in memory, the first one comes from the
+    // store when paginating.
     let event_cache_store = MemoryStore::new();
     event_cache_store
         .handle_linked_chunk_updates(
