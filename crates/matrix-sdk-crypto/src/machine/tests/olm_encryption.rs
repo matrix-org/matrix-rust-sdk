@@ -42,7 +42,7 @@ use crate::{
         tests::{self, megolm_sender_data::receive_to_device_event},
     },
     olm::utility::SignJson,
-    store::types::Changes,
+    store::{CryptoStore, types::Changes},
     types::{DeviceKeys, events::ToDeviceEvent},
 };
 
@@ -236,6 +236,11 @@ async fn olm_encryption_test_helper(use_fallback_key: bool) {
 
     assert_let!(AnyToDeviceEvent::Dummy(decrypted) = decrypted);
     assert_eq!(&decrypted.sender, alice.user_id());
+
+    // The new session must not be saved before the rest of the changes.
+    let sender_key = alice.identity_keys().curve25519.to_base64();
+    let saved_sessions = CryptoStore::get_sessions(&**bob.store(), &sender_key).await.unwrap();
+    assert!(saved_sessions.is_none());
 
     // Replaying the event should now result in a decryption failure.
     bob.store()
