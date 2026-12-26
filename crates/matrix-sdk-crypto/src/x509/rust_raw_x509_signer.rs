@@ -19,7 +19,7 @@ use matrix_sdk_common::BoxFuture;
 use ruma::UserId;
 use rustls::{
     SignatureScheme,
-    crypto::ring,
+    crypto::CryptoProvider,
     pki_types::{PrivateKeyDer, pem::PemObject},
     sign::SigningKey,
 };
@@ -72,16 +72,28 @@ pub enum RustX509SignError {
     /// There was an error loading the private key.
     #[error("failed to load private key {0}")]
     PrivateKeyLoad(rustls::Error),
+
+    /// No default [`rustls::crypto::CryptoProvider`] has been installed.
+    #[error("unable to get default rustls crypto provider")]
+    MissingCryptoProvider,
 }
 
 impl RustRawX509Signer {
     /// Create a new `RustRawX509Signer` from the supplied PEM data.
+    ///
+    /// The private key is loaded with the process-wide default
+    /// [`rustls::crypto::CryptoProvider`], which the application must have
+    /// installed beforehand (for example with
+    /// `rustls::crypto::aws_lc_rs::default_provider().install_default()`).
+    /// [`RustRawX509Verifier`](super::RustRawX509Verifier) relies on the same
+    /// default provider.
     pub fn new_from_pem_data(
         certificate_chain_pem: &str,
         private_key_pem: &str,
     ) -> Result<Self, RustX509SignError> {
-        #[allow(deprecated)]
-        let provider = ring::default_provider();
+        let Some(provider) = CryptoProvider::get_default() else {
+            return Err(RustX509SignError::MissingCryptoProvider);
+        };
 
         let private_key = PrivateKeyDer::from_pem_slice(private_key_pem.as_bytes())
             .map_err(RustX509SignError::PrivateKeyParse)?;
@@ -160,11 +172,12 @@ mod tests {
 
     use crate::x509::{
         RawX509Signer, raw_x509_signature::X509SignatureScheme,
-        rust_raw_x509_signer::RustRawX509Signer,
+        rust_raw_x509_signer::RustRawX509Signer, tests::set_up_default_crypto_provider,
     };
 
     #[async_test]
     async fn test_can_sign() {
+        set_up_default_crypto_provider();
         let x509_sign =
             RustRawX509Signer::new_from_pem_data(TEST_CERT_CHAIN, TEST_CERT_KEY).unwrap();
 
@@ -178,6 +191,7 @@ mod tests {
 
     #[test]
     fn test_can_get_validity() {
+        set_up_default_crypto_provider();
         let x509_sign =
             RustRawX509Signer::new_from_pem_data(TEST_CERT_CHAIN, TEST_CERT_KEY).unwrap();
 
