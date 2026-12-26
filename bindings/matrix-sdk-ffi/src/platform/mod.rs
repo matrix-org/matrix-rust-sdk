@@ -12,263 +12,32 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
-use std::sync::OnceLock;
 #[cfg(feature = "sentry")]
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ::tracing::info;
 #[cfg(feature = "sentry")]
 use ::tracing::warn;
-use tracing_appender::rolling::Rotation;
-#[cfg(feature = "sentry")]
 use tracing_core::Level;
-use tracing_core::Subscriber;
-use tracing_subscriber::{
-    EnvFilter, Layer, Registry,
-    field::RecordFields,
-    fmt::{
-        self, FormatEvent, FormatFields, FormattedFields,
-        format::{DefaultFields, Writer},
-        time::FormatTime,
-    },
-    layer::{Layered, SubscriberExt as _},
-    registry::LookupSpan,
-    reload::{self, Handle},
-    util::SubscriberInitExt as _,
+#[cfg(feature = "sentry")]
+use tracing_subscriber::layer::SubscriberExt;
+
+use crate::{
+    error::ClientError,
+    platform::{subscriber::SdkLogger, writer::MultiAccountWriter},
 };
 
-use crate::error::ClientError;
-
-/// Default maximum total size of all log files combined (10MB).
-const DEFAULT_MAX_TOTAL_SIZE_BYTES: u64 = 10 * 1024 * 1024;
-
-/// Default maximum age of log files in seconds (1 week).
-const DEFAULT_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
-
-mod rolling_writer;
+mod subscriber;
 pub mod tracing;
+mod writer;
 
 #[cfg(target_os = "android")]
 mod android_platform;
 
-use rolling_writer::SizeAndDateRollingWriter;
-
 #[cfg(feature = "sentry")]
 use self::tracing::BRIDGE_SPAN_NAME;
 use self::tracing::LogLevel;
-
-// Adjusted version of tracing_subscriber::fmt::Format
-struct EventFormatter {
-    display_timestamp: bool,
-    display_level: bool,
-}
-
-impl EventFormatter {
-    fn new() -> Self {
-        Self { display_timestamp: true, display_level: true }
-    }
-
-    #[cfg(target_os = "android")]
-    fn for_logcat() -> Self {
-        // Level and time are already captured by logcat separately
-        Self { display_timestamp: false, display_level: false }
-    }
-
-    fn format_timestamp(&self, writer: &mut fmt::format::Writer<'_>) -> std::fmt::Result {
-        if fmt::time::SystemTime.format_time(writer).is_err() {
-            writer.write_str("<unknown time>")?;
-        }
-        Ok(())
-    }
-
-    fn write_filename(
-        &self,
-        writer: &mut fmt::format::Writer<'_>,
-        filename: &str,
-    ) -> std::fmt::Result {
-        const CRATES_IO_PATH_MATCHER: &str = ".cargo/registry/src/index.crates.io";
-        let crates_io_filename = filename
-            .split_once(CRATES_IO_PATH_MATCHER)
-            .and_then(|(_, rest)| rest.split_once('/').map(|(_, rest)| rest));
-
-        if let Some(filename) = crates_io_filename {
-            writer.write_str("<crates.io>/")?;
-            writer.write_str(filename)
-        } else {
-            writer.write_str(filename)
-        }
-    }
-}
-
-impl<S, N> FormatEvent<S, N> for EventFormatter
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-{
-    fn format_event(
-        &self,
-        ctx: &fmt::FmtContext<'_, S, N>,
-        mut writer: fmt::format::Writer<'_>,
-        event: &tracing_core::Event<'_>,
-    ) -> std::fmt::Result {
-        let meta = event.metadata();
-
-        if self.display_timestamp {
-            self.format_timestamp(&mut writer)?;
-            writer.write_char(' ')?;
-        }
-
-        if self.display_level {
-            // For info and warn, add a padding space to the left
-            write!(writer, "{:>5} ", meta.level())?;
-        }
-
-        write!(writer, "{}: ", meta.target())?;
-
-        ctx.format_fields(writer.by_ref(), event)?;
-
-        if let Some(filename) = meta.file() {
-            writer.write_str(" | ")?;
-            self.write_filename(&mut writer, filename)?;
-            if let Some(line_number) = meta.line() {
-                write!(writer, ":{line_number}")?;
-            }
-        }
-
-        if let Some(scope) = ctx.event_scope() {
-            writer.write_str(" | spans: ")?;
-
-            let mut first = true;
-
-            for span in scope.from_root() {
-                if !first {
-                    writer.write_str(" > ")?;
-                }
-
-                first = false;
-
-                write!(writer, "{}", span.name())?;
-
-                if let Some(fields) = &span.extensions().get::<FormattedFields<N>>()
-                    && !fields.is_empty()
-                {
-                    write!(writer, "{{{fields}}}")?;
-                }
-            }
-        }
-
-        writeln!(writer)
-    }
-}
-
-// Another fields formatter is necessary because of this bug
-// https://github.com/tokio-rs/tracing/issues/1372. Using a new formatter for
-// the fields forces to record them in different span extensions, and thus
-// remove the duplicated fields in the span.
-#[derive(Default)]
-struct FieldsFormatterForFiles(DefaultFields);
-
-impl<'writer> FormatFields<'writer> for FieldsFormatterForFiles {
-    fn format_fields<R: RecordFields>(
-        &self,
-        writer: Writer<'writer>,
-        fields: R,
-    ) -> std::fmt::Result {
-        self.0.format_fields(writer, fields)
-    }
-}
-
-type ReloadHandle = Handle<
-    tracing_subscriber::fmt::Layer<
-        Layered<EnvFilter, Registry>,
-        FieldsFormatterForFiles,
-        EventFormatter,
-        SizeAndDateRollingWriter,
-    >,
-    Layered<EnvFilter, Registry>,
->;
-
-fn text_layers(
-    config: TracingConfiguration,
-) -> (impl Layer<Layered<EnvFilter, Registry>>, Option<ReloadHandle>) {
-    let (file_layer, reload_handle) = config
-        .write_to_files
-        .map(|c| {
-            let layer = make_file_layer(c);
-            reload::Layer::new(layer)
-        })
-        .unzip();
-
-    let layers = Layer::and_then(
-        file_layer,
-        config.write_to_stdout_or_system.then(|| {
-            // Another fields formatter is necessary because of this bug
-            // https://github.com/tokio-rs/tracing/issues/1372. Using a new
-            // formatter for the fields forces to record them in different span
-            // extensions, and thus remove the duplicated fields in the span.
-            #[derive(Default)]
-            struct FieldsFormatterFormStdoutOrSystem(DefaultFields);
-
-            impl<'writer> FormatFields<'writer> for FieldsFormatterFormStdoutOrSystem {
-                fn format_fields<R: RecordFields>(
-                    &self,
-                    writer: Writer<'writer>,
-                    fields: R,
-                ) -> std::fmt::Result {
-                    self.0.format_fields(writer, fields)
-                }
-            }
-
-            #[cfg(not(target_os = "android"))]
-            return fmt::layer()
-                .fmt_fields(FieldsFormatterFormStdoutOrSystem::default())
-                .event_format(EventFormatter::new())
-                // See comment above.
-                .with_ansi(false)
-                .with_writer(std::io::stderr);
-
-            #[cfg(target_os = "android")]
-            return fmt::layer()
-                .fmt_fields(FieldsFormatterFormStdoutOrSystem::default())
-                .event_format(EventFormatter::for_logcat())
-                // See comment above.
-                .with_ansi(false)
-                .with_writer(paranoid_android::AndroidLogMakeWriter::new(
-                    "org.matrix.rust.sdk".to_owned(),
-                ));
-        }),
-    );
-
-    (layers, reload_handle)
-}
-
-fn make_file_layer(
-    file_configuration: TracingFileConfiguration,
-) -> tracing_subscriber::fmt::Layer<
-    Layered<EnvFilter, Registry, Registry>,
-    FieldsFormatterForFiles,
-    EventFormatter,
-    SizeAndDateRollingWriter,
-> {
-    let writer = SizeAndDateRollingWriter::new(
-        &file_configuration.path,
-        file_configuration.file_prefix,
-        file_configuration.file_suffix.unwrap_or_else(|| String::from(".log")),
-        Rotation::HOURLY,
-        file_configuration.max_total_size_bytes.unwrap_or(DEFAULT_MAX_TOTAL_SIZE_BYTES),
-        file_configuration.max_age_seconds.unwrap_or(DEFAULT_MAX_AGE_SECONDS),
-    )
-    .expect("Failed to create a rolling file appender.");
-
-    fmt::layer()
-        .fmt_fields(FieldsFormatterForFiles::default())
-        .event_format(EventFormatter::new())
-        // EventFormatter doesn't support ANSI colors anyways, but the default
-        // field formatter does, which is unhelpful for iOS + Android logs, but
-        // enabled by default.
-        .with_ansi(false)
-        .with_writer(writer)
-}
 
 /// Configuration to save logs to (rotated) log-files.
 #[derive(uniffi::Record)]
@@ -306,7 +75,7 @@ pub struct TracingFileConfiguration {
     max_age_seconds: Option<u64>,
 }
 
-#[derive(PartialEq, PartialOrd)]
+#[derive(PartialEq, PartialOrd, Clone)]
 enum LogTarget {
     // External crates.
     Hyper,
@@ -345,39 +114,43 @@ enum LogTarget {
 
     // SDK search modules
     MatrixSdkSearch,
+
+    // A custom user provided log target.
+    Custom(String),
 }
 
 impl LogTarget {
-    fn as_str(&self) -> &'static str {
+    fn as_str(&self) -> &str {
         match self {
-            LogTarget::Hyper => "hyper",
-            LogTarget::MatrixSdkFfi => "matrix_sdk_ffi",
-            LogTarget::MatrixSdkBaseEventCache => "matrix_sdk_base::event_cache",
-            LogTarget::MatrixSdkBaseSlidingSync => "matrix_sdk_base::sliding_sync",
-            LogTarget::MatrixSdkBaseStoreAmbiguityMap => "matrix_sdk_base::store::ambiguity_map",
-            LogTarget::MatrixSdkBaseResponseProcessors => "matrix_sdk_base::response_processors",
-            LogTarget::MatrixSdkCommonCrossProcessLock => "matrix_sdk_common::cross_process_lock",
-            LogTarget::MatrixSdkCommonDeserializedResponses => {
+            Self::Hyper => "hyper",
+            Self::MatrixSdkFfi => "matrix_sdk_ffi",
+            Self::MatrixSdkBaseEventCache => "matrix_sdk_base::event_cache",
+            Self::MatrixSdkBaseSlidingSync => "matrix_sdk_base::sliding_sync",
+            Self::MatrixSdkBaseStoreAmbiguityMap => "matrix_sdk_base::store::ambiguity_map",
+            Self::MatrixSdkBaseResponseProcessors => "matrix_sdk_base::response_processors",
+            Self::MatrixSdkCommonCrossProcessLock => "matrix_sdk_common::cross_process_lock",
+            Self::MatrixSdkCommonDeserializedResponses => {
                 "matrix_sdk_common::deserialized_responses"
             }
-            LogTarget::MatrixSdk => "matrix_sdk",
-            LogTarget::MatrixSdkClient => "matrix_sdk::client",
-            LogTarget::MatrixSdkCrypto => "matrix_sdk_crypto",
-            LogTarget::MatrixSdkCryptoIdentitiesManager => "matrix_sdk_crypto::identities::manager",
-            LogTarget::MatrixSdkCryptoAccount => "matrix_sdk_crypto::olm::account",
-            LogTarget::MatrixSdkOauth => "matrix_sdk::authentication::oauth",
-            LogTarget::MatrixSdkHttpClient => "matrix_sdk::http_client",
-            LogTarget::MatrixSdkSlidingSync => "matrix_sdk::sliding_sync",
-            LogTarget::MatrixSdkEventCache => "matrix_sdk::event_cache",
-            LogTarget::MatrixSdkEventCacheBackPagination => {
+            Self::MatrixSdk => "matrix_sdk",
+            Self::MatrixSdkClient => "matrix_sdk::client",
+            Self::MatrixSdkCrypto => "matrix_sdk_crypto",
+            Self::MatrixSdkCryptoIdentitiesManager => "matrix_sdk_crypto::identities::manager",
+            Self::MatrixSdkCryptoAccount => "matrix_sdk_crypto::olm::account",
+            Self::MatrixSdkOauth => "matrix_sdk::authentication::oauth",
+            Self::MatrixSdkHttpClient => "matrix_sdk::http_client",
+            Self::MatrixSdkSlidingSync => "matrix_sdk::sliding_sync",
+            Self::MatrixSdkEventCache => "matrix_sdk::event_cache",
+            Self::MatrixSdkEventCacheBackPagination => {
                 "matrix_sdk::event_cache::back_pagination_queue"
             }
-            LogTarget::MatrixSdkLatestEvents => "matrix_sdk::latest_events",
-            LogTarget::MatrixSdkSendQueue => "matrix_sdk::send_queue",
-            LogTarget::MatrixSdkEventCacheStore => "matrix_sdk_sqlite::event_cache_store",
-            LogTarget::MatrixSdkUiTimeline => "matrix_sdk_ui::timeline",
-            LogTarget::MatrixSdkUiNotificationClient => "matrix_sdk_ui::notification_client",
-            LogTarget::MatrixSdkSearch => "matrix_sdk_search",
+            Self::MatrixSdkLatestEvents => "matrix_sdk::latest_events",
+            Self::MatrixSdkSendQueue => "matrix_sdk::send_queue",
+            Self::MatrixSdkEventCacheStore => "matrix_sdk_sqlite::event_cache_store",
+            Self::MatrixSdkUiTimeline => "matrix_sdk_ui::timeline",
+            Self::MatrixSdkUiNotificationClient => "matrix_sdk_ui::notification_client",
+            Self::MatrixSdkSearch => "matrix_sdk_search",
+            Self::Custom(x) => x,
         }
     }
 }
@@ -485,7 +258,7 @@ struct SentryLoggingCtx {
 }
 
 struct LoggingCtx {
-    reload_handle: Option<ReloadHandle>,
+    writer: Option<Arc<Mutex<MultiAccountWriter>>>,
     #[cfg(feature = "sentry")]
     sentry: Option<SentryLoggingCtx>,
 }
@@ -527,26 +300,47 @@ pub struct SentryConfig {
 }
 
 impl TracingConfiguration {
+    fn compute_log_levels(&self) -> Vec<(LogTarget, Level)> {
+        let global_level = self.log_level;
+
+        DEFAULT_TARGET_LOG_LEVELS
+            .iter()
+            .map(|(target, default_level)| {
+                let level = if IMMUTABLE_LOG_TARGETS.contains(target) {
+                    // If the target is immutable, keep the log level.
+                    *default_level
+                } else if self.trace_log_packs.iter().any(|pack| pack.targets().contains(target)) {
+                    // If a log pack includes that target, set the associated
+                    // log level to TRACE.
+                    LogLevel::Trace
+                } else if *default_level > global_level {
+                    // If the default level is more verbose than the global
+                    // level, keep the default.
+                    *default_level
+                } else {
+                    // Otherwise, use the global level.
+                    global_level
+                };
+
+                (target.clone(), level.to_tracing_level())
+            })
+            // Append the extra targets requested by the client.
+            .chain(
+                self.extra_targets
+                    .iter()
+                    .map(|x| (LogTarget::Custom(x.to_owned()), self.log_level.to_tracing_level())),
+            )
+            .collect()
+    }
+
     /// Sets up the tracing configuration and return a [`Logger`] instance
     /// holding onto it.
     #[cfg_attr(not(feature = "sentry"), allow(unused_mut))]
-    fn build(mut self) -> LoggingCtx {
-        // Show full backtraces, if we run into panics.
-        //
-        // FIXME: Use safe API for this once stable. Tracking issue:
-        // https://github.com/rust-lang/rust/issues/93346
-        unsafe {
-            std::env::set_var("RUST_BACKTRACE", "1");
-        }
+    fn build(mut self) -> Result<LoggingCtx, ClientError> {
+        let log_levels = self.compute_log_levels();
 
-        // Log panics.
-        log_panics::init();
-
-        let env_filter = build_tracing_filter(&self);
-
-        let logging_ctx;
         #[cfg(feature = "sentry")]
-        {
+        let (registry, sentry_logging_ctx) = {
             // Prepare the Sentry layer, if a DSN is provided.
             let (sentry_layer, sentry_logging_ctx) =
                 if let Some(sentry_config) = self.sentry_config.take() {
@@ -613,67 +407,33 @@ impl TracingConfiguration {
                 } else {
                     (None, None)
                 };
-            let (text_layers, reload_handle) = crate::platform::text_layers(self);
 
-            tracing_subscriber::registry()
-                .with(tracing_subscriber::EnvFilter::new(&env_filter))
-                .with(text_layers)
-                .with(sentry_layer)
-                .init();
-            logging_ctx = LoggingCtx { reload_handle, sentry: sentry_logging_ctx };
-        }
-        #[cfg(not(feature = "sentry"))]
-        {
-            let (text_layers, reload_handle) = crate::platform::text_layers(self);
-            tracing_subscriber::registry()
-                .with(tracing_subscriber::EnvFilter::new(&env_filter))
-                .with(text_layers)
-                .init();
-            logging_ctx = LoggingCtx { reload_handle };
-        }
-
-        // Log the log levels 🧠.
-        info!(env_filter, "Logging has been set up");
-
-        logging_ctx
-    }
-}
-
-fn build_tracing_filter(config: &TracingConfiguration) -> String {
-    // We are intentionally not setting a global log level because we don't want
-    // to risk third party crates logging sensitive information. As such we need
-    // to make sure that panics will be properly logged. On 2025-01-08,
-    // `log_panics` uses the `panic` target, at the error log level.
-    let mut filters = vec!["panic=error".to_owned()];
-
-    let global_level = config.log_level;
-
-    DEFAULT_TARGET_LOG_LEVELS.iter().for_each(|(target, default_level)| {
-        let level = if IMMUTABLE_LOG_TARGETS.contains(target) {
-            // If the target is immutable, keep the log level.
-            *default_level
-        } else if config.trace_log_packs.iter().any(|pack| pack.targets().contains(target)) {
-            // If a log pack includes that target, set the associated log level
-            // to TRACE.
-            LogLevel::Trace
-        } else if *default_level > global_level {
-            // If the default level is more verbose than the global level, keep
-            // the default.
-            *default_level
-        } else {
-            // Otherwise, use the global level.
-            global_level
+            (tracing_subscriber::registry().with(sentry_layer), sentry_logging_ctx)
         };
 
-        filters.push(format!("{}={}", target.as_str(), level.as_str()));
-    });
+        #[cfg(not(feature = "sentry"))]
+        let registry = tracing_subscriber::registry();
 
-    // Finally append the extra targets requested by the client.
-    for target in &config.extra_targets {
-        filters.push(format!("{}={}", target, config.log_level.as_str()));
+        let writer = if let Some(tfc) = self.write_to_files {
+            Some(Arc::new(Mutex::new(MultiAccountWriter::new(tfc).map_err(ClientError::from_err)?)))
+        } else {
+            None
+        };
+
+        let ret = LoggingCtx {
+            writer: writer.clone(),
+            #[cfg(feature = "sentry")]
+            sentry: sentry_logging_ctx,
+        };
+
+        let logger = SdkLogger::new(registry, log_levels, writer, self.write_to_stdout_or_system);
+
+        ::tracing::subscriber::set_global_default(logger).map_err(ClientError::from_err)?;
+
+        info!("Logging has been set up");
+
+        Ok(ret)
     }
-
-    filters.join(",")
 }
 
 /// Sets up logs and the tokio runtime for the current application.
@@ -693,7 +453,7 @@ pub fn init_platform(
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        LOGGING.set(config.build()).map_err(|_| ClientError::Generic {
+        LOGGING.set(config.build()?).map_err(|_| ClientError::Generic {
             msg: "logger already initialized".to_owned(),
             details: None,
         })?;
@@ -726,7 +486,7 @@ pub fn enable_sentry_logging(enabled: bool) {
         // Can't use log statements here, since logging hasn't been enabled yet
         // 🧠
         eprintln!("Logging hasn't been enabled yet");
-    };
+    }
 }
 
 /// Updates the tracing subscriber with a new file writer based on the provided
@@ -745,15 +505,14 @@ pub fn reload_tracing_file_writer(
         });
     };
 
-    let Some(reload_handle) = logging_context.reload_handle.as_ref() else {
+    let Some(writer) = logging_context.writer.as_ref() else {
         return Err(ClientError::Generic {
             msg: "Logging wasn't initialized with a file config".to_owned(),
             details: None,
         });
     };
 
-    let layer = make_file_layer(configuration);
-    reload_handle.reload(layer).map_err(|error| ClientError::Generic {
+    writer.lock().unwrap().reconfigure(configuration).map_err(|error| ClientError::Generic {
         msg: format!("Failed to reload file config: {error}"),
         details: None,
     })
@@ -803,180 +562,4 @@ fn setup_lightweight_tokio_runtime() {
 
         builder
     }));
-}
-
-#[cfg(test)]
-mod tests {
-    use similar_asserts::assert_eq;
-
-    use super::build_tracing_filter;
-    use crate::platform::TraceLogPacks;
-
-    #[test]
-    fn test_default_tracing_filter() {
-        let config = super::TracingConfiguration {
-            log_level: super::LogLevel::Error,
-            trace_log_packs: Vec::new(),
-            extra_targets: vec!["super_duper_app".to_owned()],
-            write_to_stdout_or_system: true,
-            write_to_files: None,
-            #[cfg(feature = "sentry")]
-            sentry_config: None,
-        };
-
-        let filter = build_tracing_filter(&config);
-
-        assert_eq!(
-            filter,
-            r#"panic=error,
-            hyper=warn,
-            matrix_sdk_ffi=info,
-            matrix_sdk=info,
-            matrix_sdk::client=trace,
-            matrix_sdk_crypto=debug,
-            matrix_sdk_crypto::identities::manager=info,
-            matrix_sdk_crypto::olm::account=trace,
-            matrix_sdk::authentication::oauth=trace,
-            matrix_sdk::http_client=debug,
-            matrix_sdk::sliding_sync=info,
-            matrix_sdk_base::sliding_sync=info,
-            matrix_sdk_ui::timeline=info,
-            matrix_sdk::send_queue=info,
-            matrix_sdk::event_cache=info,
-            matrix_sdk::event_cache::back_pagination_queue=info,
-            matrix_sdk::latest_events=info,
-            matrix_sdk_base::event_cache=info,
-            matrix_sdk_sqlite::event_cache_store=info,
-            matrix_sdk_common::cross_process_lock=warn,
-            matrix_sdk_common::deserialized_responses=warn,
-            matrix_sdk_base::store::ambiguity_map=warn,
-            matrix_sdk_ui::notification_client=info,
-            matrix_sdk_base::response_processors=info,
-            matrix_sdk_search=info,
-            super_duper_app=error"#
-                .split('\n')
-                .map(|s| s.trim())
-                .collect::<Vec<_>>()
-                .join("")
-        );
-    }
-
-    #[test]
-    fn test_trace_tracing_filter() {
-        let config = super::TracingConfiguration {
-            log_level: super::LogLevel::Trace,
-            trace_log_packs: Vec::new(),
-            extra_targets: vec!["super_duper_app".to_owned(), "some_other_span".to_owned()],
-            write_to_stdout_or_system: true,
-            write_to_files: None,
-            #[cfg(feature = "sentry")]
-            sentry_config: None,
-        };
-
-        let filter = build_tracing_filter(&config);
-
-        assert_eq!(
-            filter,
-            r#"panic=error,
-            hyper=warn,
-            matrix_sdk_ffi=info,
-            matrix_sdk=info,
-            matrix_sdk::client=trace,
-            matrix_sdk_crypto=trace,
-            matrix_sdk_crypto::identities::manager=trace,
-            matrix_sdk_crypto::olm::account=trace,
-            matrix_sdk::authentication::oauth=trace,
-            matrix_sdk::http_client=trace,
-            matrix_sdk::sliding_sync=trace,
-            matrix_sdk_base::sliding_sync=trace,
-            matrix_sdk_ui::timeline=trace,
-            matrix_sdk::send_queue=trace,
-            matrix_sdk::event_cache=trace,
-            matrix_sdk::event_cache::back_pagination_queue=trace,
-            matrix_sdk::latest_events=trace,
-            matrix_sdk_base::event_cache=trace,
-            matrix_sdk_sqlite::event_cache_store=trace,
-            matrix_sdk_common::cross_process_lock=warn,
-            matrix_sdk_common::deserialized_responses=trace,
-            matrix_sdk_base::store::ambiguity_map=warn,
-            matrix_sdk_ui::notification_client=trace,
-            matrix_sdk_base::response_processors=trace,
-            matrix_sdk_search=trace,
-            super_duper_app=trace,
-            some_other_span=trace"#
-                .split('\n')
-                .map(|s| s.trim())
-                .collect::<Vec<_>>()
-                .join("")
-        );
-    }
-
-    #[test]
-    fn test_trace_log_packs() {
-        let config = super::TracingConfiguration {
-            log_level: super::LogLevel::Info,
-            trace_log_packs: vec![TraceLogPacks::EventCache, TraceLogPacks::SendQueue],
-            extra_targets: vec!["super_duper_app".to_owned()],
-            write_to_stdout_or_system: true,
-            write_to_files: None,
-            #[cfg(feature = "sentry")]
-            sentry_config: None,
-        };
-
-        let filter = build_tracing_filter(&config);
-
-        assert_eq!(
-            filter,
-            r#"panic=error,
-            hyper=warn,
-            matrix_sdk_ffi=info,
-            matrix_sdk=info,
-            matrix_sdk::client=trace,
-            matrix_sdk_crypto=debug,
-            matrix_sdk_crypto::identities::manager=info,
-            matrix_sdk_crypto::olm::account=trace,
-            matrix_sdk::authentication::oauth=trace,
-            matrix_sdk::http_client=debug,
-            matrix_sdk::sliding_sync=info,
-            matrix_sdk_base::sliding_sync=info,
-            matrix_sdk_ui::timeline=info,
-            matrix_sdk::send_queue=trace,
-            matrix_sdk::event_cache=trace,
-            matrix_sdk::event_cache::back_pagination_queue=info,
-            matrix_sdk::latest_events=info,
-            matrix_sdk_base::event_cache=trace,
-            matrix_sdk_sqlite::event_cache_store=trace,
-            matrix_sdk_common::cross_process_lock=warn,
-            matrix_sdk_common::deserialized_responses=trace,
-            matrix_sdk_base::store::ambiguity_map=warn,
-            matrix_sdk_ui::notification_client=info,
-            matrix_sdk_base::response_processors=info,
-            matrix_sdk_search=info,
-            super_duper_app=info"#
-                .split('\n')
-                .map(|s| s.trim())
-                .collect::<Vec<_>>()
-                .join("")
-        );
-    }
-
-    /// The `BackPagination` pack only bumps its own target, not the rest of the
-    /// `EventCache` pack.
-    #[test]
-    fn test_trace_log_pack_back_pagination_is_standalone() {
-        let config = super::TracingConfiguration {
-            log_level: super::LogLevel::Info,
-            trace_log_packs: vec![TraceLogPacks::BackPagination],
-            extra_targets: Vec::new(),
-            write_to_stdout_or_system: true,
-            write_to_files: None,
-            #[cfg(feature = "sentry")]
-            sentry_config: None,
-        };
-
-        let filter = build_tracing_filter(&config);
-
-        assert!(filter.contains("matrix_sdk::event_cache::back_pagination_queue=trace"));
-        assert!(filter.contains("matrix_sdk::event_cache=info"));
-    }
 }
