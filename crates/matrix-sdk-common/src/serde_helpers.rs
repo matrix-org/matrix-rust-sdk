@@ -36,6 +36,12 @@ struct RelatesTo {
     event_id: Option<OwnedEventId>,
 }
 
+#[derive(Deserialize)]
+struct RelatesToWithoutEventId {
+    #[serde(rename = "rel_type")]
+    rel_type: RelationType,
+}
+
 #[allow(missing_debug_implementations)]
 #[derive(Deserialize)]
 struct SimplifiedContent {
@@ -70,6 +76,21 @@ pub fn extract_thread_root_from_content(
 /// during deserialization.
 pub fn extract_thread_root(event: &Raw<AnySyncTimelineEvent>) -> Option<OwnedEventId> {
     extract_thread_root_from_content(event.get_field("content").ok().flatten()?)
+}
+
+/// Variant of [`extract_thread_root`] which doesn't return the thread ID if
+/// any: only `true` or `false`.
+///
+/// This is faster than `extract_thread_root(event).is_some()` for example.
+pub fn has_thread_root(event: &Raw<AnySyncTimelineEvent>) -> bool {
+    let Ok(Some(content)) = event.get_field::<Raw<AnyMessageLikeEventContent>>("content") else {
+        return false;
+    };
+    let Ok(Some(relates_to)) = content.get_field::<RelatesToWithoutEventId>("m.relates_to") else {
+        return false;
+    };
+
+    relates_to.rel_type == RelationType::Thread
 }
 
 /// Try to extract the type and target of a relation, from a raw timeline event,
@@ -187,6 +208,7 @@ mod tests {
     use super::{
         MilliSecondsSinceUnixEpoch, Raw, RelationType, extract_bundled_thread,
         extract_is_thread_root, extract_relation, extract_thread_root, extract_timestamp,
+        has_thread_root,
     };
 
     #[test]
@@ -213,6 +235,7 @@ mod tests {
         .unwrap()
         .cast_unchecked();
 
+        assert!(has_thread_root(&event));
         let observed_thread_root = extract_thread_root(&event);
         assert_eq!(observed_thread_root.as_deref(), Some(thread_root));
         let observed_relation = extract_relation(&event).unwrap();
@@ -229,6 +252,7 @@ mod tests {
         .unwrap()
         .cast_unchecked();
 
+        assert!(has_thread_root(&event).not());
         let observed_thread_root = extract_thread_root(&event);
         assert_matches!(observed_thread_root, None);
         assert_matches!(extract_relation(&event), None);
@@ -247,6 +271,7 @@ mod tests {
         .unwrap()
         .cast_unchecked();
 
+        assert!(has_thread_root(&event).not());
         let observed_thread_root = extract_thread_root(&event);
         assert_matches!(observed_thread_root, None);
         assert_matches!(extract_relation(&event), None);
@@ -269,6 +294,7 @@ mod tests {
         .unwrap()
         .cast_unchecked();
 
+        assert!(has_thread_root(&event).not());
         let observed_thread_root = extract_thread_root(&event);
         assert_matches!(observed_thread_root, None);
         let observed_relation = extract_relation(&event).unwrap();
