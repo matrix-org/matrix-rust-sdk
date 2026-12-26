@@ -12,8 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::{Arc, OnceLock};
+
 use ruma::EventId;
-use tantivy::{IndexWriter, TantivyDocument, TantivyError, Term};
+use tantivy::{
+    IndexWriter, SegmentMeta, TantivyDocument, TantivyError, Term,
+    merge_policy::{LogMergePolicy, MergeCandidate, MergePolicy},
+};
 
 use crate::{
     OpStamp,
@@ -21,15 +26,26 @@ use crate::{
     schema::{MatrixSearchIndexSchema, RoomMessageSchema},
 };
 
+#[derive(Clone, Debug, Default)]
+struct PostCommitMergePolicy(Arc<OnceLock<LogMergePolicy>>);
+
+impl MergePolicy for PostCommitMergePolicy {
+    fn compute_merge_candidates(&self, segments: &[SegmentMeta]) -> Vec<MergeCandidate> {
+        self.0.get().map_or_else(Vec::new, |policy| policy.compute_merge_candidates(segments))
+    }
+}
+
 pub(crate) struct SearchIndexWriter {
     inner: IndexWriter,
-    last_commit_opstamp: OpStamp,
+    merge_policy: PostCommitMergePolicy,
     schema: RoomMessageSchema,
 }
 
 impl SearchIndexWriter {
     pub(crate) fn new(writer: IndexWriter, schema: RoomMessageSchema) -> Self {
-        Self { last_commit_opstamp: writer.commit_opstamp(), inner: writer, schema }
+        let merge_policy = PostCommitMergePolicy::default();
+        writer.set_merge_policy(Box::new(merge_policy.clone()));
+        Self { inner: writer, merge_policy, schema }
     }
 
     pub(crate) fn add(&self, document: TantivyDocument) -> Result<OpStamp, IndexError> {
@@ -42,8 +58,13 @@ impl SearchIndexWriter {
     }
 
     pub(crate) fn commit(&mut self) -> Result<OpStamp, TantivyError> {
-        self.last_commit_opstamp = self.inner.commit()?; // TODO: This is blocking. Handle it.
-        Ok(self.last_commit_opstamp)
+        let prepared = self.inner.prepare_commit()?; // TODO: This is blocking. Handle it.
+        self.merge_policy.0.get_or_init(|| {
+            let mut policy = LogMergePolicy::default();
+            policy.set_min_num_segments(2);
+            policy
+        });
+        prepared.commit()
     }
 
     pub(crate) fn wait_merging_threads(self) -> Result<(), TantivyError> {
