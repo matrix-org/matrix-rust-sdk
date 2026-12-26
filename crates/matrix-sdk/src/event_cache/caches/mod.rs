@@ -90,12 +90,14 @@ struct CachesInternals {
 
 impl Caches {
     /// Create a new [`Caches`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         weak_client: &WeakClient,
         room_id: &RoomId,
         generic_update_sender: Sender<room::RoomEventCacheGenericUpdate>,
         linked_chunk_update_sender: room::LinkedChunkUpdateSender,
         auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+        stale_thread_summaries_sender: mpsc::UnboundedSender<room::StaleThreadSummaries>,
         state: &states::StateLock,
         back_pagination_queue: Option<BackPaginationQueue>,
     ) -> Result<Self> {
@@ -161,6 +163,7 @@ impl Caches {
             room_state,
             pagination_status,
             auto_shrink_sender.clone(),
+            stale_thread_summaries_sender,
             update_sender,
         );
 
