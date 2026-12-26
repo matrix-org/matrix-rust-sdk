@@ -6,14 +6,18 @@ use eyeball_im::VectorDiff;
 use imbl::Vector;
 use matrix_sdk::{
     Client, ThreadingSupport, assert_let_timeout,
+    cross_process_lock::CrossProcessLockConfig,
     deserialized_responses::TimelineEvent,
     event_cache::{RoomEventCacheUpdate, Subscriber, ThreadEventCacheUpdate, TimelineVectorDiffs},
+    linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
     sleep::sleep,
+    store::StoreConfig,
     test_utils::{
         assert_event_matches_msg,
         mocks::{MatrixMockServer, RoomRelationsResponseTemplate},
     },
 };
+use matrix_sdk_base::event_cache::store::{EventCacheStore, MemoryStore};
 use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory};
 use ruma::{
     OwnedEventId, OwnedRoomId, event_id,
@@ -1191,4 +1195,106 @@ async fn test_reaction_on_thread_root_reaches_thread_timeline() {
     assert_let!(VectorDiff::Append { values: new_events } = &diffs[0]);
     assert_eq!(new_events.len(), 1);
     assert_eq!(new_events[0].event_id(), Some(reaction_id));
+}
+
+/// Test that a thread reloaded from the store is back-paginated from the
+/// network when its first chunk on disk doesn't start with the thread root.
+///
+/// This happens when replies arrived through sync before the thread was ever
+/// back-paginated: they are stored without a gap before them.
+#[async_test]
+async fn test_back_paginate_thread_stored_without_its_start() {
+    let room_id = TestRoom::Default;
+    let thread_root_id = event_id!("$thread_root");
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
+    let reply = |id| f.text_msg("reply").event_id(id).in_thread(thread_root_id, thread_root_id);
+
+    // Two chunks of replies, without the thread root and without a gap: only
+    // the last chunk is loaded in memory, the first one comes from the
+    // store when paginating.
+    let event_cache_store = MemoryStore::new();
+    event_cache_store
+        .handle_linked_chunk_updates(
+            LinkedChunkId::Thread(room_id.into(), thread_root_id),
+            vec![
+                Update::NewItemsChunk { previous: None, new: ChunkIdentifier::new(0), next: None },
+                Update::PushItems {
+                    at: Position::new(ChunkIdentifier::new(0), 0),
+                    items: vec![
+                        reply(event_id!("$1")).into_event(),
+                        reply(event_id!("$2")).into_event(),
+                    ],
+                },
+                Update::NewItemsChunk {
+                    previous: Some(ChunkIdentifier::new(0)),
+                    new: ChunkIdentifier::new(1),
+                    next: None,
+                },
+                Update::PushItems {
+                    at: Position::new(ChunkIdentifier::new(1), 0),
+                    items: vec![reply(event_id!("$3")).into_event()],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder
+                .with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+                .store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+        })
+        .build()
+        .await;
+
+    let _ = server.sync_joined_room(&client, room_id).await;
+    let (thread_event_cache, _drop_handles) =
+        client.event_cache().unwrap().thread(room_id.into(), thread_root_id).await.unwrap();
+
+    // The thread has older replies on the server, before the stored ones.
+    server
+        .mock_room_relations()
+        .match_target_event(thread_root_id.to_owned())
+        .ok(RoomRelationsResponseTemplate::default().events(vec![
+            reply(event_id!("$3")),
+            reply(event_id!("$2")),
+            reply(event_id!("$1")),
+            reply(event_id!("$0")),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    server
+        .mock_room_event()
+        .match_event_id()
+        .ok(f.text_msg("Thread root").event_id(thread_root_id).into())
+        .mock_once()
+        .mount()
+        .await;
+
+    // The start of the thread is reached only once the network was paginated.
+    let mut reached_start = false;
+    for _ in 0..5 {
+        reached_start =
+            thread_event_cache.pagination().run_backwards_once(10).await.unwrap().reached_start;
+        if reached_start {
+            break;
+        }
+    }
+    assert!(reached_start);
+
+    let (events, _) = thread_event_cache.subscribe().await.unwrap();
+    let event_ids = events.iter().filter_map(|event| event.event_id()).collect::<Vec<_>>();
+    assert_eq!(
+        event_ids,
+        [thread_root_id, event_id!("$0"), event_id!("$1"), event_id!("$2"), event_id!("$3")]
+    );
 }
