@@ -150,6 +150,14 @@ enum WasmFeatureSet {
     MatrixSdkIndexeddbStoresNoCrypto,
     /// Check `matrix-sdk` crate with `indexeddb` and `e2e-encryption` features
     MatrixSdkIndexeddbStores,
+    /// Check `matrix-sdk` crate with `sqlite` feature (but not
+    /// `e2e-encryption`)
+    MatrixSdkSqliteStoresNoCrypto,
+    /// Check `matrix-sdk` crate with `sqlite` and `e2e-encryption` features
+    MatrixSdkSqliteStores,
+    /// Check `matrix-sdk-sqlite` crate with all store features (`memvfs` in
+    /// Node.js and OPFS `sahpool` in browsers)
+    Sqlite,
     /// Check `matrix-sdk-indexeddb` crate with all features
     IndexeddbAllFeatures,
     /// Check `matrix-sdk-indexeddb` crate with `e2e-encryption` feature
@@ -381,6 +389,18 @@ fn run_wasm_checks(cmd: Option<WasmFeatureSet>) -> Result<()> {
             WasmFeatureSet::MatrixSdkIndexeddbStores,
             "-p matrix-sdk --no-default-features --features js,indexeddb,e2e-encryption",
         ),
+        (
+            WasmFeatureSet::MatrixSdkSqliteStoresNoCrypto,
+            "-p matrix-sdk --no-default-features --features js,sqlite",
+        ),
+        (
+            WasmFeatureSet::MatrixSdkSqliteStores,
+            "-p matrix-sdk --no-default-features --features js,sqlite,e2e-encryption",
+        ),
+        (
+            WasmFeatureSet::Sqlite,
+            "-p matrix-sdk-sqlite --features js,crypto-store,experimental-encrypted-state-events,experimental-push-secrets,testing --all-targets",
+        ),
         (WasmFeatureSet::IndexeddbAllFeatures, "-p matrix-sdk-indexeddb"),
         (
             WasmFeatureSet::IndexeddbCrypto,
@@ -442,6 +462,17 @@ fn run_wasm_pack_tests(cmd: Option<WasmFeatureSet>, runner: WasmTestRunner) -> R
                 "--no-default-features --features js,indexeddb,e2e-encryption,testing --lib",
             ),
         ),
+        (
+            WasmFeatureSet::MatrixSdkSqliteStoresNoCrypto,
+            ("crates/matrix-sdk", "--no-default-features --features js,sqlite --lib"),
+        ),
+        (
+            WasmFeatureSet::MatrixSdkSqliteStores,
+            (
+                "crates/matrix-sdk",
+                "--no-default-features --features js,sqlite,e2e-encryption,testing --lib",
+            ),
+        ),
         (WasmFeatureSet::IndexeddbAllFeatures, ("crates/matrix-sdk-indexeddb", "")),
         (
             WasmFeatureSet::IndexeddbCrypto,
@@ -483,7 +514,44 @@ fn run_wasm_pack_tests(cmd: Option<WasmFeatureSet>, runner: WasmTestRunner) -> R
         Ok::<_, xshell::Error>(())
     };
 
+    let run_sqlite = |runner: WasmTestRunner| {
+        let _pwd = sh.push_dir("crates/matrix-sdk-sqlite");
+
+        cmd!(sh, "pwd").run()?;
+
+        // Run `memvfs` unit/integration tests in Node.js.
+        if matches!(runner, WasmTestRunner::All | WasmTestRunner::Node) {
+            cmd!(sh, "wasm-pack test --node -- --features js,crypto-store,testing --lib")
+                .env(WASM_TIMEOUT_ENV_KEY, WASM_TIMEOUT_VALUE)
+                .run()?;
+        }
+
+        // Run OPFS `sahpool` tests in headless browsers (Dedicated Worker).
+        if matches!(runner, WasmTestRunner::All | WasmTestRunner::Firefox) {
+            cmd!(
+                sh,
+                "wasm-pack test --firefox --headless -- --features js,crypto-store,testing --test sahpool"
+            )
+            .env(WASM_TIMEOUT_ENV_KEY, WASM_TIMEOUT_VALUE)
+            .run()?;
+        }
+
+        if matches!(runner, WasmTestRunner::All | WasmTestRunner::Chrome) {
+            cmd!(
+                sh,
+                "wasm-pack test --chrome --headless -- --features js,crypto-store,testing --test sahpool"
+            )
+            .env(WASM_TIMEOUT_ENV_KEY, WASM_TIMEOUT_VALUE)
+            .run()?;
+        }
+
+        Ok::<_, xshell::Error>(())
+    };
+
     match cmd {
+        Some(WasmFeatureSet::Sqlite) => {
+            run_sqlite(runner)?;
+        }
         Some(cmd) => {
             run(runner, args[&cmd])?;
         }
@@ -491,6 +559,7 @@ fn run_wasm_pack_tests(cmd: Option<WasmFeatureSet>, runner: WasmTestRunner) -> R
             for &arg_set in args.values() {
                 run(runner, arg_set)?;
             }
+            run_sqlite(runner)?;
         }
     }
 

@@ -35,15 +35,13 @@ use std::{
 use deadpool::managed::PoolConfig;
 use tracing::{error, info, warn};
 
+use super::INCREMENTAL_AUTO_VACUUM;
 use crate::{
     RuntimeConfig,
     connection::{self, Pool, SqliteConnections},
     error::{Error, Result},
     utils::SqliteAsyncConnExt as _,
 };
-
-/// The value of `PRAGMA auto_vacuum` for `INCREMENTAL`.
-pub(crate) const INCREMENTAL_AUTO_VACUUM: u8 = 2;
 
 /// Suffix of the file the compacted copy of a database is written to.
 const COMPACTED_COPY_SUFFIX: &str = "-vacuum";
@@ -71,7 +69,10 @@ const MIN_REMAINING_DISK_SPACE: u64 = 50 * 1024 * 1024;
 /// Failing to convert the database isn't fatal: the database keeps working
 /// without auto-vacuum, and the conversion will be tried again the next time
 /// the store is opened.
-pub(crate) async fn convert_to_incremental_auto_vacuum(pool: &Pool, runtime_config: RuntimeConfig) {
+pub(crate) async fn convert_to_incremental_auto_vacuum(
+    pool: &Pool,
+    runtime_config: &RuntimeConfig,
+) {
     if !runtime_config.convert_to_incremental_auto_vacuum {
         return;
     }
@@ -208,7 +209,9 @@ async fn rebuild_connections(
 
     let mut attempt = 1;
     let connections = loop {
-        match connection::build_connections(db_path.clone(), pool_config, runtime_config).await {
+        match connection::build_connections(db_path.clone(), pool_config, runtime_config.clone())
+            .await
+        {
             Ok(connections) => break connections,
             Err(error) if attempt < MAX_ATTEMPTS => {
                 warn!(%error, attempt, "{label}: failed to reopen the connections, retrying");
@@ -225,7 +228,7 @@ async fn rebuild_connections(
     // The database-wide part of the runtime config is an optimisation: failing
     // to apply it must not leave the store closed.
     if let Err(error) =
-        connections.write_connection.lock().await.apply_runtime_config(runtime_config).await
+        connections.write_connection.lock().await.apply_runtime_config(&runtime_config).await
     {
         warn!(%error, "{label}: failed to apply the runtime config after the compaction");
     }

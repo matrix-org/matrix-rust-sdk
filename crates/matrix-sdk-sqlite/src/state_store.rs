@@ -39,10 +39,7 @@ use ruma::{
 };
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, instrument, warn};
 
 use crate::{
@@ -124,15 +121,16 @@ impl SqliteStateStore {
 
     /// Open the SQLite-based state store with the config open config.
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        connection::create_parent_dir(&config.path).await?;
 
         let pool = config.build_pool_of_connections(DATABASE_NAME)?;
         let pool_config = config.pool_config;
-        let runtime_config = config.runtime_config;
+        let runtime_config = config.runtime_config();
 
         let this =
-            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
-        this.write().await?.apply_runtime_config(runtime_config).await?;
+            Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config.clone())
+                .await?;
+        this.write().await?.apply_runtime_config(&runtime_config).await?;
 
         Ok(this)
     }
@@ -146,7 +144,7 @@ impl SqliteStateStore {
         runtime_config: RuntimeConfig,
     ) -> Result<Self, OpenStoreError> {
         let db_path = pool.manager().database_path.clone();
-        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, &runtime_config).await;
 
         let conn = pool.get().await?;
 
@@ -957,7 +955,8 @@ impl SqliteConnectionStateStoreExt for rusqlite::Connection {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 trait SqliteObjectStateStoreExt: SqliteAsyncConnExt {
     async fn get_kv_blob(&self, key: Key) -> Result<Option<Vec<u8>>> {
         Ok(self
@@ -1214,14 +1213,16 @@ trait SqliteObjectStateStoreExt: SqliteAsyncConnExt {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 impl SqliteObjectStateStoreExt for SqliteAsyncConn {
     async fn set_kv_blob(&self, key: Key, value: Vec<u8>) -> Result<()> {
         Ok(self.with_immediate_transaction(move |conn| conn.set_kv_blob(&key, &value)).await?)
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_family = "wasm", async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait)]
 impl StateStore for SqliteStateStore {
     type Error = Error;
 
@@ -2665,7 +2666,7 @@ impl StateStore for SqliteStateStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
             "State store",
         )
         .await?)
@@ -2685,7 +2686,7 @@ impl StateStore for SqliteStateStore {
             &self.connections,
             self.db_path.clone(),
             self.pool_config,
-            self.runtime_config,
+            self.runtime_config.clone(),
         )
         .await?;
         Ok(())
@@ -2701,22 +2702,13 @@ struct ReceiptData {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::{StateStore, StoreError, statestore_integration_tests};
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteStateStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn get_store() -> Result<impl StateStore, StoreError> {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("state");
 
         tracing::info!("using store @ {}", tmpdir_path.to_str().unwrap());
 
@@ -2853,13 +2845,7 @@ mod tests {
 
 #[cfg(test)]
 mod encrypted_tests {
-    use std::{
-        path::PathBuf,
-        sync::{
-            LazyLock,
-            atomic::{AtomicU32, Ordering::SeqCst},
-        },
-    };
+    use std::path::PathBuf;
 
     use assert_matches::assert_matches;
     use base64::Engine as _;
@@ -2868,17 +2854,14 @@ mod encrypted_tests {
         store::{StateStoreDataKey, StateStoreDataValue},
     };
     use matrix_sdk_test::async_test;
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteStateStore;
-    use crate::{Base64Variant, SqliteStoreConfig, Synchronous, utils::SqliteAsyncConnExt};
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::{
+        Base64Variant, SqliteStoreConfig, Synchronous, test_workspace, utils::SqliteAsyncConnExt,
+    };
 
     fn new_state_store_workspace() -> PathBuf {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        TMP_DIR.path().join(name)
+        test_workspace::new_dir("state-enc")
     }
 
     async fn get_store() -> Result<impl StateStore, StoreError> {
@@ -3100,6 +3083,7 @@ mod encrypted_tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_incremental_vacuum_shrinks_database_file_on_open() {
         let tmpdir_path = new_state_store_workspace();
@@ -3148,6 +3132,7 @@ mod encrypted_tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_incremental_vacuum_only_checkpoints_if_pages_were_freed() {
         let tmpdir_path = new_state_store_workspace();
@@ -3171,6 +3156,7 @@ mod encrypted_tests {
         assert_eq!(wal_size(), 0, "the WAL should have been checkpointed");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_open_truncates_leftover_wal_without_free_pages() {
         let tmpdir_path = new_state_store_workspace();
@@ -3199,6 +3185,7 @@ mod encrypted_tests {
         drop(other_conn);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_incremental_vacuum_does_not_fail_if_database_is_busy() {
         let tmpdir_path = new_state_store_workspace();
@@ -3226,6 +3213,7 @@ mod encrypted_tests {
         assert!(freelist_count > 0, "the free pages should be reclaimed later");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_optimize_compacts_database() {
         let tmpdir_path = new_state_store_workspace();
@@ -3307,6 +3295,7 @@ mod encrypted_tests {
         store.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap_err();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_store_calls_wait_during_optimize() {
         let tmpdir_path = new_state_store_workspace();
@@ -3348,6 +3337,7 @@ mod encrypted_tests {
         assert_eq!(store.get_custom_value(b"during").await.unwrap().unwrap(), b"optimize");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_optimize_gives_up_if_a_write_does_not_finish() {
         let tmpdir_path = new_state_store_workspace();
@@ -3370,7 +3360,7 @@ mod encrypted_tests {
     statestore_integration_tests!();
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod migration_tests {
     use std::{
         path::{Path, PathBuf},
@@ -3799,23 +3789,14 @@ mod migration_tests {
 
 #[cfg(test)]
 mod close_reopen_tests {
-    use std::sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering::SeqCst},
-    };
-
     use matrix_sdk_base::StateStore;
     use matrix_sdk_test::async_test;
-    use tempfile::{TempDir, tempdir};
 
     use super::SqliteStateStore;
-
-    static TMP_DIR: LazyLock<TempDir> = LazyLock::new(|| tempdir().unwrap());
-    static NUM: AtomicU32 = AtomicU32::new(0);
+    use crate::test_workspace;
 
     async fn new_store() -> SqliteStateStore {
-        let name = NUM.fetch_add(1, SeqCst).to_string();
-        let tmpdir_path = TMP_DIR.path().join(name);
+        let tmpdir_path = test_workspace::new_dir("state-close-reopen");
         SqliteStateStore::open(tmpdir_path.to_str().unwrap(), None).await.unwrap()
     }
 
@@ -3824,7 +3805,7 @@ mod close_reopen_tests {
         let store = new_store().await;
 
         // Close should complete quickly without hitting the 5s timeout.
-        let start = std::time::Instant::now();
+        let start = ruma::time::Instant::now();
         store.close().await.unwrap();
         let elapsed = start.elapsed();
 
@@ -3990,6 +3971,7 @@ mod close_reopen_tests {
         assert_eq!(value.as_deref(), Some(b"works".as_slice()));
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_close_waits_for_held_read_connection_to_drain() {
         let store = new_store().await;
