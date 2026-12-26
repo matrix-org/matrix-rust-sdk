@@ -35,7 +35,7 @@ use matrix_sdk_base::{
     },
     linked_chunk::{
         ChunkContent, ChunkIdentifier, ChunkIdentifierGenerator, ChunkMetadata, LinkedChunkId,
-        Position, RawChunk, Update,
+        OwnedLinkedChunkId, Position, RawChunk, Update,
     },
     timer,
 };
@@ -43,7 +43,7 @@ use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, events::relation::RelationType,
 };
-use rusqlite::{OptionalExtension, ToSql, Transaction, params, params_from_iter};
+use rusqlite::{OptionalExtension, ToSql, Transaction, limits::Limit, params, params_from_iter};
 use tokio::{
     fs,
     sync::{Mutex, OwnedMutexGuard},
@@ -798,7 +798,9 @@ impl EventCacheStore for SqliteEventCacheStore {
         // Use a single transaction throughout this function, so that either all
         // updates work, or none is taken into account.
         self.write().await?.with_immediate_transaction::<_, Self::Error, _>(move |txn| {
-            for update in updates {
+            let mut updates = updates.into_iter().peekable();
+
+            while let Some(update) = updates.next() {
                 match update {
                     Update::NewItemsChunk { previous, new, next } => {
                         let previous = previous.as_ref().map(ChunkIdentifier::index);
@@ -1010,129 +1012,30 @@ impl EventCacheStore for SqliteEventCacheStore {
                     }
 
                     Update::RemoveItem { at } => {
-                        let chunk_id = at.chunk_identifier().index();
-                        let index = at.index();
+                        let chunk_id = at.chunk_identifier();
 
-                        trace!("removing item @ {chunk_id}:{index}");
+                        // Batch the consecutive removals in the same chunk, as
+                        // long as their positions are strictly decreasing:
+                        // since every removal only shifts the items after it,
+                        // all the positions then refer to the items before any
+                        // removal.
+                        let mut positions = vec![at.index()];
 
-                        // Remove the entry in the chunk table.
-                        txn.execute("DELETE FROM event_chunks WHERE linked_chunk_id = ? AND chunk_id = ? AND position = ?", (&hashed_linked_chunk_id, chunk_id, index))?;
+                        while let Some(Update::RemoveItem { at: next_at }) = updates.peek()
+                            && next_at.chunk_identifier() == chunk_id
+                            && positions.last().is_some_and(|last| next_at.index() < *last)
+                        {
+                            positions.push(next_at.index());
+                            updates.next();
+                        }
 
-                        // Decrement the index of each item after the one we are
-                        // going to remove.
-                        //
-                        // Imagine we have the following events:
-                        //
-                        // | event_id | linked_chunk_id | chunk_id | position |
-                        // |----------|-----------------|----------|----------|
-                        // | $ev0     | !r0             | 42       | 0        |
-                        // | $ev1     | !r0             | 42       | 1        |
-                        // | $ev2     | !r0             | 42       | 2        |
-                        // | $ev3     | !r0             | 42       | 3        |
-                        // | $ev4     | !r0             | 42       | 4        |
-                        //
-                        // `$ev2` has been removed, then we end up in this
-                        // state:
-                        //
-                        // | event_id | linked_chunk_id    | chunk_id | position |
-                        // |----------|--------------------|----------|----------|
-                        // | $ev0     | !r0                | 42       | 0        |
-                        // | $ev1     | !r0                | 42       | 1        |
-                        // |          |                    |          |          | <- no more `$ev2`
-                        // | $ev3     | !r0                | 42       | 3        |
-                        // | $ev4     | !r0                | 42       | 4        |
-                        //
-                        // We need to shift the `position` of `$ev3` and `$ev4`
-                        // to `position - 1`, like so:
-                        //
-                        // | event_id | linked_chunk_id | chunk_id | position |
-                        // |----------|-----------------|----------|----------|
-                        // | $ev0     | !r0             | 42       | 0        |
-                        // | $ev1     | !r0             | 42       | 1        |
-                        // | $ev3     | !r0             | 42       | 2        |
-                        // | $ev4     | !r0             | 42       | 3        |
-                        //
-                        // Usually, it boils down to run the following query:
-                        //
-                        // ```sql
-                        // UPDATE event_chunks
-                        // SET position = position - 1
-                        // WHERE position > 2 AND …
-                        // ```
-                        //
-                        // Okay. But `UPDATE` runs on rows in no particular
-                        // order. It means that it can update `$ev4` before
-                        // `$ev3` for example. What happens in this particular
-                        // case? The `position` of `$ev4` becomes `3`, however
-                        // `$ev3` already has `position = 3`. Because there is a
-                        // `UNIQUE` constraint on
-                        // `(linked_chunk_id, chunk_id, position)`, it will
-                        // result in a constraint violation.
-                        //
-                        // There is **no way** to control the execution order of
-                        // `UPDATE` in SQLite. To persuade yourself, try:
-                        //
-                        // ```sql
-                        // UPDATE event_chunks
-                        // SET position = position - 1
-                        // FROM (
-                        //     SELECT event_id
-                        //     FROM event_chunks
-                        //     WHERE position > 2 AND …
-                        //     ORDER BY position ASC
-                        // ) as ordered
-                        // WHERE event_chunks.event_id = ordered.event_id
-                        // ```
-                        //
-                        // It will fail the same way.
-                        //
-                        // Thus, we have 2 solutions:
-                        //
-                        // 1. Remove the `UNIQUE` constraint,
-                        // 2. Be creative.
-                        //
-                        // The `UNIQUE` constraint is a safe belt. Normally, we
-                        // have `event_cache::Deduplicator` that is responsible
-                        // to ensure there is no duplicated event. However,
-                        // relying on this is “fragile” in the sense it can
-                        // contain bugs. Relying on the `UNIQUE` constraint from
-                        // SQLite is more robust. It's “braces and belt” as we
-                        // say here.
-                        //
-                        // So. We need to be creative.
-                        //
-                        // Many solutions exist. Amongst the most popular, we
-                        // see _dropping and re-creating the index_, which is
-                        // no-go for us, it's too expensive. I (@hywan) have
-                        // adopted the following one:
-                        //
-                        // - Do `position = position - 1` but in the negative
-                        //   space, so `position = -(position - 1)`. A position
-                        //   cannot be negative; we are sure it is unique!
-                        // - Once all candidate rows are updated, do
-                        //   `position = -position` to move back to the positive
-                        //   space.
-                        //
-                        // 'told you it's gonna be creative.
-                        //
-                        // This solution is a hack, **but** it is a small number
-                        // of operations, and we can keep the `UNIQUE`
-                        // constraint in place.
-                        txn.execute(
-                            r#"
-                                UPDATE event_chunks
-                                SET position = -(position - 1)
-                                WHERE linked_chunk_id = ? AND chunk_id = ? AND position > ?
-                            "#,
-                            (&hashed_linked_chunk_id, chunk_id, index)
-                        )?;
-                        txn.execute(
-                            r#"
-                                UPDATE event_chunks
-                                SET position = -position
-                                WHERE position < 0 AND linked_chunk_id = ? AND chunk_id = ?
-                            "#,
-                            (&hashed_linked_chunk_id, chunk_id)
+                        trace!("removing items @ {}:{positions:?}", chunk_id.index());
+
+                        remove_items_from_chunk(
+                            txn,
+                            &hashed_linked_chunk_id,
+                            chunk_id.index(),
+                            &positions,
                         )?;
 
                         // We don't remove the events from `events` purposely
@@ -1777,6 +1680,158 @@ impl EventCacheStore for SqliteEventCacheStore {
             .await
     }
 
+    #[instrument(skip(self, event_ids))]
+    async fn find_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: Vec<OwnedEventId>,
+    ) -> Result<Vec<Event>, Self::Error> {
+        let _timer = timer!("method");
+
+        // It's required to return early: `host_parameters` panics if there are
+        // no parameters.
+        if event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let encryption = self.encryption.clone();
+        let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
+        let hashed_event_ids = event_ids
+            .iter()
+            .map(|event_id| self.encryption.encode_event_id(keys::EVENTS, event_id))
+            .collect::<Vec<_>>();
+
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                txn.chunk_large_query_over(hashed_event_ids, None, move |txn, hashed_event_ids| {
+                    let query = format!(
+                        "SELECT content FROM events WHERE room_id = ? AND event_id IN ({})",
+                        hashed_event_ids.host_parameters(),
+                    );
+                    let parameters = params_from_iter(
+                        // SAFETY: it cannot fail since `Key::to_sql` never fails
+                        once(hashed_room_id.to_sql().unwrap()).chain(
+                            hashed_event_ids
+                                .iter()
+                                .map(|hashed_event_id| hashed_event_id.to_sql().unwrap()),
+                        ),
+                    );
+
+                    let mut events = Vec::new();
+
+                    for content in txn
+                        .prepare(&query)?
+                        .query_map(parameters, |row| row.get::<_, Vec<u8>>(0))?
+                    {
+                        events.push(encryption.decode_event(&content?)?);
+                    }
+
+                    Ok(events)
+                })
+            })
+            .await
+    }
+
+    #[instrument(skip(self, linked_chunk_ids, event_ids))]
+    async fn find_event_positions(
+        &self,
+        linked_chunk_ids: Vec<OwnedLinkedChunkId>,
+        event_ids: Vec<OwnedEventId>,
+    ) -> Result<Vec<(OwnedLinkedChunkId, OwnedEventId, Position)>, Self::Error> {
+        let _timer = timer!("method");
+
+        // It's required to return early: `host_parameters` panics if there are
+        // no parameters.
+        if linked_chunk_ids.is_empty() || event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // The IDs are hashed in the database, and can't be decoded. Keep the
+        // original IDs, to find them from the hashed IDs of the results.
+        let linked_chunk_ids_by_hash = linked_chunk_ids
+            .into_iter()
+            .map(|linked_chunk_id| {
+                let hashed = self
+                    .encryption
+                    .encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id.as_ref());
+                (hashed.to_vec(), linked_chunk_id)
+            })
+            .collect::<HashMap<_, _>>();
+        let event_ids_by_hash = event_ids
+            .into_iter()
+            .map(|event_id| {
+                // For the event ID, we need a stable hash between the `events`
+                // and `event_chunks` tables, so `keys::EVENTS` is used.
+                let hashed = self.encryption.encode_event_id(keys::EVENTS, &event_id);
+                (hashed.to_vec(), event_id)
+            })
+            .collect::<HashMap<_, _>>();
+
+        let hashed_linked_chunk_ids = linked_chunk_ids_by_hash.keys().cloned().collect::<Vec<_>>();
+        let hashed_event_ids = event_ids_by_hash.keys().cloned().collect::<Vec<_>>();
+
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                txn.chunk_large_query_over(hashed_event_ids, None, move |txn, hashed_event_ids| {
+                    // The event IDs use at most half of the host parameters,
+                    // the linked chunk IDs can use the
+                    // other half.
+                    let maximum_variable_number = txn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)?;
+                    let maximum_linked_chunk_ids = usize::try_from(maximum_variable_number.max(2))
+                        .map_err(|_| Error::SqliteMaximumVariableNumber(maximum_variable_number))?
+                        .saturating_sub(hashed_event_ids.iter().len())
+                        .max(1);
+
+                    let mut positions = Vec::new();
+
+                    for hashed_linked_chunk_ids in
+                        hashed_linked_chunk_ids.chunks(maximum_linked_chunk_ids)
+                    {
+                        let query = format!(
+                            "SELECT linked_chunk_id, event_id, chunk_id, position \
+                            FROM event_chunks \
+                            WHERE linked_chunk_id IN ({}) AND event_id IN ({})",
+                            host_parameters(hashed_linked_chunk_ids.len()),
+                            hashed_event_ids.host_parameters(),
+                        );
+                        let parameters = params_from_iter(
+                            hashed_linked_chunk_ids.iter().chain(hashed_event_ids.iter()),
+                        );
+
+                        for row in txn.prepare(&query)?.query_map(parameters, |row| {
+                            Ok((
+                                row.get::<_, Vec<u8>>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, u64>(2)?,
+                                row.get::<_, usize>(3)?,
+                            ))
+                        })? {
+                            let (hashed_linked_chunk_id, hashed_event_id, chunk_id, index) = row?;
+
+                            let (Some(linked_chunk_id), Some(event_id)) = (
+                                linked_chunk_ids_by_hash.get(&hashed_linked_chunk_id),
+                                event_ids_by_hash.get(&hashed_event_id),
+                            ) else {
+                                error!("Unreachable: found an event that was not requested");
+                                continue;
+                            };
+
+                            positions.push((
+                                linked_chunk_id.clone(),
+                                event_id.clone(),
+                                Position::new(ChunkIdentifier::new(chunk_id), index),
+                            ));
+                        }
+                    }
+
+                    Ok(positions)
+                })
+            })
+            .await
+    }
+
     #[instrument(skip(self, event_id, filters))]
     async fn find_event_relations(
         &self,
@@ -1985,6 +2040,77 @@ impl EventCacheStore for SqliteEventCacheStore {
             .await
     }
 
+    #[instrument(skip(self, event_ids))]
+    async fn delete_out_of_band_events(
+        &self,
+        room_id: &RoomId,
+        event_ids: Vec<OwnedEventId>,
+    ) -> Result<(), Self::Error> {
+        let _timer = timer!("method");
+
+        // It's required to return early: `host_parameters` panics if there are
+        // no parameters.
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+
+        let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
+        // The event IDs are hashed with the same key in the `events` and
+        // `event_chunks` tables.
+        let hashed_event_ids = event_ids
+            .iter()
+            .map(|event_id| self.encryption.encode_event_id(keys::EVENTS, event_id))
+            .collect::<Vec<_>>();
+
+        self.write()
+            .await?
+            .with_immediate_transaction(move |txn| -> Result<_> {
+                txn.chunk_large_query_over(
+                    hashed_event_ids,
+                    None,
+                    move |txn, hashed_event_ids| {
+                        // Only delete the events that aren't in any linked
+                        // chunk.
+                        let query = format!(
+                            "DELETE FROM events \
+                        WHERE room_id = ? AND event_id IN ({}) \
+                        AND NOT EXISTS ( \
+                            SELECT 1 FROM event_chunks \
+                            WHERE event_chunks.event_id = events.event_id \
+                        )",
+                            hashed_event_ids.host_parameters(),
+                        );
+
+                        let parameters = params_from_iter(
+                            // parameter for `room_id = ?`
+                            once(
+                                hashed_room_id
+                                    .to_sql()
+                                    // SAFETY: it cannot fail since `Key::to_sql` never fails
+                                    .unwrap(),
+                            )
+                            // parameters for `event_id IN (…)`
+                            .chain(hashed_event_ids.iter().map(
+                                |hashed_event_id| {
+                                    hashed_event_id
+                                        .to_sql()
+                                        // SAFETY: it cannot fail since `Key::to_sql` never fails
+                                        .unwrap()
+                                },
+                            )),
+                        );
+
+                        txn.execute(&query, parameters)?;
+
+                        Ok(Vec::<()>::new())
+                    },
+                )?;
+
+                Ok(())
+            })
+            .await
+    }
+
     async fn close(&self) -> Result<(), Self::Error> {
         SqliteEventCacheStore::close(self).await
     }
@@ -2155,6 +2281,168 @@ fn insert_chunk(
             return Err(rusqlite::Error::QueryReturnedMoreThanOneRow);
         }
     }
+
+    Ok(())
+}
+
+/// Remove the items at the given positions of a chunk from `event_chunks`, and
+/// shift the positions of the remaining items accordingly.
+///
+/// The positions are the ones before any removal: removing several items at
+/// once is equivalent to removing them one by one, from the last one to the
+/// first one.
+fn remove_items_from_chunk(
+    txn: &Transaction<'_>,
+    hashed_linked_chunk_id: &Key,
+    chunk_id: u64,
+    positions: &[usize],
+) -> rusqlite::Result<()> {
+    let Some(&first_position) = positions.iter().min() else {
+        return Ok(());
+    };
+
+    let positions = positions.iter().map(ToSql::to_sql).collect::<rusqlite::Result<Vec<_>>>()?;
+    let placeholders = host_parameters(positions.len());
+
+    // Remove the entries in the chunk table.
+    txn.execute(
+        &format!(
+            "DELETE FROM event_chunks \
+            WHERE linked_chunk_id = ? AND chunk_id = ? AND position IN ({placeholders})"
+        ),
+        params_from_iter(
+            [hashed_linked_chunk_id.to_sql()?, chunk_id.to_sql()?]
+                .into_iter()
+                .chain(positions.iter().cloned()),
+        ),
+    )?;
+
+    // Decrement the index of each item after the one we are
+    // going to remove.
+    //
+    // Imagine we have the following events:
+    //
+    // | event_id | linked_chunk_id | chunk_id | position |
+    // |----------|-----------------|----------|----------|
+    // | $ev0     | !r0             | 42       | 0        |
+    // | $ev1     | !r0             | 42       | 1        |
+    // | $ev2     | !r0             | 42       | 2        |
+    // | $ev3     | !r0             | 42       | 3        |
+    // | $ev4     | !r0             | 42       | 4        |
+    //
+    // `$ev2` has been removed, then we end up in this
+    // state:
+    //
+    // | event_id | linked_chunk_id    | chunk_id | position |
+    // |----------|--------------------|----------|----------|
+    // | $ev0     | !r0                | 42       | 0        |
+    // | $ev1     | !r0                | 42       | 1        |
+    // |          |                    |          |          | <- no more `$ev2`
+    // | $ev3     | !r0                | 42       | 3        |
+    // | $ev4     | !r0                | 42       | 4        |
+    //
+    // We need to shift the `position` of `$ev3` and `$ev4`
+    // to `position - 1`, like so:
+    //
+    // | event_id | linked_chunk_id | chunk_id | position |
+    // |----------|-----------------|----------|----------|
+    // | $ev0     | !r0             | 42       | 0        |
+    // | $ev1     | !r0             | 42       | 1        |
+    // | $ev3     | !r0             | 42       | 2        |
+    // | $ev4     | !r0             | 42       | 3        |
+    //
+    // Usually, it boils down to run the following query:
+    //
+    // ```sql
+    // UPDATE event_chunks
+    // SET position = position - 1
+    // WHERE position > 2 AND …
+    // ```
+    //
+    // Okay. But `UPDATE` runs on rows in no particular
+    // order. It means that it can update `$ev4` before
+    // `$ev3` for example. What happens in this particular
+    // case? The `position` of `$ev4` becomes `3`, however
+    // `$ev3` already has `position = 3`. Because there is a
+    // `UNIQUE` constraint on
+    // `(linked_chunk_id, chunk_id, position)`, it will
+    // result in a constraint violation.
+    //
+    // There is **no way** to control the execution order of
+    // `UPDATE` in SQLite. To persuade yourself, try:
+    //
+    // ```sql
+    // UPDATE event_chunks
+    // SET position = position - 1
+    // FROM (
+    //     SELECT event_id
+    //     FROM event_chunks
+    //     WHERE position > 2 AND …
+    //     ORDER BY position ASC
+    // ) as ordered
+    // WHERE event_chunks.event_id = ordered.event_id
+    // ```
+    //
+    // It will fail the same way.
+    //
+    // Thus, we have 2 solutions:
+    //
+    // 1. Remove the `UNIQUE` constraint,
+    // 2. Be creative.
+    //
+    // The `UNIQUE` constraint is a safe belt. Normally, we
+    // have `event_cache::Deduplicator` that is responsible
+    // to ensure there is no duplicated event. However,
+    // relying on this is “fragile” in the sense it can
+    // contain bugs. Relying on the `UNIQUE` constraint from
+    // SQLite is more robust. It's “braces and belt” as we
+    // say here.
+    //
+    // So. We need to be creative.
+    //
+    // Many solutions exist. Amongst the most popular, we
+    // see _dropping and re-creating the index_, which is
+    // no-go for us, it's too expensive. I (@hywan) have
+    // adopted the following one:
+    //
+    // - Do `position = position - 1` but in the negative space, so `position =
+    //   -(position - 1)`. A position cannot be negative; we are sure it is
+    //   unique!
+    // - Once all candidate rows are updated, do `position = -position` to move
+    //   back to the positive space.
+    //
+    // 'told you it's gonna be creative.
+    //
+    // This solution is a hack, **but** it is a small number
+    // of operations, and we can keep the `UNIQUE`
+    // constraint in place.
+    //
+    // When removing several items at once, each remaining item is shifted by
+    // the number of removed items that were before it.
+    txn.execute(
+        &format!(
+            "WITH removed(position) AS (VALUES {}) \
+            UPDATE event_chunks \
+            SET position = -(position - ( \
+                SELECT COUNT(*) FROM removed WHERE removed.position < event_chunks.position \
+            )) \
+            WHERE linked_chunk_id = ? AND chunk_id = ? AND position > ?",
+            vec!["(?)"; positions.len()].join(", "),
+        ),
+        params_from_iter(positions.iter().cloned().chain([
+            hashed_linked_chunk_id.to_sql()?,
+            chunk_id.to_sql()?,
+            first_position.to_sql()?,
+        ])),
+    )?;
+    txn.execute(
+        r#"
+            UPDATE event_chunks
+            SET position = -position
+            WHERE position < 0 AND linked_chunk_id = ? AND chunk_id = ?
+        "#,
+        (hashed_linked_chunk_id, chunk_id),
+    )?;
 
     Ok(())
 }
