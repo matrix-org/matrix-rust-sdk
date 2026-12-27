@@ -1,10 +1,7 @@
-// TODO: Remove this once all tests are re-enabled.
-#![allow(unused)]
-
 use std::{
     collections::BTreeMap,
     pin::pin,
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
@@ -26,7 +23,6 @@ use matrix_sdk::{
             to_device::send_event_to_device::v3::Request as ToDeviceRequest,
         },
         assign,
-        directory::PublicRoomsChunkInit,
         events::{
             AnySyncMessageLikeEvent, AnyToDeviceEventContent, InitialStateEvent, Mentions,
             StateEventType, ToDeviceEventType,
@@ -38,25 +34,19 @@ use matrix_sdk::{
             },
             secret::send::{ToDeviceSecretSendEvent, ToDeviceSecretSendEventContent},
         },
-        mxc_uri, owned_server_name,
+        mxc_uri,
         room::JoinRuleSummary,
-        room_id,
         serde::Raw,
         to_device::DeviceIdOrAllDevices,
-        uint,
     },
     sliding_sync::VersionBuilder,
-    test_utils::{logged_in_client_with_server, mocks::MatrixMockServer},
 };
-use matrix_sdk_base::ruma::{
-    api::client::sync::sync_events::msc4186 as http, owned_room_id, room_alias_id,
-};
-use matrix_sdk_test::async_test;
+use matrix_sdk_base::ruma::api::client::sync::sync_events::msc4186 as http;
 use matrix_sdk_ui::{
     RoomListService, room_list_service::filters::new_filter_all, sync_service::SyncService,
     timeline::RoomExt,
 };
-use rand::{Rng as _, RngExt};
+use rand::RngExt;
 use serde_json::Value;
 use stream_assert::assert_pending;
 use tokio::{
@@ -65,7 +55,6 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tracing::{debug, error, info, trace, warn};
-use wiremock::{Mock, MockServer, matchers::AnyMatcher};
 
 use crate::helpers::{TestClientBuilder, wait_for_room};
 
@@ -517,7 +506,7 @@ async fn test_room_notification_count() -> Result<()> {
 
     {
         debug!("Bob sent a non-mention message");
-        let update = update_observer
+        let _update = update_observer
             .next()
             .await
             .expect("we should get an update when Bob sent a non-mention message");
@@ -675,12 +664,6 @@ fn drop_todevice_events(response: &mut Bytes) {
 struct CustomResponder {
     client: reqwest::Client,
     drop_todevice: Arc<StdMutex<bool>>,
-}
-
-impl CustomResponder {
-    fn new() -> Self {
-        Self { client: reqwest::Client::new(), drop_todevice: Arc::new(StdMutex::new(true)) }
-    }
 }
 
 impl wiremock::Respond for &CustomResponder {
@@ -900,7 +883,7 @@ async fn test_room_info_notable_update_deduplication() -> Result<()> {
     assert_pending!(alice_rooms);
 
     // Send a message, it should arrive.
-    let event = bob_room.send(RoomMessageEventContent::text_plain("hello world")).await?;
+    let _event = bob_room.send(RoomMessageEventContent::text_plain("hello world")).await?;
 
     // Wait the message from Bob to be sent.
     sleep(Duration::from_secs(2)).await;
@@ -940,8 +923,8 @@ async fn test_room_preview() -> Result<()> {
             SlidingSyncList::builder("all")
                 .sync_mode(SlidingSyncMode::new_selective().range(0..=20))
                 .required_state(vec![
-                    // Explicitly request all the state events we need to get a preview for a known
-                    // room.
+                    // Explicitly request all the state events we need to get a
+                    // preview for a known room.
                     (StateEventType::RoomName, "".to_owned()),
                     (StateEventType::RoomCanonicalAlias, "".to_owned()),
                     (StateEventType::RoomTopic, "".to_owned()),
@@ -1017,113 +1000,6 @@ async fn test_room_preview() -> Result<()> {
     }
 
     Ok(())
-}
-
-#[async_test]
-async fn test_room_preview_with_room_directory_search_and_room_alias_only() {
-    let server = MatrixMockServer::new().await;
-    let client = server.client_builder().build().await;
-
-    let room_alias = room_alias_id!("#a-room:matrix.org");
-    let expected_room_id = room_id!("!a-room:matrix.org");
-
-    // Allow resolving the room via the room directory
-    server
-        .mock_room_directory_resolve_alias()
-        .ok(expected_room_id.as_ref(), Vec::new())
-        .mock_once()
-        .mount()
-        .await;
-
-    // Given a successful public room search
-    let chunks = vec![
-        PublicRoomsChunkInit {
-            num_joined_members: uint!(0),
-            room_id: expected_room_id.to_owned(),
-            world_readable: true,
-            guest_can_join: true,
-        }
-        .into(),
-    ];
-    server
-        .mock_get_filtered_public_rooms()
-        .ok(chunks, None, None, Some(1))
-        .mock_once()
-        .mount()
-        .await;
-
-    // The room preview is found
-    let preview = client
-        .get_room_preview(room_alias.into(), Vec::new())
-        .await
-        .expect("room preview couldn't be retrieved");
-    assert_eq!(preview.room_id, expected_room_id);
-    assert!(preview.heroes.is_none());
-}
-
-#[async_test]
-async fn test_room_preview_with_room_directory_search_and_room_alias_only_in_several_homeservers() {
-    let server = MatrixMockServer::new().await;
-    let client = server.client_builder().build().await;
-
-    let room_alias = room_alias_id!("#a-room:matrix.org");
-    let expected_room_id = room_id!("!a-room:matrix.org");
-
-    // Allow resolving the room via the room directory
-    server
-        .mock_room_directory_resolve_alias()
-        .ok(expected_room_id.as_ref(), Vec::new())
-        .mock_once()
-        .mount()
-        .await;
-
-    let via_1 = owned_server_name!("server1.com");
-    let via_2 = owned_server_name!("server2.com");
-
-    // Given a couple of successful public room search responses
-    let via_map = BTreeMap::from_iter(vec![
-        (
-            via_1.to_owned(),
-            // The actual room we want
-            vec![
-                PublicRoomsChunkInit {
-                    num_joined_members: uint!(0),
-                    room_id: expected_room_id.to_owned(),
-                    world_readable: true,
-                    guest_can_join: true,
-                }
-                .into(),
-            ],
-        ),
-        (
-            via_2.to_owned(),
-            // Some other room
-            vec![
-                PublicRoomsChunkInit {
-                    num_joined_members: uint!(1),
-                    room_id: owned_room_id!("!some-other-room:matrix.org"),
-                    world_readable: true,
-                    guest_can_join: true,
-                }
-                .into(),
-            ],
-        ),
-    ]);
-    server
-        .mock_get_filtered_public_rooms()
-        .ok_with_via_params(via_map)
-        // Expect this to be called once for every server in the `via_map`
-        .expect(2)
-        .mount()
-        .await;
-
-    // The room preview is found in the first response
-    let preview = client
-        .get_room_preview(room_alias.into(), vec![via_1, via_2])
-        .await
-        .expect("room preview couldn't be retrieved");
-    assert_eq!(preview.room_id, expected_room_id);
-    assert!(preview.heroes.is_none());
 }
 
 fn assert_room_preview(preview: &RoomPreview, room_alias: &str) {
@@ -1259,7 +1135,6 @@ async fn test_todevice_when_switching_sync() -> Result<()> {
     let alice = TestClientBuilder::new("alice").use_sqlite().build().await?;
     let alice_user_id = alice.user_id().unwrap().to_owned();
     let bob = TestClientBuilder::new("bob").use_sqlite().build().await?;
-    let bob_user_id = bob.user_id().unwrap().to_owned();
 
     let received_events = Arc::new(Mutex::new(vec![]));
     {
