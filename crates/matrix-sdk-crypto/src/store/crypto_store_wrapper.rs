@@ -135,19 +135,18 @@ impl CryptoStoreWrapper {
         let room_key_bundle_updates: Vec<_> =
             changes.received_room_key_bundles.iter().map(RoomKeyBundleInfo::from).collect();
 
-        if devices
+        for session in &changes.sessions {
+            self.sessions.add(session.clone()).await;
+        }
+
+        if let Some(own_device) = devices
             .changed
             .iter()
-            .any(|d| d.user_id() == self.user_id && d.device_id() == self.device_id)
+            .find(|d| d.user_id() == self.user_id && d.device_id() == self.device_id)
         {
-            // If our own device key changes, we need to clear the session cache
-            // because the sessions contain a copy of our device key.
-            self.sessions.clear().await;
-        } else {
-            // Otherwise add the sessions to the cache.
-            for session in &changes.sessions {
-                self.sessions.add(session.clone()).await;
-            }
+            // The cached sessions contain a copy of our device keys. Update it
+            // instead of clearing the cache, which can hold unsaved sessions.
+            self.sessions.set_our_device_keys(own_device.as_device_keys()).await;
         }
 
         self.store.save_changes(changes).await?;
@@ -431,10 +430,12 @@ mod test {
     use ruma::user_id;
 
     use super::*;
-    use crate::machine::test_helpers::get_machine_pair_with_setup_sessions_test_helper;
+    use crate::{
+        DeviceData, machine::test_helpers::get_machine_pair_with_setup_sessions_test_helper,
+    };
 
     #[async_test]
-    async fn test_cache_cleared_after_device_update() {
+    async fn test_cached_sessions_updated_after_device_update() {
         let user_id = user_id!("@alice:example.com");
         let (first, second) =
             get_machine_pair_with_setup_sessions_test_helper(user_id, user_id, false).await;
@@ -450,12 +451,15 @@ mod test {
             .await
             .expect("We should have a session in the cache.");
 
-        let device_data = first
+        let mut device_keys = first
             .get_device(user_id, first.device_id(), None)
             .await
             .unwrap()
             .expect("We should have access to our own device.")
-            .inner;
+            .as_device_keys()
+            .clone();
+        device_keys.unsigned.device_display_name = Some("New name".to_owned());
+        let device_data = DeviceData::try_from(&device_keys).unwrap();
 
         // When we save a new version of our device keys
         first
@@ -467,10 +471,8 @@ mod test {
             .await
             .unwrap();
 
-        // Then the session is no longer in the cache
-        assert!(
-            first.store().inner.store.sessions.get(&sender_key).await.is_none(),
-            "The session should no longer be in the cache after our own device keys changed"
-        );
+        // Then the cached session has the new device keys
+        let sessions = first.store().inner.store.sessions.get(&sender_key).await.unwrap();
+        assert_eq!(sessions.lock().await[0].our_device_keys, device_keys);
     }
 }

@@ -34,7 +34,7 @@ use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard, RwLock};
 use tracing::{Span, field::display, instrument, trace};
 
 use super::{CryptoStoreError, CryptoStoreWrapper};
-use crate::{Account, identities::DeviceData, olm::Session};
+use crate::{Account, identities::DeviceData, olm::Session, types::DeviceKeys};
 
 /// In-memory store for Olm Sessions.
 #[derive(Debug, Default, Clone)]
@@ -71,6 +71,17 @@ impl SessionStore {
             true
         } else {
             false
+        }
+    }
+
+    /// Update the copy of our own device keys in all the sessions.
+    pub(crate) async fn set_our_device_keys(&self, device_keys: &DeviceKeys) {
+        let entries: Vec<_> = self.entries.read().await.values().cloned().collect();
+
+        for sessions in entries {
+            for session in sessions.lock().await.iter_mut() {
+                session.our_device_keys = device_keys.clone();
+            }
         }
     }
 
