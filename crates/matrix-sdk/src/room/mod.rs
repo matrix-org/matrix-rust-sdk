@@ -525,6 +525,9 @@ impl Room {
     /// Join this room.
     ///
     /// Only invited and left rooms can be joined via this method.
+    ///
+    /// Once the request has been sent, dropping the returned future doesn't
+    /// cancel the join, which completes in the background.
     #[doc(alias = "accept_invitation")]
     pub async fn join(&self) -> Result<()> {
         let prev_room_state = self.inner.state();
