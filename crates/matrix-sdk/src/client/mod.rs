@@ -20,9 +20,10 @@ use std::sync::OnceLock as StdOnceLock;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map},
     fmt::{self, Debug},
-    future::{Future, ready},
+    future::{Future, poll_fn, ready},
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak},
+    task::Poll,
     time::Duration,
 };
 
@@ -132,7 +133,9 @@ use crate::{
         EventHandler, EventHandlerContext, EventHandlerDropGuard, EventHandlerHandle,
         EventHandlerStore, ObservableEventHandler, SyncEvent,
     },
-    http_client::{HttpClient, RequestObserver, SupportedAuthScheme, SupportedPathBuilder},
+    http_client::{
+        HttpClient, InFlightFlag, RequestObserver, SupportedAuthScheme, SupportedPathBuilder,
+    },
     latest_events::LatestEvents,
     live_locations_observer::BeaconInfoUpdate,
     media::{MediaError, MediaFetcher},
@@ -2054,24 +2057,81 @@ impl Client {
             })
     }
 
-    /// Run the given future, which sends a `/join` request and finishes joining
-    /// the room, to completion, even if the caller drops the future returned by
-    /// this method.
+    /// Send a `/join` request and finish joining the room, in a task of its
+    /// own.
     ///
     /// The homeserver may process a `/join` request even if we stop waiting for
     /// its response, in which case we must still call
     /// [`Self::finish_join_room`]. It's common for a UI to stop waiting, when a
     /// sync reports that the room is joined before the response arrives.
-    async fn run_join_to_completion(
+    ///
+    /// So if the caller drops the future returned by this method, an attempt
+    /// that is in flight is run to completion, as is everything that follows
+    /// it. But the request isn't sent if it wasn't yet, and isn't retried:
+    /// otherwise we could join the room long after the user gave up.
+    ///
+    /// # Arguments
+    ///
+    /// - `request` - The `/join` request.
+    /// - `joined_room_id` - Get the ID of the joined room from the response.
+    /// - `pre_join_room_info` - Information about the room before we joined.
+    async fn send_join_request<R>(
         &self,
-        join: impl Future<Output = Result<Room>> + SendOutsideWasm + 'static,
-    ) -> Result<Room> {
-        let (sender, receiver) = oneshot::channel();
+        request: R,
+        joined_room_id: fn(R::IncomingResponse) -> OwnedRoomId,
+        pre_join_room_info: Option<PreJoinRoomInfo>,
+    ) -> Result<Room>
+    where
+        R: OutgoingRequest + Clone + Debug + SendOutsideWasm + SyncOutsideWasm + 'static,
+        R::Authentication: SupportedAuthScheme,
+        R::PathBuilder: SupportedPathBuilder,
+        for<'a> <R::PathBuilder as PathBuilder>::Input<'a>: SendOutsideWasm + SyncOutsideWasm,
+        R::IncomingResponse: SendOutsideWasm + SyncOutsideWasm,
+        HttpError: From<FromHttpResponseError<R::EndpointError>>,
+    {
+        let (mut sender, receiver) = oneshot::channel();
+        let client = self.clone();
 
         self.task_monitor().spawn_finite_task(
             "join room",
             async move {
-                if let Err(Err(e)) = sender.send(join.await) {
+                let in_flight = InFlightFlag::default();
+                let mut send =
+                    client.send(request).with_in_flight_flag(in_flight.clone()).into_future();
+
+                // The flag only changes while `send` is polled, so checking it
+                // before and after is enough to never miss a
+                // change, nor interrupt an attempt.
+                let response = poll_fn(|cx| {
+                    if sender.is_closed() && !in_flight.is_set() {
+                        return Poll::Ready(None);
+                    }
+
+                    if let Poll::Ready(response) = send.as_mut().poll(cx) {
+                        return Poll::Ready(Some(response));
+                    }
+
+                    // This also wakes up the task when the caller goes away.
+                    if sender.poll_closed(cx).is_ready() && !in_flight.is_set() {
+                        return Poll::Ready(None);
+                    }
+
+                    Poll::Pending
+                })
+                .await;
+
+                let result = match response {
+                    Some(Ok(response)) => {
+                        client.finish_join_room(&joined_room_id(response), pre_join_room_info).await
+                    }
+                    Some(Err(e)) => Err(e.into()),
+                    None => {
+                        info!("Not trying to join the room any more, the caller has gone");
+                        return;
+                    }
+                };
+
+                if let Err(Err(e)) = sender.send(result) {
                     warn!("Failed to join a room, after the caller stopped waiting for it: {e}");
                 }
             }
@@ -2156,8 +2216,16 @@ impl Client {
     ///
     /// Returns the `Room` in the joined state.
     ///
-    /// Once the request has been sent, dropping the returned future doesn't
-    /// cancel the join, which completes in the background.
+    /// Dropping the returned future stops the request from being sent, or sent
+    /// again after a failed attempt. It doesn't cancel an attempt that is
+    /// already in flight, as the homeserver may process it anyway: if it
+    /// succeeds, the join completes in the background.
+    ///
+    /// Calling [`Room::leave`] in the meantime doesn't reliably cancel the
+    /// join: it does nothing if the room is still in the [`RoomState::Left`]
+    /// state, and the homeserver may process the leave before the join. To make
+    /// sure that you don't stay in the room, wait for the future to complete
+    /// instead of dropping it, then leave the room.
     ///
     /// # Arguments
     ///
@@ -2170,21 +2238,23 @@ impl Client {
         let pre_join_info = self.prepare_join_room_by_id(room_id).await;
 
         let request = join_room_by_id::v3::Request::new(room_id.to_owned());
-
-        let client = self.clone();
-        self.run_join_to_completion(async move {
-            let response = client.send(request).await?;
-            client.finish_join_room(&response.room_id, pre_join_info).await
-        })
-        .await
+        self.send_join_request(request, |response| response.room_id, pre_join_info).await
     }
 
     /// Join a room by `RoomOrAliasId`.
     ///
     /// Returns the `Room` in the joined state.
     ///
-    /// Once the request has been sent, dropping the returned future doesn't
-    /// cancel the join, which completes in the background.
+    /// Dropping the returned future stops the request from being sent, or sent
+    /// again after a failed attempt. It doesn't cancel an attempt that is
+    /// already in flight, as the homeserver may process it anyway: if it
+    /// succeeds, the join completes in the background.
+    ///
+    /// Calling [`Room::leave`] in the meantime doesn't reliably cancel the
+    /// join: it does nothing if the room is still in the [`RoomState::Left`]
+    /// state, and the homeserver may process the leave before the join. To make
+    /// sure that you don't stay in the room, wait for the future to complete
+    /// instead of dropping it, then leave the room.
     ///
     /// # Arguments
     ///
@@ -2206,13 +2276,7 @@ impl Client {
         let request = assign!(join_room_by_id_or_alias::v3::Request::new(alias.to_owned()), {
             via: server_names.to_owned(),
         });
-
-        let client = self.clone();
-        self.run_join_to_completion(async move {
-            let response = client.send(request).await?;
-            client.finish_join_room(&response.room_id, pre_join_info).await
-        })
-        .await
+        self.send_join_request(request, |response| response.room_id, pre_join_info).await
     }
 
     /// Search the homeserver's directory of public rooms.

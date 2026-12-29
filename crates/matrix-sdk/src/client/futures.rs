@@ -32,7 +32,7 @@ use crate::{
     Error, RefreshTokenError, TransmissionProgress,
     config::RequestConfig,
     error::{HttpError, HttpResult},
-    http_client::{RequestObserver, SupportedAuthScheme, SupportedPathBuilder},
+    http_client::{InFlightFlag, RequestObserver, SupportedAuthScheme, SupportedPathBuilder},
     media::MediaError,
 };
 
@@ -87,6 +87,13 @@ impl<R> SendRequest<R> {
         recv_progress: Option<SharedObservable<TransmissionProgress>>,
     ) -> Self {
         self.observer.recv = recv_progress;
+        self
+    }
+
+    /// Use the given flag to tell whether an attempt to send this request is in
+    /// flight.
+    pub(crate) fn with_in_flight_flag(mut self, in_flight: InFlightFlag) -> Self {
+        self.observer.in_flight = in_flight;
         self
     }
 

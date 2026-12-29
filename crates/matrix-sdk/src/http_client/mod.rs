@@ -19,7 +19,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -307,6 +307,39 @@ pub struct RequestObserver {
     /// An observer for the download half of the request (receiving the response
     /// body).
     pub recv: Option<SharedObservable<TransmissionProgress>>,
+    /// Whether an attempt to send the request is in flight, and must not be
+    /// interrupted.
+    pub(crate) in_flight: InFlightFlag,
+}
+
+/// A flag that tells whether an attempt to send an HTTP request is in flight,
+/// i.e. whether the server may be processing it.
+///
+/// It isn't set before the first attempt, nor while waiting to retry after a
+/// failed attempt.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InFlightFlag(Arc<AtomicBool>);
+
+impl InFlightFlag {
+    /// Whether an attempt is in flight.
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Set the flag, until the returned guard is dropped.
+    pub(crate) fn set(&self) -> InFlightGuard {
+        self.0.store(true, Ordering::SeqCst);
+        InFlightGuard(self.clone())
+    }
+}
+
+/// Resets an [`InFlightFlag`] when dropped.
+pub(crate) struct InFlightGuard(InFlightFlag);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Progress of sending or receiving a payload.

@@ -87,7 +87,10 @@ impl HttpClient {
             debug!(num_attempt, "Sending request");
             let before = ruma::time::Instant::now();
 
-            let response = execute_request(http_client, request, timeout, observer).await?;
+            let response = {
+                let _in_flight = observer.in_flight.set();
+                execute_request(http_client, request, timeout, observer).await?
+            };
 
             let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
 

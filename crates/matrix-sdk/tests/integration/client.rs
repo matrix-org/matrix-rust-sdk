@@ -1,6 +1,7 @@
 use std::{
     assert_matches,
     collections::BTreeMap,
+    num::NonZeroUsize,
     ops::Not as _,
     pin::pin,
     sync::{Arc, Mutex},
@@ -248,16 +249,15 @@ impl ServerDirectAccountData {
     }
 }
 
+/// The number of `/join` requests that the server has received.
+async fn count_join_requests(server: &MatrixMockServer) -> usize {
+    let requests = server.server().received_requests().await.unwrap();
+    requests.iter().filter(|r| r.url.path().ends_with("/join")).count()
+}
+
 /// Wait until the server has received a `/join` request.
 async fn wait_for_join_request(server: &MatrixMockServer) {
-    while !server
-        .server()
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .any(|r| r.url.path().ends_with("/join"))
-    {
+    while count_join_requests(server).await == 0 {
         sleep(Duration::from_millis(10)).await;
     }
 }
@@ -426,6 +426,169 @@ async fn test_join_room_by_id_marks_dm_even_if_dropped_while_the_request_is_in_f
     join.await.expect_err("the join should still be waiting for the response");
 
     assert!(direct.wait_for_dm_with_bob(room_id).await, "the room was not added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_not_retried_if_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    // Unlike the default test client, retry failed requests.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new()))
+        .build()
+        .await;
+    let room_id = TestRoom::Default;
+
+    // The first attempt fails, the next ones would succeed.
+    server.mock_room_join(room_id).error500().up_to_n_times(1).expect(1).mount().await;
+    server.mock_room_join(room_id).ok().expect(0).mount().await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // The caller gives up, before the request is retried after about 500ms.
+    sleep(Duration::from_millis(100)).await;
+    join.abort();
+    join.await.expect_err("the join should be waiting to retry");
+
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(count_join_requests(&server).await, 1, "the request was retried");
+    assert!(client.get_room(room_id.into()).is_none());
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_not_retried_if_it_fails_after_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    // Unlike the default test client, retry failed requests.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new()))
+        .build()
+        .await;
+    let room_id = TestRoom::Default;
+
+    // The first attempt is slow and fails, the next ones would succeed.
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .error500()
+        .up_to_n_times(1)
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_room_join(room_id).ok().expect(0).mount().await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // The caller gives up while the first attempt is in flight.
+    join.abort();
+    join.await.expect_err("the join should still be waiting for the response");
+
+    // Leave enough time for the attempt to fail, and for a retry.
+    sleep(Duration::from_millis(2500)).await;
+    assert_eq!(count_join_requests(&server).await, 1, "the request was retried");
+    assert!(client.get_room(room_id.into()).is_none());
+}
+
+#[async_test]
+async fn test_join_room_by_id_rejected_after_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+
+    let room = server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(200))
+        .respond_with_code_and_json(
+            403,
+            json!({ "errcode": "M_FORBIDDEN", "error": "You are not invited to this room." }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    join.abort();
+    join.await.expect_err("the join should still be waiting for the response");
+
+    // The background task must not finish joining the room.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(room.state(), RoomState::Invited);
+    assert!(!direct.is_dm_with_bob(room_id), "the room was added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_retried_if_the_caller_is_waiting() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new()))
+        .build()
+        .await;
+    let room_id = TestRoom::Default;
+
+    server.mock_room_join(room_id).error500().up_to_n_times(1).expect(1).mount().await;
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+
+    let room = client.join_room_by_id(room_id.into()).await.unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_not_sent_if_dropped_before_the_request_is_sent() {
+    let server = MatrixMockServer::new().await;
+    // Only allow one request at a time.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.request_config(
+                RequestConfig::new().disable_retry().max_concurrent_requests(NonZeroUsize::new(1)),
+            )
+        })
+        .build()
+        .await;
+    let (room_1, room_2) = (TestRoom::Default, TestRoom::V12);
+
+    server
+        .mock_room_join(room_1)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_room_join(room_2).ok().expect(0).mount().await;
+
+    let join_1 = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_1.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // The second request has to wait for the first one, and the caller gives up
+    // in the meantime.
+    timeout(Duration::from_millis(100), client.join_room_by_id(room_2.into()))
+        .await
+        .expect_err("the second join should be waiting for the first one");
+
+    join_1.await.unwrap().unwrap();
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(count_join_requests(&server).await, 1, "the second request was sent");
 }
 
 #[async_test]

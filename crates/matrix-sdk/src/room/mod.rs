@@ -526,8 +526,16 @@ impl Room {
     ///
     /// Only invited and left rooms can be joined via this method.
     ///
-    /// Once the request has been sent, dropping the returned future doesn't
-    /// cancel the join, which completes in the background.
+    /// Dropping the returned future stops the request from being sent, or sent
+    /// again after a failed attempt. It doesn't cancel an attempt that is
+    /// already in flight, as the homeserver may process it anyway: if it
+    /// succeeds, the join completes in the background.
+    ///
+    /// Calling [`Room::leave`] in the meantime doesn't reliably cancel the
+    /// join: it does nothing if the room is still in the [`RoomState::Left`]
+    /// state, and the homeserver may process the leave before the join. To make
+    /// sure that you don't stay in the room, wait for the future to complete
+    /// instead of dropping it, then leave the room.
     #[doc(alias = "accept_invitation")]
     pub async fn join(&self) -> Result<()> {
         let prev_room_state = self.inner.state();
