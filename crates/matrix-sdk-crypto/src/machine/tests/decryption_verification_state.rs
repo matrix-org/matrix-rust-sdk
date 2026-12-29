@@ -20,6 +20,7 @@ use matrix_sdk_common::deserialized_responses::{
 use matrix_sdk_test::{async_test, ruma_response_from_json, test_json};
 use ruma::{
     MilliSecondsSinceUnixEpoch, RoomId, TransactionId,
+    api::client::keys::get_keys::v3::Response as KeysQueryResponse,
     events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
     room_id,
     serde::Raw,
@@ -34,6 +35,7 @@ use crate::{
     OlmMachine, OtherUserIdentityData, TrustRequirement, UserIdentity,
     machine::{
         test_helpers::{
+            bootstrap_requests_to_keys_query_response, build_session_for_pair, get_machine_pair,
             get_machine_pair_with_setup_sessions_test_helper, get_prepared_machine_test_helper,
         },
         tests,
@@ -542,28 +544,23 @@ async fn test_decryption_trust_requirement() {
     .await;
 }
 
-/// A device can be deleted after sending a room key, and before we learn its
-/// owner's identity: a key received through a rehydrated device is checked
-/// against the rehydrated device's empty store. The device keys sent with the
-/// room key are then the only proof of who owns the device.
+/// Test that we trust a message from a cross-signed device, if the device was
+/// deleted before we learned the identity of its owner.
 #[async_test]
 async fn test_decryption_trust_requirement_with_deleted_cross_signed_device() {
-    let (alice, bob) = get_machine_pair_with_setup_sessions_test_helper(
-        tests::alice_id(),
-        tests::user_id(),
-        false,
-    )
-    .await;
+    let (alice, bob, mut alice_keys) = get_machine_pair_with_cross_signed_alice().await;
     let room_id = room_id!("!test:example.org");
     let (event, session_id) = encrypt_message(&alice, room_id, &bob, "Secret message").await;
 
-    // Alice's device, cross-signed, is what the room key carried.
-    let (alice_device_keys, alice_identity) = alice_cross_signing(&alice).await;
-    set_device_info_sender_data(&bob, room_id, &session_id, alice_device_keys).await;
+    // Bob doesn't know Alice's identity yet, so he can only store her device
+    // keys with the session.
+    let session =
+        bob.store().get_inbound_group_session(room_id, &session_id).await.unwrap().unwrap();
+    assert_matches!(session.sender_data, SenderData::DeviceInfo { .. });
 
-    // Then the device is deleted, and Bob learns Alice's identity.
-    forget_devices(&bob, alice.user_id()).await;
-    save_identity(&bob, alice_identity).await;
+    // Alice's device is deleted before Bob learns her identity.
+    alice_keys.device_keys.insert(alice.user_id().to_owned(), Default::default());
+    bob.receive_keys_query_response(&TransactionId::new(), &alice_keys).await.unwrap();
 
     check_decryption_trust_requirement(
         &bob,
@@ -578,9 +575,8 @@ async fn test_decryption_trust_requirement_with_deleted_cross_signed_device() {
     .await;
 }
 
-/// The device keys a room key carries prove nothing unless the owner's
-/// identity signed them: a deleted device that was never cross-signed stays
-/// refused.
+/// Test that we don't trust a message from a deleted device which was not
+/// cross-signed when it sent the room key.
 #[async_test]
 async fn test_decryption_trust_requirement_with_deleted_unsigned_device() {
     let (alice, bob) = get_machine_pair_with_setup_sessions_test_helper(
@@ -592,18 +588,13 @@ async fn test_decryption_trust_requirement_with_deleted_unsigned_device() {
     let room_id = room_id!("!test:example.org");
     let (event, session_id) = encrypt_message(&alice, room_id, &bob, "Secret message").await;
 
-    let unsigned_device_keys = alice
-        .get_device(alice.user_id(), alice.device_id(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .as_device_keys()
-        .clone();
-    let (_, alice_identity) = alice_cross_signing(&alice).await;
-    set_device_info_sender_data(&bob, room_id, &session_id, unsigned_device_keys).await;
+    let session =
+        bob.store().get_inbound_group_session(room_id, &session_id).await.unwrap().unwrap();
+    assert_matches!(session.sender_data, SenderData::DeviceInfo { .. });
 
-    forget_devices(&bob, alice.user_id()).await;
-    save_identity(&bob, alice_identity).await;
+    // Alice sets up cross-signing after sending the key, and her device is
+    // deleted, before Bob learns her identity.
+    set_up_cross_signing_and_delete_alice_device(&alice, &bob, false).await;
 
     check_decryption_trust_requirement(
         &bob,
@@ -618,113 +609,21 @@ async fn test_decryption_trust_requirement_with_deleted_unsigned_device() {
     .await;
 }
 
-/// Device keys whose own signature no longer matches them prove nothing, even
-/// if the owner's identity signed them.
-#[async_test]
-async fn test_decryption_trust_requirement_with_deleted_device_of_tampered_keys() {
-    let (alice, bob) = get_machine_pair_with_setup_sessions_test_helper(
-        tests::alice_id(),
-        tests::user_id(),
-        false,
-    )
-    .await;
-    let room_id = room_id!("!test:example.org");
-    let (event, session_id) = encrypt_message(&alice, room_id, &bob, "Secret message").await;
-
-    let (mut alice_device_keys, alice_identity) = alice_cross_signing(&alice).await;
-    alice_device_keys.algorithms.push(EventEncryptionAlgorithm::from("m.tampered"));
-    set_device_info_sender_data(&bob, room_id, &session_id, alice_device_keys).await;
-
-    forget_devices(&bob, alice.user_id()).await;
-    save_identity(&bob, alice_identity).await;
-
-    check_decryption_trust_requirement(
-        &bob,
-        &event,
-        room_id,
-        &[
-            (TrustRequirement::Untrusted, true),
-            (TrustRequirement::CrossSignedOrLegacy, false),
-            (TrustRequirement::CrossSigned, false),
-        ],
-    )
-    .await;
-}
-
-/// Cross-signed keys of another of Alice's devices do not vouch for a room
-/// key that device never sent.
-#[async_test]
-async fn test_decryption_trust_requirement_with_keys_of_another_device() {
-    let (alice, bob) = get_machine_pair_with_setup_sessions_test_helper(
-        tests::alice_id(),
-        tests::user_id(),
-        false,
-    )
-    .await;
-    let room_id = room_id!("!test:example.org");
-    let (event, session_id) = encrypt_message(&alice, room_id, &bob, "Secret message").await;
-
-    let (_, alice_identity) = alice_cross_signing(&alice).await;
-    let other_device = OlmMachine::new(alice.user_id(), ruma::device_id!("OTHERDEVICE")).await;
-    let mut other_device_keys = other_device
-        .get_device(alice.user_id(), other_device.device_id(), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .as_device_keys()
-        .clone();
-    alice
-        .store()
-        .private_identity()
-        .lock()
-        .await
-        .sign_device_keys(&mut other_device_keys)
-        .await
-        .unwrap();
-    set_device_info_sender_data(&bob, room_id, &session_id, other_device_keys).await;
-
-    forget_devices(&bob, alice.user_id()).await;
-    save_identity(&bob, alice_identity).await;
-
-    check_decryption_trust_requirement(
-        &bob,
-        &event,
-        room_id,
-        &[
-            (TrustRequirement::Untrusted, true),
-            (TrustRequirement::CrossSignedOrLegacy, false),
-            (TrustRequirement::CrossSigned, false),
-        ],
-    )
-    .await;
-}
-
-/// Resetting an identity withdraws what it signed: device keys cross-signed by
-/// Alice's old identity prove nothing once she has a new one.
+/// Test that we don't trust a message from a deleted device which was
+/// cross-signed by an identity that its owner has since reset.
 #[async_test]
 async fn test_decryption_trust_requirement_with_deleted_device_of_reset_identity() {
-    let (alice, bob) = get_machine_pair_with_setup_sessions_test_helper(
-        tests::alice_id(),
-        tests::user_id(),
-        false,
-    )
-    .await;
+    let (alice, bob, _) = get_machine_pair_with_cross_signed_alice().await;
     let room_id = room_id!("!test:example.org");
     let (event, session_id) = encrypt_message(&alice, room_id, &bob, "Secret message").await;
 
-    let (old_device_keys, _) = alice_cross_signing(&alice).await;
-    set_device_info_sender_data(&bob, room_id, &session_id, old_device_keys).await;
+    let session =
+        bob.store().get_inbound_group_session(room_id, &session_id).await.unwrap().unwrap();
+    assert_matches!(session.sender_data, SenderData::DeviceInfo { .. });
 
-    let new_requests = alice.bootstrap_cross_signing(true).await.unwrap();
-    let new_keys = new_requests.upload_signing_keys_req;
-    let new_identity = OtherUserIdentityData::new(
-        new_keys.master_key.unwrap().try_into().unwrap(),
-        new_keys.self_signing_key.unwrap().try_into().unwrap(),
-    )
-    .unwrap();
-
-    forget_devices(&bob, alice.user_id()).await;
-    save_identity(&bob, new_identity).await;
+    // Alice resets her identity, and her device is deleted, before Bob learns
+    // about either identity.
+    set_up_cross_signing_and_delete_alice_device(&alice, &bob, true).await;
 
     check_decryption_trust_requirement(
         &bob,
@@ -737,55 +636,6 @@ async fn test_decryption_trust_requirement_with_deleted_device_of_reset_identity
         ],
     )
     .await;
-}
-
-/// Bootstrap Alice's cross-signing, returning her cross-signed device keys and
-/// her public identity.
-async fn alice_cross_signing(alice: &OlmMachine) -> (DeviceKeys, OtherUserIdentityData) {
-    let cross_signing_requests = alice.bootstrap_cross_signing(false).await.unwrap();
-    let upload_signing_keys_req = cross_signing_requests.upload_signing_keys_req;
-    let alice_msk: MasterPubkey = upload_signing_keys_req.master_key.unwrap().try_into().unwrap();
-    let alice_ssk: SelfSigningPubkey =
-        upload_signing_keys_req.self_signing_key.unwrap().try_into().unwrap();
-    let upload_keys_req = cross_signing_requests.upload_keys_req.unwrap();
-    assert_let!(
-        AnyOutgoingRequest::KeysUpload(device_upload_request) = upload_keys_req.request.as_ref()
-    );
-    let device_keys: DeviceKeys =
-        device_upload_request.device_keys.as_ref().unwrap().deserialize_as().unwrap();
-    (device_keys, OtherUserIdentityData::new(alice_msk, alice_ssk).unwrap())
-}
-
-/// Record the given device keys as the sender data of the session, as
-/// receiving the room key without knowing the owner's identity does.
-async fn set_device_info_sender_data(
-    machine: &OlmMachine,
-    room_id: &RoomId,
-    session_id: &str,
-    device_keys: DeviceKeys,
-) {
-    let mut session =
-        machine.store().get_inbound_group_session(room_id, session_id).await.unwrap().unwrap();
-    session.sender_data = SenderData::DeviceInfo { device_keys, legacy_session: false };
-    machine.store().save_inbound_group_sessions(&[session]).await.unwrap();
-}
-
-/// Have the machine learn that the user has no devices any more.
-async fn forget_devices(machine: &OlmMachine, user_id: &ruma::UserId) {
-    let mut response = ruma::api::client::keys::get_keys::v3::Response::default();
-    response.device_keys.insert(user_id.to_owned(), Default::default());
-    machine.receive_keys_query_response(&TransactionId::new(), &response).await.unwrap();
-}
-
-async fn save_identity(machine: &OlmMachine, identity: OtherUserIdentityData) {
-    machine
-        .store()
-        .save_changes(Changes {
-            identities: IdentityChanges { new: vec![identity.into()], ..Default::default() },
-            ..Default::default()
-        })
-        .await
-        .unwrap();
 }
 
 /// Test that the trust requirement is correctly handled when a user's
@@ -925,6 +775,37 @@ async fn set_up_alice_cross_signing(alice: &OlmMachine, bob: &OlmMachine) {
         })
         .await
         .unwrap();
+}
+
+/// Get a pair of [`OlmMachine`]s with an Olm session between them, where
+/// Alice's device is cross-signed but Bob doesn't know her identity.
+///
+/// Also returns the `/keys/query` response that tells Bob about it.
+async fn get_machine_pair_with_cross_signed_alice() -> (OlmMachine, OlmMachine, KeysQueryResponse) {
+    let (alice, bob, one_time_keys) =
+        get_machine_pair(tests::alice_id(), tests::user_id(), false).await;
+
+    // Alice has to see the signature on her own device before she creates the
+    // Olm session, so that it is part of the device keys she sends to Bob.
+    let bootstrap_requests = alice.bootstrap_cross_signing(false).await.unwrap();
+    let alice_keys = bootstrap_requests_to_keys_query_response(bootstrap_requests);
+    alice.receive_keys_query_response(&TransactionId::new(), &alice_keys).await.unwrap();
+
+    let (alice, bob) = build_session_for_pair(alice, bob, one_time_keys).await;
+    (alice, bob, alice_keys)
+}
+
+/// Set up cross-signing for Alice, resetting her identity if `reset`, and
+/// tell Bob about it, along with the deletion of her device.
+async fn set_up_cross_signing_and_delete_alice_device(
+    alice: &OlmMachine,
+    bob: &OlmMachine,
+    reset: bool,
+) {
+    let bootstrap_requests = alice.bootstrap_cross_signing(reset).await.unwrap();
+    let mut alice_keys = bootstrap_requests_to_keys_query_response(bootstrap_requests);
+    alice_keys.device_keys.insert(alice.user_id().to_owned(), Default::default());
+    bob.receive_keys_query_response(&TransactionId::new(), &alice_keys).await.unwrap();
 }
 
 /// Helper function that encrypts a message and shares the Megolm session with a

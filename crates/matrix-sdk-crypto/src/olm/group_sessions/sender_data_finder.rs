@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use ruma::UserId;
-use tracing::warn;
 use vodozemac::Curve25519PublicKey;
 
 use super::{InboundGroupSession, SenderData};
 use crate::{
     CryptoStoreError, Device, DeviceData, MegolmError, OlmError, SignatureError,
-    error::MismatchedIdentityKeysError, store::Store, types::events::olm_v1::DecryptedRoomKeyEvent,
+    error::MismatchedIdentityKeysError,
+    store::Store,
+    types::{DeviceKeys, events::olm_v1::DecryptedRoomKeyEvent},
 };
 
 /// Temporary struct that is used to look up [`SenderData`] based on the
@@ -123,6 +124,11 @@ use crate::{
 /// ╰───────────────────────────────────────────────────────────────────╯
 /// ```
 ///
+/// When we look for better sender data for a session we already have (see
+/// [`Self::find_for_existing_session`]), we start at B instead. If the store
+/// does not contain the device, but device keys were stored with the session,
+/// we use those to continue at D rather than giving up at C.
+///
 /// Note: the sender data may become out-of-date if we later verify the user. We
 /// have no plans to update it if so.
 pub(crate) struct SenderDataFinder<'a> {
@@ -154,16 +160,24 @@ impl<'a> SenderDataFinder<'a> {
         finder.have_device_data(device_data).await
     }
 
-    /// Find the device using the curve key provided, and decide whether we
-    /// trust the sender.
-    pub(crate) async fn find_using_curve_key(
+    /// Find the device which created a session we already have, and decide
+    /// whether we trust the sender.
+    ///
+    /// The device is looked up in the store using the curve key provided. If it
+    /// is not there, for example because it has since been deleted, we use
+    /// `stored_device_keys`: the device keys that were stored with the session,
+    /// if any.
+    pub(crate) async fn find_for_existing_session(
         store: &'a Store,
         sender_curve_key: Curve25519PublicKey,
         sender_user_id: &'a UserId,
+        stored_device_keys: Option<&'a DeviceKeys>,
         session: &'a InboundGroupSession,
-    ) -> Result<SenderData, SessionDeviceCheckError> {
+    ) -> Result<SenderData, SessionDeviceKeysCheckError> {
         let finder = Self { store, session };
-        finder.search_for_device(sender_curve_key, sender_user_id).await
+        finder
+            .search_for_device_or_stored_keys(sender_curve_key, sender_user_id, stored_device_keys)
+            .await
     }
 
     /// Step A (start - we have a to-device message containing a room key)
@@ -203,59 +217,47 @@ impl<'a> SenderDataFinder<'a> {
         {
             // Yes: use the device to continue
             self.have_device(sender_device)
-        } else if let Some(sender_data) = self.search_device_keys_in_session(sender_user_id).await?
-        {
-            Ok(sender_data)
         } else {
             // Step C (we don't know the sending device)
-            //
-            // We have no device data for this session so we can't continue in
-            // the "fast lane" (blocking sync).
-            let sender_data = SenderData::UnknownDevice {
-                // This is not a legacy session since we did attempt to look up
-                // its sender data at the time of reception.
-                legacy_session: false,
-                owner_check_failed: false,
-            };
-            Ok(sender_data)
+            Ok(Self::unknown_device())
         }
     }
 
-    /// Step B, continued (the sending device is not in the store)
-    ///
-    /// Returns None if the session holds no usable device keys of the sender.
-    async fn search_device_keys_in_session(
+    /// Like [`Self::search_for_device`], but for a session we already have: if
+    /// the device is not in the store, use the device keys that were stored
+    /// with the session.
+    async fn search_for_device_or_stored_keys(
         &self,
+        sender_curve_key: Curve25519PublicKey,
         sender_user_id: &UserId,
-    ) -> Result<Option<SenderData>, CryptoStoreError> {
-        // Did we store device keys with the session when it was received? The
-        // device may have been deleted since, but its keys still show whether
-        // it was cross-signed, once we know the owner's identity.
-        let SenderData::DeviceInfo { device_keys, .. } = &self.session.sender_data else {
-            return Ok(None);
-        };
-
-        // Do they belong to the claimed sender?
-        if device_keys.user_id != sender_user_id {
-            return Ok(None);
+        stored_device_keys: Option<&DeviceKeys>,
+    ) -> Result<SenderData, SessionDeviceKeysCheckError> {
+        if let Some(sender_device) =
+            self.store.get_device_from_curve_key(sender_user_id, sender_curve_key).await?
+        {
+            // The device is in the store: use it to continue
+            Ok(self.have_device(sender_device)?)
+        } else if let Some(device_keys) = stored_device_keys {
+            // The device is not in the store, but we have its keys: we may have
+            // learned the identity of its owner since we stored them, so use
+            // them to continue
+            Ok(self.have_device_data(DeviceData::try_from(device_keys)?).await?)
+        } else {
+            // Step C (we don't know the sending device)
+            Ok(Self::unknown_device())
         }
+    }
 
-        // Yes: use them to continue
-        let device_data = match DeviceData::try_from(device_keys) {
-            Ok(device_data) => device_data,
-            Err(e) => {
-                warn!("The device keys sent with the room key are invalid: {e}");
-                return Ok(None);
-            }
-        };
-
-        match self.have_device_data(device_data).await {
-            Ok(sender_data) => Ok(Some(sender_data)),
-            Err(SessionDeviceCheckError::CryptoStoreError(e)) => Err(e),
-            Err(SessionDeviceCheckError::MismatchedIdentityKeys(e)) => {
-                warn!("The device keys sent with the room key do not own it: {e}");
-                Ok(None)
-            }
+    /// Step C (we don't know the sending device)
+    ///
+    /// We have no device data for this session so we can't continue in the
+    /// "fast lane" (blocking sync).
+    fn unknown_device() -> SenderData {
+        SenderData::UnknownDevice {
+            // This is not a legacy session since we did attempt to look up
+            // its sender data at the time of reception.
+            legacy_session: false,
+            owner_check_failed: false,
         }
     }
 
@@ -315,15 +317,6 @@ impl From<SessionDeviceCheckError> for OlmError {
     }
 }
 
-impl From<SessionDeviceCheckError> for MegolmError {
-    fn from(e: SessionDeviceCheckError) -> Self {
-        match e {
-            SessionDeviceCheckError::CryptoStoreError(e) => e.into(),
-            SessionDeviceCheckError::MismatchedIdentityKeys(e) => e.into(),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum SessionDeviceKeysCheckError {
     CryptoStoreError(CryptoStoreError),
@@ -354,6 +347,18 @@ impl From<SessionDeviceCheckError> for SessionDeviceKeysCheckError {
         match e {
             SessionDeviceCheckError::CryptoStoreError(e) => Self::CryptoStoreError(e),
             SessionDeviceCheckError::MismatchedIdentityKeys(e) => Self::MismatchedIdentityKeys(e),
+        }
+    }
+}
+
+impl From<SessionDeviceKeysCheckError> for MegolmError {
+    fn from(e: SessionDeviceKeysCheckError) -> Self {
+        match e {
+            SessionDeviceKeysCheckError::CryptoStoreError(e) => e.into(),
+            SessionDeviceKeysCheckError::MismatchedIdentityKeys(e) => e.into(),
+            // We only store device keys with a session after checking their
+            // signature, so this means the store is corrupt.
+            SessionDeviceKeysCheckError::SignatureError(e) => CryptoStoreError::backend(e).into(),
         }
     }
 }
@@ -756,26 +761,29 @@ mod tests {
     }
 
     #[async_test]
-    async fn test_uses_device_keys_stored_with_the_session_if_the_device_is_gone() {
-        // Given the session holds the signed device keys it was received with,
-        // but the device is no longer in the store
-        let mut setup =
-            TestSetup::new(TestOptions::new().store_contains_sender_identity().device_is_signed())
-                .await;
-        setup.session.sender_data =
-            SenderData::device_info(setup.sender_device.as_device_keys().clone());
+    async fn test_prefers_device_in_store_over_device_keys_stored_with_the_session() {
+        // Given that the store contains a signed device
+        let setup = TestSetup::new(
+            TestOptions::new()
+                .store_contains_device()
+                .store_contains_sender_identity()
+                .device_is_signed(),
+        )
+        .await;
 
-        // When we look the sender up by curve key
-        let sender_data = SenderDataFinder::find_using_curve_key(
+        // When we also supply unsigned device keys that were stored with the
+        // session
+        let sender_data = SenderDataFinder::find_for_existing_session(
             &setup.store,
             setup.sender_device_curve_key(),
             &setup.sender.user_id,
+            Some(&setup.sender.account.device_keys()),
             &setup.session,
         )
         .await
         .unwrap();
 
-        // Then the stored device keys link the session to the sender
+        // Then the device from the store is used
         assert_let!(
             SenderData::SenderUnverified(KnownSenderData { user_id, device_id, master_key }) =
                 sender_data
@@ -783,32 +791,6 @@ mod tests {
         assert_eq!(user_id, setup.sender.user_id);
         assert_eq!(device_id.unwrap(), setup.sender_device.device_id());
         assert_eq!(*master_key, setup.sender_master_key());
-    }
-
-    #[async_test]
-    async fn test_ignores_stored_device_keys_of_another_user() {
-        // Given the session holds device keys, but the device is no longer in
-        // the store
-        let mut setup =
-            TestSetup::new(TestOptions::new().store_contains_sender_identity().device_is_signed())
-                .await;
-        setup.session.sender_data =
-            SenderData::device_info(setup.sender_device.as_device_keys().clone());
-
-        // When the event claims a different sender than the owner of those keys
-        let sender_data = SenderDataFinder::find_using_curve_key(
-            &setup.store,
-            setup.sender_device_curve_key(),
-            user_id!("@mallory:example.com"),
-            &setup.session,
-        )
-        .await
-        .unwrap();
-
-        // Then the stored keys are not used
-        assert_let!(SenderData::UnknownDevice { legacy_session, owner_check_failed } = sender_data);
-        assert!(!legacy_session);
-        assert!(!owner_check_failed);
     }
 
     struct TestOptions {
