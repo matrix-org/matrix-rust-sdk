@@ -38,9 +38,9 @@ use matrix_sdk_base::crypto::{
     vodozemac::olm,
 };
 use matrix_sdk_base::{
-    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomState,
-    RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue,
-    StoreError, SyncOutsideWasm, ThreadingSupport,
+    BaseClient, DmRoomDefinition, LeaveMarker, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons,
+    RoomState, RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey,
+    StateStoreDataValue, StoreError, SyncOutsideWasm, ThreadingSupport,
     deserialized_responses::EncryptionInfo,
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
@@ -2091,6 +2091,7 @@ impl Client {
     {
         let (mut sender, receiver) = oneshot::channel();
         let client = self.clone();
+        let leave_marker = self.base_client().leave_marker();
 
         self.task_monitor().spawn_finite_task(
             "join room",
@@ -2122,7 +2123,13 @@ impl Client {
 
                 let result = match response {
                     Some(Ok(response)) => {
-                        client.finish_join_room(&joined_room_id(response), pre_join_room_info).await
+                        client
+                            .finish_join_room(
+                                &joined_room_id(response),
+                                pre_join_room_info,
+                                leave_marker,
+                            )
+                            .await
                     }
                     Some(Err(e)) => Err(e.into()),
                     None => {
@@ -2151,14 +2158,20 @@ impl Client {
     /// If encrypted history sharing is enabled, will check to see if we have a
     /// key bundle, and import it if so.
     ///
+    /// If we left the room since we sent the request to join it, does nothing
+    /// and returns the room as it is.
+    ///
     /// # Arguments
     ///
     /// - `room_id` - The `RoomId` of the room that was joined.
     /// - `pre_join_room_info` - Information about the room before we joined.
+    /// - `leave_marker` - A marker from before we joined, to know whether we
+    ///   left the room since.
     async fn finish_join_room(
         &self,
         room_id: &RoomId,
         pre_join_room_info: Option<PreJoinRoomInfo>,
+        leave_marker: LeaveMarker,
     ) -> Result<Room> {
         info!(?room_id, ?pre_join_room_info, "Completing room join");
 
@@ -2172,17 +2185,27 @@ impl Client {
                 None => false,
             };
 
+        // The response may arrive long after a sync reported the join, and the
+        // user may have left the room since. In this case, we must not mark the
+        // room as joined: no sync would ever correct it. Conversely, if we are
+        // wrong because we left the room just before the homeserver processed
+        // the join, a sync will report the join.
         let base_room = self
             .base_client()
-            .room_joined(
+            .room_joined_unless_left(
                 room_id,
                 pre_join_room_info
                     .as_ref()
                     .and_then(|info| info.inviter.as_ref())
                     .map(|i| i.user_id().to_owned()),
+                leave_marker,
             )
             .await?;
         let room = Room::new(self.clone(), base_room);
+
+        if room.state() != RoomState::Joined {
+            return Ok(room);
+        }
 
         // We did join the room, so don't report a failure to do so.
         if mark_as_dm && let Err(e) = room.set_is_direct(true).await {
@@ -2214,7 +2237,8 @@ impl Client {
 
     /// Join a room by `RoomId`.
     ///
-    /// Returns the `Room` in the joined state.
+    /// Returns the `Room` in the joined state, unless we left it again before
+    /// the homeserver responded.
     ///
     /// Dropping the returned future stops the request from being sent, or sent
     /// again after a failed attempt. It doesn't cancel an attempt that is
@@ -2243,7 +2267,8 @@ impl Client {
 
     /// Join a room by `RoomOrAliasId`.
     ///
-    /// Returns the `Room` in the joined state.
+    /// Returns the `Room` in the joined state, unless we left it again before
+    /// the homeserver responded.
     ///
     /// Dropping the returned future stops the request from being sent, or sent
     /// again after a failed attempt. It doesn't cancel an attempt that is

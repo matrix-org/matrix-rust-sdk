@@ -72,7 +72,8 @@ use crate::{
     media::store::MediaStoreLock,
     response_processors::{self as processors, Context},
     room::{
-        Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate, RoomState,
+        LeaveMarker, Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate,
+        RoomState,
     },
     store::{
         AvatarCache, BaseStateStore, DynStateStore, MemoryStore, Result as StoreResult,
@@ -560,13 +561,62 @@ impl BaseClient {
         room_id: &RoomId,
         inviter: Option<OwnedUserId>,
     ) -> Result<Room> {
+        let store_guard = self.state_store_lock().lock().await;
+        self.room_joined_with_store_guard(&store_guard, room_id, inviter).await
+    }
+
+    /// Get a marker for the current point in time, to give to
+    /// [`BaseClient::room_joined_unless_left`].
+    pub fn leave_marker(&self) -> LeaveMarker {
+        self.state_store.leave_tracker.marker()
+    }
+
+    /// Same as [`BaseClient::room_joined`], but does nothing if we left the
+    /// room since we got the given marker.
+    ///
+    /// The response to a request to join a room may arrive long after a sync
+    /// reported the join, and we may have left the room since. In this case,
+    /// the room must not be marked as joined, as no sync would ever correct it.
+    ///
+    /// In this case, the room is returned as it is. If it was also forgotten,
+    /// the returned [`Room`] is in the [`RoomState::Left`] state, and isn't
+    /// known by this client.
+    ///
+    /// # Arguments
+    ///
+    /// - `room_id` - The unique ID identifying the joined room.
+    /// - `inviter` - See [`BaseClient::room_joined`].
+    /// - `marker` - The result of [`BaseClient::leave_marker`], before the
+    ///   request to join the room was sent.
+    pub async fn room_joined_unless_left(
+        &self,
+        room_id: &RoomId,
+        inviter: Option<OwnedUserId>,
+        marker: LeaveMarker,
+    ) -> Result<Room> {
+        // Leaves are recorded with this lock held, so we can't miss one between
+        // the check and the update.
+        let store_guard = self.state_store_lock().lock().await;
+
+        if self.state_store.leave_tracker.has_left_since(room_id, marker) {
+            info!(?room_id, "The room was left while joining it");
+            return Ok(self.state_store.room_or_detached_left_room(room_id));
+        }
+
+        self.room_joined_with_store_guard(&store_guard, room_id, inviter).await
+    }
+
+    async fn room_joined_with_store_guard(
+        &self,
+        store_guard: &MutexGuard<'_, ()>,
+        room_id: &RoomId,
+        inviter: Option<OwnedUserId>,
+    ) -> Result<Room> {
         let room = self.state_store.get_or_create_room(room_id, RoomState::Joined);
 
         // If the state isn't `RoomState::Joined` then this means that we knew
         // about this room before. Let's modify the existing state now.
         if room.state() != RoomState::Joined {
-            let store_guard = self.state_store_lock().lock().await;
-
             #[cfg(feature = "e2e-encryption")]
             {
                 // If our previous state was an invite and we're now in the
@@ -595,7 +645,7 @@ impl BaseClient {
                 let _ = inviter;
             }
 
-            room.update_and_save_room_info_with_store_guard(&store_guard, |mut info| {
+            room.update_and_save_room_info_with_store_guard(store_guard, |mut info| {
                 info.mark_as_joined();
                 info.mark_state_partially_synced();
                 info.mark_members_missing(); // the own member event changed
@@ -611,11 +661,13 @@ impl BaseClient {
     ///
     /// Update the internal and cached state accordingly.
     pub async fn room_left(&self, room_id: &RoomId) -> Result<()> {
+        // Take the lock first, because creating the room records that we left
+        // it: see `Self::room_joined_unless_left`.
+        let store_guard = self.state_store.lock().lock().await;
+
         let room = self.state_store.get_or_create_room(room_id, RoomState::Left);
 
         if room.state() != RoomState::Left {
-            let store_guard = self.state_store.lock().lock().await;
-
             // We are no longer joined to the room, so the invite acceptance
             // details are no longer relevant.
             #[cfg(feature = "e2e-encryption")]
@@ -1450,8 +1502,9 @@ mod tests {
     use futures_util::FutureExt as _;
     use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
     use matrix_sdk_test::{
-        InvitedRoomBuilder, LeftRoomBuilder, SyncResponseBuilder, User, async_test,
-        event_factory::EventFactory, ruma_response_from_json,
+        InvitedRoomBuilder, JoinedRoomBuilder, KnockedRoomBuilder, LeftRoomBuilder,
+        SyncResponseBuilder, User, async_test, event_factory::EventFactory,
+        ruma_response_from_json,
     };
     #[cfg(feature = "unstable-msc4426")]
     use ruma::profile::{
@@ -1471,7 +1524,7 @@ mod tests {
 
     use super::{BaseClient, RequestedRequiredStates};
     use crate::{
-        DmRoomDefinition, RoomDisplayName, RoomState, SessionMeta,
+        DmRoomDefinition, RoomDisplayName, RoomInfoNotableUpdateReasons, RoomState, SessionMeta,
         client::ThreadingSupport,
         store::{RoomLoadSettings, StateStoreExt, StoreConfig},
         test_utils::logged_in_base_client,
@@ -1633,6 +1686,184 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[async_test]
+    async fn test_leaves_are_recorded() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!test:example.org");
+        let has_left_since =
+            |marker| client.state_store.leave_tracker.has_left_since(room_id, marker);
+
+        let room = client.get_or_create_room(room_id, RoomState::Invited);
+
+        // Joining isn't leaving.
+        let marker = client.leave_marker();
+        client.room_joined(room_id, None).await.unwrap();
+        assert!(!has_left_since(marker));
+
+        client.room_left(room_id).await.unwrap();
+        assert!(has_left_since(marker));
+
+        // Updates that don't change the state are not recorded, nor is moving
+        // from left to banned.
+        let marker = client.leave_marker();
+        room.update_room_info(|info| (info, RoomInfoNotableUpdateReasons::empty())).await;
+        room.update_room_info(|mut info| {
+            info.mark_as_banned();
+            (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
+        })
+        .await;
+        assert!(!has_left_since(marker));
+
+        // Leaves reported by a sync are recorded.
+        client.room_joined(room_id, None).await.unwrap();
+        let response = SyncResponseBuilder::new()
+            .add_left_room(LeftRoomBuilder::new(room_id))
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        assert_eq!(room.state(), RoomState::Left);
+        assert!(has_left_since(marker));
+    }
+
+    #[async_test]
+    async fn test_room_joined_unless_left() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!test:example.org");
+        client.get_or_create_room(room_id, RoomState::Invited);
+
+        // The room was left since the marker.
+        let marker = client.leave_marker();
+        client.room_left(room_id).await.unwrap();
+        let room = client.room_joined_unless_left(room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Left);
+
+        // The room was left, but before the marker.
+        let marker = client.leave_marker();
+        let room = client.room_joined_unless_left(room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Joined);
+
+        // The room was left and forgotten since the marker. It isn't added
+        // back.
+        client.room_left(room_id).await.unwrap();
+        client.forget_room(room_id).await.unwrap();
+        let room = client.room_joined_unless_left(room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Left);
+        assert!(client.get_room(room_id).is_none());
+    }
+
+    #[async_test]
+    async fn test_room_joined_unless_left_checks_with_the_store_lock() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!test:example.org");
+        let room = client.get_or_create_room(room_id, RoomState::Invited);
+
+        // Hold the lock, like a sync that is being processed.
+        let guard = client.state_store_lock().lock().await;
+
+        let marker = client.leave_marker();
+        let mut room_joined = Box::pin(client.room_joined_unless_left(room_id, None, marker));
+        assert!((&mut room_joined).now_or_never().is_none());
+
+        // The sync reports that we left the room.
+        room.update_room_info_with_store_guard(&guard, |mut info| {
+            info.mark_as_left();
+            (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
+        })
+        .unwrap();
+        drop(guard);
+
+        assert_eq!(room_joined.await.unwrap().state(), RoomState::Left);
+        assert_eq!(room.state(), RoomState::Left);
+    }
+
+    #[async_test]
+    async fn test_room_joined_unless_left_with_a_room_first_seen_as_left() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!test:example.org");
+
+        let marker = client.leave_marker();
+        let response = SyncResponseBuilder::new()
+            .add_left_room(LeftRoomBuilder::new(room_id))
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+
+        let room = client.room_joined_unless_left(room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Left);
+    }
+
+    #[async_test]
+    async fn test_room_joined_unless_left_with_a_new_invite_or_knock() {
+        let client = logged_in_base_client(None).await;
+        let mut sync_builder = SyncResponseBuilder::new();
+
+        let invited_room_id = room_id!("!invited:example.org");
+        let knocked_room_id = room_id!("!knocked:example.org");
+        client.get_or_create_room(invited_room_id, RoomState::Invited);
+        client.get_or_create_room(knocked_room_id, RoomState::Invited);
+
+        // We start to join the rooms, and a sync reports the joins before the
+        // homeserver responds.
+        let marker = client.leave_marker();
+        let response = sync_builder
+            .add_joined_room(JoinedRoomBuilder::new(invited_room_id))
+            .add_joined_room(JoinedRoomBuilder::new(knocked_room_id))
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        assert_eq!(client.get_room(invited_room_id).unwrap().state(), RoomState::Joined);
+        assert_eq!(client.get_room(knocked_room_id).unwrap().state(), RoomState::Joined);
+
+        // We are removed from the rooms, then invited again or knocking, before
+        // the next sync: it doesn't report that we left.
+        let response = sync_builder
+            .add_invited_room(InvitedRoomBuilder::new(invited_room_id))
+            .add_knocked_room(KnockedRoomBuilder::new(knocked_room_id))
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+
+        // The late responses don't replace the new states.
+        let room = client.room_joined_unless_left(invited_room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Invited);
+        let room = client.room_joined_unless_left(knocked_room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Knocked);
+
+        // But accepting the new invite does.
+        let marker = client.leave_marker();
+        let room = client.room_joined_unless_left(invited_room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Joined);
+    }
+
+    #[async_test]
+    async fn test_sync_of_a_local_leave_is_not_recorded_again() {
+        let user_id = user_id!("@alice:example.org");
+        let room_id = room_id!("!test:example.org");
+        let client = logged_in_base_client(Some(user_id)).await;
+        let f = EventFactory::new().sender(user_id);
+        let mut sync_builder = SyncResponseBuilder::new();
+
+        let response = sync_builder
+            .add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.member(user_id).event_id(event_id!("$join"))),
+            )
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        client.room_left(room_id).await.unwrap();
+
+        // We start to join the room again, then a sync reports the first leave.
+        let marker = client.leave_marker();
+        let leave = f
+            .member(user_id)
+            .membership(MembershipState::Leave)
+            .previous(MembershipState::Join)
+            .event_id(event_id!("$leave"));
+        let response = sync_builder
+            .add_left_room(LeftRoomBuilder::new(room_id).add_timeline_event(leave))
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+
+        let room = client.room_joined_unless_left(room_id, None, marker).await.unwrap();
+        assert_eq!(room.state(), RoomState::Joined);
     }
 
     #[async_test]
@@ -1846,9 +2077,8 @@ mod tests {
 
         // Preamble: let the SDK know about the room.
         let mut sync_builder = SyncResponseBuilder::new();
-        let response = sync_builder
-            .add_joined_room(matrix_sdk_test::JoinedRoomBuilder::new(room_id))
-            .build_sync_response();
+        let response =
+            sync_builder.add_joined_room(JoinedRoomBuilder::new(room_id)).build_sync_response();
         client.receive_sync_response(response).await.unwrap();
 
         // When I process the result of a /members request that only contains an
@@ -1915,8 +2145,7 @@ mod tests {
         let mut sync_builder = SyncResponseBuilder::new();
         let response = sync_builder
             .add_joined_room(
-                matrix_sdk_test::JoinedRoomBuilder::new(room_id)
-                    .add_state_event(f.member(user_id).leave()),
+                JoinedRoomBuilder::new(room_id).add_state_event(f.member(user_id).leave()),
             )
             .build_sync_response();
         client.receive_sync_response(response).await.unwrap();
@@ -1961,9 +2190,8 @@ mod tests {
         let client = logged_in_base_client(Some(user_id!("@alice:example.org"))).await;
 
         let mut sync_builder = SyncResponseBuilder::new();
-        let response = sync_builder
-            .add_joined_room(matrix_sdk_test::JoinedRoomBuilder::new(room_id))
-            .build_sync_response();
+        let response =
+            sync_builder.add_joined_room(JoinedRoomBuilder::new(room_id)).build_sync_response();
         client.receive_sync_response(response).await.unwrap();
 
         client
@@ -2053,9 +2281,7 @@ mod tests {
         let f = EventFactory::new().sender(user_id);
         let mut sync_builder = SyncResponseBuilder::new();
         let response = sync_builder
-            .add_joined_room(
-                matrix_sdk_test::JoinedRoomBuilder::new(room_id).add_state_event(f.member(user_id)),
-            )
+            .add_joined_room(JoinedRoomBuilder::new(room_id).add_state_event(f.member(user_id)))
             .build_sync_response();
         client.receive_sync_response(response).await.unwrap();
 

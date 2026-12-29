@@ -122,7 +122,18 @@ impl Room {
         }
 
         let (info, mut reasons) = f(self.clone_info());
-        self.info.set(info);
+
+        let state = info.state();
+        let previous_state = self.info.set(info).state();
+
+        // If we were joined and are now invited or knocking, we left the room
+        // in between, even if no sync told us about it.
+        let was_removed = previous_state == RoomState::Joined && state != RoomState::Joined;
+        let is_newly_out = state.is_left_or_banned() && !previous_state.is_left_or_banned();
+
+        if is_newly_out || was_removed {
+            self.record_leave();
+        }
 
         if reasons.is_empty() {
             // TODO: remove this block! Read
@@ -2024,7 +2035,14 @@ mod tests {
         let user_id = user_id!("@user:localhost");
         let room_id = room_id!("!room:localhost");
         let (sender, _) = tokio::sync::broadcast::channel(1);
-        let room = Room::new(user_id, state_store.clone(), room_id, room_state, sender);
+        let room = Room::new(
+            user_id,
+            state_store.clone(),
+            room_id,
+            room_state,
+            sender,
+            Default::default(),
+        );
         (room, state_store)
     }
 

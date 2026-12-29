@@ -74,7 +74,7 @@ use crate::{
     deserialized_responses::DisplayName,
     event_cache::store as event_cache_store,
     media::store as media_store,
-    room::{RoomInfo, RoomInfoNotableUpdate, RoomState},
+    room::{LeaveTracker, RoomInfo, RoomInfoNotableUpdate, RoomState},
 };
 
 pub(crate) mod ambiguity_map;
@@ -194,6 +194,10 @@ pub(crate) struct BaseStateStore {
     /// All rooms the store knows about.
     rooms: Arc<StdRwLock<ObservableMap<OwnedRoomId, Room>>>,
 
+    /// When each room was last left, to know whether a room was left while we
+    /// were joining it.
+    pub(crate) leave_tracker: LeaveTracker,
+
     /// Which rooms have already logged a log line about missing room info, in
     /// the context of response processors?
     pub(crate) already_logged_missing_room: Arc<SyncMutex<HashSet<OwnedRoomId>>>,
@@ -221,6 +225,7 @@ impl BaseStateStore {
             room_info_notable_update_sender,
             sync_token: Default::default(),
             rooms: Arc::new(StdRwLock::new(ObservableMap::new())),
+            leave_tracker: Default::default(),
             already_logged_missing_room: Default::default(),
         }
     }
@@ -258,6 +263,7 @@ impl BaseStateStore {
                 self.inner.clone(),
                 room_info,
                 self.room_info_notable_update_sender.clone(),
+                self.leave_tracker.clone(),
             );
             let new_room_id = new_room.room_id().to_owned();
 
@@ -383,15 +389,36 @@ impl BaseStateStore {
             .write()
             .unwrap()
             .get_or_create(room_id, || {
-                Room::new(
-                    user_id,
-                    self.inner.clone(),
-                    room_id,
-                    room_state,
-                    self.room_info_notable_update_sender.clone(),
-                )
+                // The first thing we hear about the room is that we're not in
+                // it any more.
+                if room_state.is_left_or_banned() {
+                    self.leave_tracker.record(room_id);
+                }
+
+                self.new_room(user_id, room_id, room_state)
             })
             .clone()
+    }
+
+    /// Get the `Room` for the given `RoomId` if it exists, or a new one in the
+    /// [`RoomState::Left`] state, which isn't added to the store.
+    pub(crate) fn room_or_detached_left_room(&self, room_id: &RoomId) -> Room {
+        self.room(room_id).unwrap_or_else(|| {
+            let user_id =
+                &self.session_meta.get().expect("Creating room while not being logged in").user_id;
+            self.new_room(user_id, room_id, RoomState::Left)
+        })
+    }
+
+    fn new_room(&self, user_id: &UserId, room_id: &RoomId, room_state: RoomState) -> Room {
+        Room::new(
+            user_id,
+            self.inner.clone(),
+            room_id,
+            room_state,
+            self.room_info_notable_update_sender.clone(),
+            self.leave_tracker.clone(),
+        )
     }
 
     /// Forget the room with the given room ID.
