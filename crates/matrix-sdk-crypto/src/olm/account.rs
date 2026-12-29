@@ -1373,7 +1373,7 @@ impl Account {
 
             OlmMessage::PreKey(prekey_message) => {
                 // First try to decrypt using an existing session.
-                if let Some(sessions) = existing_sessions {
+                if let Some(sessions) = &existing_sessions {
                     for session in sessions.lock().await.iter_mut() {
                         if prekey_message.session_id() != session.session_id() {
                             // wrong session
@@ -1424,12 +1424,7 @@ impl Account {
                         }
                     };
 
-                // We need to add the new session to the session cache,
-                // otherwise we might try to create the same session again.
-                // TODO: separate the session cache from the storage so we only
-                // add it to the cache but don't store it.
-                let mut changes =
-                    Changes { sessions: vec![result.session.clone()], ..Default::default() };
+                let mut changes = Changes::default();
 
                 // Any new Olm session will bump the Olm wedging index for the
                 // sender's device, if we have their device, which will cause us
@@ -1446,6 +1441,13 @@ impl Account {
                 }
 
                 store.save_changes(changes).await?;
+
+                // Only cache the new session here. The caller saves it together
+                // with the room key, as a saved session can't decrypt this
+                // message again if we're interrupted before the key is saved.
+                if let Some(sessions) = existing_sessions {
+                    sessions.lock().await.push(result.session.clone());
+                }
 
                 Ok((SessionType::New(result.session), result.plaintext))
             }
