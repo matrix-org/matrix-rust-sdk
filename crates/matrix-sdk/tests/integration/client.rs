@@ -429,6 +429,33 @@ async fn test_join_room_by_id_marks_dm_even_if_dropped_while_the_request_is_in_f
 }
 
 #[async_test]
+async fn test_join_room_by_id_succeeds_even_if_marking_the_dm_fails() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    server
+        .mock_get_global_account_data(&own_user_id, &GlobalAccountDataEventType::Direct)
+        .error500()
+        .expect(1)
+        .mount()
+        .await;
+
+    let room = client.join_room_by_id(room_id.into()).await.unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+}
+
+#[async_test]
 async fn test_joining_two_dms_at_once_marks_both() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;

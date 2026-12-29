@@ -2124,8 +2124,10 @@ impl Client {
             .await?;
         let room = Room::new(self.clone(), base_room);
 
-        if mark_as_dm {
-            room.set_is_direct(true).await?;
+        // We did join the room, so don't report a failure to do so.
+        if mark_as_dm && let Err(e) = room.set_is_direct(true).await {
+            // FIXME: Retry in the background
+            error!(?room_id, "Failed to mark the joined room as a DM: {e}");
         }
 
         // If we joined following an invite, check if we had previously received
