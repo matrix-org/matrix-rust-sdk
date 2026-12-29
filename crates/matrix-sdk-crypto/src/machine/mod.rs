@@ -2262,7 +2262,8 @@ impl OlmMachine {
         let sender_data = if session.sender_data.should_recalculate() {
             // The session is not sure of the sender yet. Try to find a matching
             // device belonging to the claimed sender of the recently-received
-            // event.
+            // event, or, if that device has since been deleted, use the device
+            // keys we stored with the session.
             //
             // It's worth noting that this could in theory result in unintuitive
             // changes, like a session which initially appears to belong to
@@ -2280,10 +2281,15 @@ impl OlmMachine {
             // Initially we think the session belongs to Alice, but then we do a
             // device lookup for Bob, we find a matching device with a
             // cross-signature, so prefer that.
-            let calculated_sender_data = SenderDataFinder::find_using_curve_key(
+            let stored_device_keys = match &session.sender_data {
+                SenderData::DeviceInfo { device_keys, .. } => Some(device_keys),
+                _ => None,
+            };
+            let calculated_sender_data = SenderDataFinder::find_for_existing_session(
                 self.store(),
                 session.sender_key(),
                 sender,
+                stored_device_keys,
                 session,
             )
             .await?;
