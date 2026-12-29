@@ -176,7 +176,16 @@ async fn test_forget_direct_room() {
     server.mock_room_forget().ok().named("forget").expect(1).mount().await;
 
     server
+        .mock_get_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
+        .ok(f.direct().add_user(invited_user_id, room_id).into_content())
+        .named("get_mdirect")
+        .expect(1)
+        .mount()
+        .await;
+
+    server
         .mock_set_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
+        .expect_account_data(f.direct().into_content())
         .ok()
         .named("set_mdirect")
         .expect(1)

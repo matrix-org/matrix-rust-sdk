@@ -1,4 +1,11 @@
-use std::{assert_matches, collections::BTreeMap, ops::Not as _, pin::pin, time::Duration};
+use std::{
+    assert_matches,
+    collections::BTreeMap,
+    ops::Not as _,
+    pin::pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use eyeball_im::VectorDiff;
 use futures_util::{FutureExt, StreamExt};
@@ -21,7 +28,7 @@ use matrix_sdk_test::{
     TestRoom, User, async_test, event_factory::EventFactory,
 };
 use ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, RoomVersionId,
+    EventId, MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, UserId,
     api::client::{
         directory::{
             get_public_rooms,
@@ -55,6 +62,7 @@ use tempfile::tempdir;
 #[cfg(feature = "sqlite")]
 use tokio::time::timeout;
 use tokio_stream::wrappers::BroadcastStream;
+use wiremock::{Request, ResponseTemplate};
 
 #[async_test]
 async fn test_sync() {
@@ -164,6 +172,99 @@ async fn test_join_room_by_id() {
         client.join_room_by_id(room_id.into()).await.unwrap().room_id(),
         room_id
     );
+}
+
+/// Build an invite to a DM from Bob: our own stripped member event has
+/// `is_direct`.
+fn dm_invite_from_bob(room_id: TestRoom, own_user_id: &UserId) -> InvitedRoomBuilder {
+    let own_invite = Raw::new(&json!({
+        "type": "m.room.member",
+        "state_key": own_user_id,
+        "sender": User::Bob,
+        "content": { "membership": "invite", "is_direct": true },
+    }))
+    .unwrap()
+    .cast_unchecked();
+
+    InvitedRoomBuilder::new(room_id).add_state_event(own_invite)
+}
+
+/// The `m.direct` account data stored by a mocked homeserver.
+#[derive(Clone, Default)]
+struct ServerDirectAccountData(Arc<Mutex<Option<serde_json::Value>>>);
+
+impl ServerDirectAccountData {
+    /// Mock the endpoints to get and set `m.direct`, which is initially not
+    /// set. Each of them takes `delay` to respond.
+    async fn mock(server: &MatrixMockServer, user_id: &UserId, delay: Duration) -> Self {
+        let this = Self::default();
+
+        let content = this.0.clone();
+        server
+            .mock_get_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
+            .with_delay(delay)
+            .respond_with(move |_: &Request| match &*content.lock().unwrap() {
+                Some(content) => ResponseTemplate::new(200).set_body_json(content),
+                None => ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "Not found" })),
+            })
+            .mount()
+            .await;
+
+        let content = this.0.clone();
+        server
+            .mock_set_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
+            .with_delay(delay)
+            .respond_with(move |request: &Request| {
+                *content.lock().unwrap() = Some(request.body_json().unwrap());
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            })
+            .mount()
+            .await;
+
+        this
+    }
+
+    /// Whether the room is marked as a DM with Bob.
+    fn is_dm_with_bob(&self, room_id: TestRoom) -> bool {
+        let room_id: &RoomId = room_id.into();
+        self.0.lock().unwrap().as_ref().is_some_and(|content| {
+            content[User::Bob.as_str()]
+                .as_array()
+                .is_some_and(|rooms| rooms.iter().any(|room| room == room_id.as_str()))
+        })
+    }
+}
+
+#[async_test]
+async fn test_joining_two_dms_at_once_marks_both() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let (room_1, room_2) = (TestRoom::Default, TestRoom::V12);
+    let f = EventFactory::new().room(room_1);
+
+    for room_id in [room_1, room_2] {
+        server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+        server.mock_room_join(room_id).ok().expect(1).mount().await;
+    }
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    // The updates of `m.direct` are slow enough to overlap.
+    let direct =
+        ServerDirectAccountData::mock(&server, &own_user_id, Duration::from_millis(100)).await;
+
+    let (result_1, result_2) =
+        tokio::join!(client.join_room_by_id(room_1.into()), client.join_room_by_id(room_2.into()));
+    result_1.unwrap();
+    result_2.unwrap();
+
+    // One update must not have overwritten the other.
+    assert!(direct.is_dm_with_bob(room_1), "the first room is missing from m.direct");
+    assert!(direct.is_dm_with_bob(room_2), "the second room is missing from m.direct");
 }
 
 #[async_test]
