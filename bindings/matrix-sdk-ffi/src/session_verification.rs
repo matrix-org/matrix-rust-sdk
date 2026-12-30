@@ -200,20 +200,11 @@ impl SessionVerificationController {
         }
 
         match verification_request.start_sas().await {
-            Ok(Some(verification)) => {
-                *self.sas_verification.write().unwrap() = Some(verification.clone());
-
-                if let Some(delegate) = Self::current_delegate(&self.delegate) {
-                    delegate.did_start_sas_verification()
-                }
-
-                let delegate = self.delegate.clone();
-                get_runtime_handle().spawn(Self::listen_to_sas_verification_changes(
-                    verification,
-                    delegate,
-                    self.sas_cancel_info.clone(),
-                ));
-            }
+            // `listen_to_verification_request_changes` stores the SAS and notifies
+            // the delegate. Don't store the returned SAS here: if the other side
+            // sent a start at the same time and won the tie-break, the request
+            // already uses the other side's SAS and this one has been discarded.
+            Ok(Some(_)) => {}
             _ => {
                 if let Some(delegate) = Self::current_delegate(&self.delegate) {
                     delegate.did_fail()
