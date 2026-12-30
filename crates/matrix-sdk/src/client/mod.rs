@@ -20,9 +20,10 @@ use std::sync::OnceLock as StdOnceLock;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map},
     fmt::{self, Debug},
-    future::{Future, ready},
+    future::{Future, poll_fn, ready},
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak},
+    task::Poll,
     time::Duration,
 };
 
@@ -37,9 +38,9 @@ use matrix_sdk_base::crypto::{
     vodozemac::olm,
 };
 use matrix_sdk_base::{
-    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomState,
-    RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue,
-    StoreError, SyncOutsideWasm, ThreadingSupport,
+    BaseClient, DmRoomDefinition, LeaveMarker, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons,
+    RoomState, RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey,
+    StateStoreDataValue, StoreError, SyncOutsideWasm, ThreadingSupport,
     deserialized_responses::EncryptionInfo,
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
@@ -101,7 +102,9 @@ use ruma::{
     time::Instant,
 };
 use serde::de::{DeserializeOwned, Error as _};
-use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast, mpsc::unbounded_channel};
+use tokio::sync::{
+    Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast, mpsc::unbounded_channel, oneshot,
+};
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 use url::Url;
 
@@ -130,7 +133,9 @@ use crate::{
         EventHandler, EventHandlerContext, EventHandlerDropGuard, EventHandlerHandle,
         EventHandlerStore, ObservableEventHandler, SyncEvent,
     },
-    http_client::{HttpClient, RequestObserver, SupportedAuthScheme, SupportedPathBuilder},
+    http_client::{
+        HttpClient, InFlightFlag, RequestObserver, SupportedAuthScheme, SupportedPathBuilder,
+    },
     latest_events::LatestEvents,
     live_locations_observer::BeaconInfoUpdate,
     media::{MediaError, MediaFetcher},
@@ -2036,7 +2041,113 @@ impl Client {
             }
         };
 
-        Some(PreJoinRoomInfo { inviter })
+        // Read the DM flag now too: once `/join` returns, a sync may already
+        // have moved the room out of the invited state, losing the flag.
+        let is_direct = Self::is_direct_invite(&room).await;
+
+        Some(PreJoinRoomInfo { inviter, is_direct })
+    }
+
+    /// Whether we are currently invited to the given room, as a DM.
+    async fn is_direct_invite(room: &Room) -> bool {
+        room.state() == RoomState::Invited
+            && room.is_direct().await.unwrap_or_else(|e| {
+                warn!(room_id = %room.room_id(), "is_direct() failed: {e}");
+                false
+            })
+    }
+
+    /// Send a `/join` request and finish joining the room, in a task of its
+    /// own.
+    ///
+    /// The homeserver may process a `/join` request even if we stop waiting for
+    /// its response, in which case we must still call
+    /// [`Self::finish_join_room`]. It's common for a UI to stop waiting, when a
+    /// sync reports that the room is joined before the response arrives.
+    ///
+    /// So if the caller drops the future returned by this method, an attempt
+    /// that is in flight is run to completion, as is everything that follows
+    /// it. But the request isn't sent if it wasn't yet, and isn't retried:
+    /// otherwise we could join the room long after the user gave up.
+    ///
+    /// # Arguments
+    ///
+    /// - `request` - The `/join` request.
+    /// - `joined_room_id` - Get the ID of the joined room from the response.
+    /// - `pre_join_room_info` - Information about the room before we joined.
+    async fn send_join_request<R>(
+        &self,
+        request: R,
+        joined_room_id: fn(R::IncomingResponse) -> OwnedRoomId,
+        pre_join_room_info: Option<PreJoinRoomInfo>,
+    ) -> Result<Room>
+    where
+        R: OutgoingRequest + Clone + Debug + SendOutsideWasm + SyncOutsideWasm + 'static,
+        R::Authentication: SupportedAuthScheme,
+        R::PathBuilder: SupportedPathBuilder,
+        for<'a> <R::PathBuilder as PathBuilder>::Input<'a>: SendOutsideWasm + SyncOutsideWasm,
+        R::IncomingResponse: SendOutsideWasm + SyncOutsideWasm,
+        HttpError: From<FromHttpResponseError<R::EndpointError>>,
+    {
+        let (mut sender, receiver) = oneshot::channel();
+        let client = self.clone();
+        let leave_marker = self.base_client().leave_marker();
+
+        self.task_monitor().spawn_finite_task(
+            "join room",
+            async move {
+                let in_flight = InFlightFlag::default();
+                let mut send =
+                    client.send(request).with_in_flight_flag(in_flight.clone()).into_future();
+
+                // The flag only changes while `send` is polled, so checking it
+                // before and after is enough to never miss a
+                // change, nor interrupt an attempt.
+                let response = poll_fn(|cx| {
+                    if sender.is_closed() && !in_flight.is_set() {
+                        return Poll::Ready(None);
+                    }
+
+                    if let Poll::Ready(response) = send.as_mut().poll(cx) {
+                        return Poll::Ready(Some(response));
+                    }
+
+                    // This also wakes up the task when the caller goes away.
+                    if sender.poll_closed(cx).is_ready() && !in_flight.is_set() {
+                        return Poll::Ready(None);
+                    }
+
+                    Poll::Pending
+                })
+                .await;
+
+                let result = match response {
+                    Some(Ok(response)) => {
+                        client
+                            .finish_join_room(
+                                &joined_room_id(response),
+                                pre_join_room_info,
+                                leave_marker,
+                            )
+                            .await
+                    }
+                    Some(Err(e)) => Err(e.into()),
+                    None => {
+                        info!("Not trying to join the room any more, the caller has gone");
+                        return;
+                    }
+                };
+
+                if let Err(Err(e)) = sender.send(result) {
+                    warn!("Failed to join a room, after the caller stopped waiting for it: {e}");
+                }
+            }
+            .instrument(Span::current()),
+        );
+
+        // The sender is only dropped without sending a result if the task
+        // panicked, or if the runtime is shutting down.
+        receiver.await.map_err(|e| Error::UnknownError(Box::new(e)))?
     }
 
     /// Finish joining a room.
@@ -2047,40 +2158,59 @@ impl Client {
     /// If encrypted history sharing is enabled, will check to see if we have a
     /// key bundle, and import it if so.
     ///
+    /// If we left the room since we sent the request to join it, does nothing
+    /// and returns the room as it is.
+    ///
     /// # Arguments
     ///
     /// - `room_id` - The `RoomId` of the room that was joined.
     /// - `pre_join_room_info` - Information about the room before we joined.
+    /// - `leave_marker` - A marker from before we joined, to know whether we
+    ///   left the room since.
     async fn finish_join_room(
         &self,
         room_id: &RoomId,
         pre_join_room_info: Option<PreJoinRoomInfo>,
+        leave_marker: LeaveMarker,
     ) -> Result<Room> {
         info!(?room_id, ?pre_join_room_info, "Completing room join");
-        let mark_as_dm = if let Some(room) = self.get_room(room_id) {
-            room.state() == RoomState::Invited
-                && room.is_direct().await.unwrap_or_else(|e| {
-                    warn!(%room_id, "is_direct() failed: {e}");
-                    false
-                })
-        } else {
-            false
-        };
 
+        // The invite may also have been synced only after we sent the `/join`
+        // request, so check the current state of the room too. This must be
+        // done before `BaseClient::room_joined` moves it out of the
+        // invited state.
+        let mark_as_dm = pre_join_room_info.as_ref().is_some_and(|info| info.is_direct)
+            || match self.get_room(room_id) {
+                Some(room) => Self::is_direct_invite(&room).await,
+                None => false,
+            };
+
+        // The response may arrive long after a sync reported the join, and the
+        // user may have left the room since. In this case, we must not mark the
+        // room as joined: no sync would ever correct it. Conversely, if we are
+        // wrong because we left the room just before the homeserver processed
+        // the join, a sync will report the join.
         let base_room = self
             .base_client()
-            .room_joined(
+            .room_joined_unless_left(
                 room_id,
                 pre_join_room_info
                     .as_ref()
                     .and_then(|info| info.inviter.as_ref())
                     .map(|i| i.user_id().to_owned()),
+                leave_marker,
             )
             .await?;
         let room = Room::new(self.clone(), base_room);
 
-        if mark_as_dm {
-            room.set_is_direct(true).await?;
+        if room.state() != RoomState::Joined {
+            return Ok(room);
+        }
+
+        // We did join the room, so don't report a failure to do so.
+        if mark_as_dm && let Err(e) = room.set_is_direct(true).await {
+            // FIXME: Retry in the background
+            error!(?room_id, "Failed to mark the joined room as a DM: {e}");
         }
 
         // If we joined following an invite, check if we had previously received
@@ -2107,7 +2237,19 @@ impl Client {
 
     /// Join a room by `RoomId`.
     ///
-    /// Returns the `Room` in the joined state.
+    /// Returns the `Room` in the joined state, unless we left it again before
+    /// the homeserver responded.
+    ///
+    /// Dropping the returned future stops the request from being sent, or sent
+    /// again after a failed attempt. It doesn't cancel an attempt that is
+    /// already in flight, as the homeserver may process it anyway: if it
+    /// succeeds, the join completes in the background.
+    ///
+    /// Calling [`Room::leave`] in the meantime doesn't reliably cancel the
+    /// join: it does nothing if the room is still in the [`RoomState::Left`]
+    /// state, and the homeserver may process the leave before the join. To make
+    /// sure that you don't stay in the room, wait for the future to complete
+    /// instead of dropping it, then leave the room.
     ///
     /// # Arguments
     ///
@@ -2120,13 +2262,24 @@ impl Client {
         let pre_join_info = self.prepare_join_room_by_id(room_id).await;
 
         let request = join_room_by_id::v3::Request::new(room_id.to_owned());
-        let response = self.send(request).await?;
-        self.finish_join_room(&response.room_id, pre_join_info).await
+        self.send_join_request(request, |response| response.room_id, pre_join_info).await
     }
 
     /// Join a room by `RoomOrAliasId`.
     ///
-    /// Returns the `Room` in the joined state.
+    /// Returns the `Room` in the joined state, unless we left it again before
+    /// the homeserver responded.
+    ///
+    /// Dropping the returned future stops the request from being sent, or sent
+    /// again after a failed attempt. It doesn't cancel an attempt that is
+    /// already in flight, as the homeserver may process it anyway: if it
+    /// succeeds, the join completes in the background.
+    ///
+    /// Calling [`Room::leave`] in the meantime doesn't reliably cancel the
+    /// join: it does nothing if the room is still in the [`RoomState::Left`]
+    /// state, and the homeserver may process the leave before the join. To make
+    /// sure that you don't stay in the room, wait for the future to complete
+    /// instead of dropping it, then leave the room.
     ///
     /// # Arguments
     ///
@@ -2148,8 +2301,7 @@ impl Client {
         let request = assign!(join_room_by_id_or_alias::v3::Request::new(alias.to_owned()), {
             via: server_names.to_owned(),
         });
-        let response = self.send(request).await?;
-        self.finish_join_room(&response.room_id, pre_join_info).await
+        self.send_join_request(request, |response| response.room_id, pre_join_info).await
     }
 
     /// Search the homeserver's directory of public rooms.
@@ -4791,6 +4943,8 @@ impl WeakClient {
 struct PreJoinRoomInfo {
     /// The user who invited us to the room, if any.
     pub inviter: Option<RoomMember>,
+    /// Whether the room was an invite to a DM, to be added to `m.direct`.
+    pub is_direct: bool,
 }
 
 // The http mocking library is not supported for wasm32

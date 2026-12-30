@@ -110,7 +110,14 @@ mod tests {
 
         (
             store.clone(),
-            Room::new(user_id, SaveLockedStateStore::new(store), room_id, room_type, sender),
+            Room::new(
+                user_id,
+                SaveLockedStateStore::new(store),
+                room_id,
+                room_type,
+                sender,
+                Default::default(),
+            ),
         )
     }
 

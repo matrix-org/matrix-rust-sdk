@@ -36,8 +36,10 @@ impl HttpClient {
 
         let before = ruma::time::Instant::now();
 
-        let response =
-            response_to_http_response(self.inner.execute(request).await?, observer.recv).await?;
+        let response = {
+            let _in_flight = observer.in_flight.set();
+            response_to_http_response(self.inner.execute(request).await?, observer.recv).await?
+        };
 
         let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
         let status_code = response.status();

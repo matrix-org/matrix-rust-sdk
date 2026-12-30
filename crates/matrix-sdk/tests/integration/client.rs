@@ -1,4 +1,12 @@
-use std::{assert_matches, collections::BTreeMap, ops::Not as _, pin::pin, time::Duration};
+use std::{
+    assert_matches,
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    ops::Not as _,
+    pin::pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use eyeball_im::VectorDiff;
 use futures_util::{FutureExt, StreamExt};
@@ -21,7 +29,7 @@ use matrix_sdk_test::{
     TestRoom, User, async_test, event_factory::EventFactory,
 };
 use ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, RoomVersionId,
+    EventId, MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, UserId,
     api::client::{
         directory::{
             get_public_rooms,
@@ -52,9 +60,9 @@ use serde_json::json;
 use strass::{assert_let, assert_variant_eq};
 use stream_assert::{assert_next_matches, assert_pending};
 use tempfile::tempdir;
-#[cfg(feature = "sqlite")]
 use tokio::time::timeout;
 use tokio_stream::wrappers::BroadcastStream;
+use wiremock::{Request, ResponseTemplate};
 
 #[async_test]
 async fn test_sync() {
@@ -164,6 +172,589 @@ async fn test_join_room_by_id() {
         client.join_room_by_id(room_id.into()).await.unwrap().room_id(),
         room_id
     );
+}
+
+/// Build an invite to a DM from Bob: our own stripped member event has
+/// `is_direct`.
+fn dm_invite_from_bob(room_id: TestRoom, own_user_id: &UserId) -> InvitedRoomBuilder {
+    let own_invite = Raw::new(&json!({
+        "type": "m.room.member",
+        "state_key": own_user_id,
+        "sender": User::Bob,
+        "content": { "membership": "invite", "is_direct": true },
+    }))
+    .unwrap()
+    .cast_unchecked();
+
+    InvitedRoomBuilder::new(room_id).add_state_event(own_invite)
+}
+
+/// The `m.direct` account data stored by a mocked homeserver.
+#[derive(Clone, Default)]
+struct ServerDirectAccountData(Arc<Mutex<Option<serde_json::Value>>>);
+
+impl ServerDirectAccountData {
+    /// Mock the endpoints to get and set `m.direct`, which is initially not
+    /// set. Each of them takes `delay` to respond.
+    async fn mock(server: &MatrixMockServer, user_id: &UserId, delay: Duration) -> Self {
+        let this = Self::default();
+
+        let content = this.0.clone();
+        server
+            .mock_get_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
+            .with_delay(delay)
+            .respond_with(move |_: &Request| match &*content.lock().unwrap() {
+                Some(content) => ResponseTemplate::new(200).set_body_json(content),
+                None => ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "Not found" })),
+            })
+            .mount()
+            .await;
+
+        let content = this.0.clone();
+        server
+            .mock_set_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
+            .with_delay(delay)
+            .respond_with(move |request: &Request| {
+                *content.lock().unwrap() = Some(request.body_json().unwrap());
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            })
+            .mount()
+            .await;
+
+        this
+    }
+
+    /// Whether the room is marked as a DM with Bob.
+    fn is_dm_with_bob(&self, room_id: TestRoom) -> bool {
+        let room_id: &RoomId = room_id.into();
+        self.0.lock().unwrap().as_ref().is_some_and(|content| {
+            content[User::Bob.as_str()]
+                .as_array()
+                .is_some_and(|rooms| rooms.iter().any(|room| room == room_id.as_str()))
+        })
+    }
+
+    /// Wait for the room to be marked as a DM with Bob, for at most 5 seconds.
+    ///
+    /// Returns whether it has been.
+    async fn wait_for_dm_with_bob(&self, room_id: TestRoom) -> bool {
+        timeout(Duration::from_secs(5), async {
+            while !self.is_dm_with_bob(room_id) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+/// The number of `/join` requests that the server has received.
+async fn count_join_requests(server: &MatrixMockServer) -> usize {
+    let requests = server.server().received_requests().await.unwrap();
+    requests.iter().filter(|r| r.url.path().ends_with("/join")).count()
+}
+
+/// Wait until the server has received a `/join` request.
+async fn wait_for_join_request(server: &MatrixMockServer) {
+    while count_join_requests(server).await == 0 {
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[async_test]
+async fn test_join_room_by_id_marks_dm_even_if_sync_sees_the_join_first() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    let room = server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+    assert_eq!(room.state(), RoomState::Invited);
+    assert!(room.is_direct().await.unwrap());
+
+    // The homeserver is slow to answer `/join`, as with a join over federation.
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // Meanwhile, a sync reports that we joined the room.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(f.member(own_user_id.clone()))
+                .add_state_event(f.member(User::Bob)),
+        )
+        .await;
+    assert_eq!(room.state(), RoomState::Joined);
+
+    join.await.unwrap().unwrap();
+
+    assert!(direct.is_dm_with_bob(room_id), "the room was not added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_marks_dm_even_if_the_invite_is_synced_while_joining() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    // We join a room that we don't know yet, e.g. from a push notification.
+    assert!(client.get_room(room_id.into()).is_none());
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // Meanwhile, a sync reports the invite.
+    let room = server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+    assert_eq!(room.state(), RoomState::Invited);
+
+    join.await.unwrap().unwrap();
+
+    assert!(direct.is_dm_with_bob(room_id), "the room was not added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_marks_dm_even_if_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+    // Fetching the members, which comes before the `m.direct` update, is slow.
+    server
+        .mock_get_members()
+        .with_delay(Duration::from_millis(500))
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    // The caller stops waiting once the room is joined, as a UI does when the
+    // synced join makes it leave its join screen.
+    timeout(Duration::from_millis(200), client.join_room_by_id(room_id.into()))
+        .await
+        .expect_err("the join should still be fetching the members");
+
+    assert!(direct.wait_for_dm_with_bob(room_id).await, "the room was not added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_marks_dm_even_if_dropped_while_the_request_is_in_flight() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    let room = server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+
+    // The homeserver is slow to answer `/join`, as with a join over federation.
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // Meanwhile, a sync reports that we joined the room, and the caller stops
+    // waiting for the response, as a UI does when it leaves its join screen.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(f.member(own_user_id.clone()))
+                .add_state_event(f.member(User::Bob)),
+        )
+        .await;
+    assert_eq!(room.state(), RoomState::Joined);
+
+    join.abort();
+    join.await.expect_err("the join should still be waiting for the response");
+
+    assert!(direct.wait_for_dm_with_bob(room_id).await, "the room was not added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_not_retried_if_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    // Unlike the default test client, retry failed requests.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new()))
+        .build()
+        .await;
+    let room_id = TestRoom::Default;
+
+    // The first attempt fails, the next ones would succeed.
+    server.mock_room_join(room_id).error500().up_to_n_times(1).expect(1).mount().await;
+    server.mock_room_join(room_id).ok().expect(0).mount().await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // The caller gives up, before the request is retried after about 500ms.
+    sleep(Duration::from_millis(100)).await;
+    join.abort();
+    join.await.expect_err("the join should be waiting to retry");
+
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(count_join_requests(&server).await, 1, "the request was retried");
+    assert!(client.get_room(room_id.into()).is_none());
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_not_retried_if_it_fails_after_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    // Unlike the default test client, retry failed requests.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new()))
+        .build()
+        .await;
+    let room_id = TestRoom::Default;
+
+    // The first attempt is slow and fails, the next ones would succeed.
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .error500()
+        .up_to_n_times(1)
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_room_join(room_id).ok().expect(0).mount().await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // The caller gives up while the first attempt is in flight.
+    join.abort();
+    join.await.expect_err("the join should still be waiting for the response");
+
+    // Leave enough time for the attempt to fail, and for a retry.
+    sleep(Duration::from_millis(2500)).await;
+    assert_eq!(count_join_requests(&server).await, 1, "the request was retried");
+    assert!(client.get_room(room_id.into()).is_none());
+}
+
+#[async_test]
+async fn test_join_room_by_id_rejected_after_the_join_future_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+
+    let room = server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(200))
+        .respond_with_code_and_json(
+            403,
+            json!({ "errcode": "M_FORBIDDEN", "error": "You are not invited to this room." }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    join.abort();
+    join.await.expect_err("the join should still be waiting for the response");
+
+    // The background task must not finish joining the room.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(room.state(), RoomState::Invited);
+    assert!(!direct.is_dm_with_bob(room_id), "the room was added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_retried_if_the_caller_is_waiting() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new()))
+        .build()
+        .await;
+    let room_id = TestRoom::Default;
+
+    server.mock_room_join(room_id).error500().up_to_n_times(1).expect(1).mount().await;
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+
+    let room = client.join_room_by_id(room_id.into()).await.unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+}
+
+#[async_test]
+async fn test_join_room_by_id_is_not_sent_if_dropped_before_the_request_is_sent() {
+    let server = MatrixMockServer::new().await;
+    // Only allow one request at a time.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.request_config(
+                RequestConfig::new().disable_retry().max_concurrent_requests(NonZeroUsize::new(1)),
+            )
+        })
+        .build()
+        .await;
+    let (room_1, room_2) = (TestRoom::Default, TestRoom::V12);
+
+    server
+        .mock_room_join(room_1)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_room_join(room_2).ok().expect(0).mount().await;
+
+    let join_1 = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_1.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // The second request has to wait for the first one, and the caller gives up
+    // in the meantime.
+    timeout(Duration::from_millis(100), client.join_room_by_id(room_2.into()))
+        .await
+        .expect_err("the second join should be waiting for the first one");
+
+    join_1.await.unwrap().unwrap();
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(count_join_requests(&server).await, 1, "the second request was sent");
+}
+
+#[async_test]
+async fn test_join_room_by_id_does_not_rejoin_a_room_left_in_the_meantime() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    let room = server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+
+    // The homeserver is slow to answer `/join`, as with a join over federation.
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    server.mock_room_leave().ok(room_id).expect(1).mount().await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // Meanwhile, a sync reports that we joined the room, and the user leaves
+    // it.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(f.member(own_user_id.clone()))
+                .add_state_event(f.member(User::Bob)),
+        )
+        .await;
+    assert_eq!(room.state(), RoomState::Joined);
+    room.leave().await.unwrap();
+    assert_eq!(room.state(), RoomState::Left);
+
+    // The late response doesn't bring the room back.
+    let joined_room = join.await.unwrap().unwrap();
+    assert_eq!(joined_room.state(), RoomState::Left);
+    assert_eq!(room.state(), RoomState::Left);
+    assert!(!direct.is_dm_with_bob(room_id), "the room was added to m.direct");
+}
+
+#[async_test]
+async fn test_join_room_by_id_does_not_rejoin_an_invite_declined_in_the_meantime() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_room_leave().ok(room_id).expect(1).mount().await;
+    server.mock_room_forget().ok().expect(1).mount().await;
+    let direct = ServerDirectAccountData::mock(&server, &own_user_id, Duration::ZERO).await;
+
+    // We don't know about the room yet when we join it.
+    assert!(client.get_room(room_id.into()).is_none());
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    wait_for_join_request(&server).await;
+
+    // Meanwhile, a sync reports the invite, and the user declines it, which
+    // also forgets the room.
+    let room = server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+    room.leave().await.unwrap();
+    assert!(client.get_room(room_id.into()).is_none());
+
+    // The late response doesn't bring the room back.
+    let joined_room = join.await.unwrap().unwrap();
+    assert_eq!(joined_room.state(), RoomState::Left);
+    assert!(client.get_room(room_id.into()).is_none());
+    assert!(!direct.is_dm_with_bob(room_id), "the room was added to m.direct");
+}
+
+#[async_test]
+async fn test_rejoining_a_room_that_was_left_before() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = TestRoom::Default;
+
+    server.sync_room(&client, JoinedRoomBuilder::new(room_id)).await;
+    let room = server.sync_room(&client, LeftRoomBuilder::new(room_id)).await;
+    assert_eq!(room.state(), RoomState::Left);
+
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+
+    room.join().await.unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+}
+
+#[async_test]
+async fn test_join_room_by_id_succeeds_even_if_marking_the_dm_fails() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+
+    server.mock_room_join(room_id).ok().expect(1).mount().await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    server
+        .mock_get_global_account_data(&own_user_id, &GlobalAccountDataEventType::Direct)
+        .error500()
+        .expect(1)
+        .mount()
+        .await;
+
+    let room = client.join_room_by_id(room_id.into()).await.unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+}
+
+#[async_test]
+async fn test_joining_two_dms_at_once_marks_both() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let (room_1, room_2) = (TestRoom::Default, TestRoom::V12);
+    let f = EventFactory::new().room(room_1);
+
+    for room_id in [room_1, room_2] {
+        server.sync_room(&client, dm_invite_from_bob(room_id, &own_user_id)).await;
+        server.mock_room_join(room_id).ok().expect(1).mount().await;
+    }
+    server
+        .mock_get_members()
+        .ok(vec![f.member(own_user_id.clone()).into(), f.member(User::Bob).into()])
+        .mount()
+        .await;
+    // The updates of `m.direct` are slow enough to overlap.
+    let direct =
+        ServerDirectAccountData::mock(&server, &own_user_id, Duration::from_millis(100)).await;
+
+    let (result_1, result_2) =
+        tokio::join!(client.join_room_by_id(room_1.into()), client.join_room_by_id(room_2.into()));
+    result_1.unwrap();
+    result_2.unwrap();
+
+    // One update must not have overwritten the other.
+    assert!(direct.is_dm_with_bob(room_1), "the first room is missing from m.direct");
+    assert!(direct.is_dm_with_bob(room_2), "the second room is missing from m.direct");
 }
 
 #[async_test]

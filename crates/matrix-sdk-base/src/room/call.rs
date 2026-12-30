@@ -122,6 +122,7 @@ mod tests {
                 room_id,
                 room_type,
                 sender,
+                Default::default(),
             ),
         )
     }

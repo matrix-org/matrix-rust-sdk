@@ -77,7 +77,7 @@ use ruma::{
     OwnedTransactionId, OwnedUserId, RoomId, TransactionId, UInt, UserId,
     api::{
         client::{
-            config::{set_global_account_data, set_room_account_data},
+            config::set_room_account_data,
             context,
             filter::LazyLoadOptions,
             membership::{
@@ -525,6 +525,17 @@ impl Room {
     /// Join this room.
     ///
     /// Only invited and left rooms can be joined via this method.
+    ///
+    /// Dropping the returned future stops the request from being sent, or sent
+    /// again after a failed attempt. It doesn't cancel an attempt that is
+    /// already in flight, as the homeserver may process it anyway: if it
+    /// succeeds, the join completes in the background.
+    ///
+    /// Calling [`Room::leave`] in the meantime doesn't reliably cancel the
+    /// join: it does nothing if the room is still in the [`RoomState::Left`]
+    /// state, and the homeserver may process the leave before the join. To make
+    /// sure that you don't stay in the room, wait for the future to complete
+    /// instead of dropping it, then leave the room.
     #[doc(alias = "accept_invitation")]
     pub async fn join(&self) -> Result<()> {
         let prev_room_state = self.inner.state();
@@ -1905,12 +1916,27 @@ impl Room {
     ///
     /// - `is_direct` - Whether to mark this room as direct.
     pub async fn set_is_direct(&self, is_direct: bool) -> Result<()> {
-        let user_id = self.client.user_id().ok_or(Error::AuthenticationRequired)?;
+        // Get the members first, as this may send a request, and we don't want
+        // to hold the lock below for longer than necessary.
+        let other_members = if is_direct {
+            let mut room_members = self.members(RoomMemberships::ACTIVE).await?;
+            room_members.retain(|member| member.user_id() != self.own_user_id());
+            room_members
+        } else {
+            Vec::new()
+        };
+
+        // Like `Account::mark_as_dm()`, make sure that concurrent updates of
+        // the `m.direct` event don't overwrite each other: only allow
+        // one at a time, and start from the content on the server,
+        // because we can't rely on `/sync` having given us the result
+        // of the previous update yet.
+        let _guard = self.client.locks().mark_as_dm_lock.lock().await;
 
         let mut content = self
             .client
             .account()
-            .account_data::<DirectEventContent>()
+            .fetch_account_data_static::<DirectEventContent>()
             .await?
             .map(|c| c.deserialize())
             .transpose()?
@@ -1919,10 +1945,7 @@ impl Room {
         let this_room_id = self.inner.room_id();
 
         if is_direct {
-            let mut room_members = self.members(RoomMemberships::ACTIVE).await?;
-            room_members.retain(|member| member.user_id() != self.own_user_id());
-
-            for member in room_members {
+            for member in other_members {
                 let entry = content.entry(member.user_id().into()).or_default();
                 if !entry.iter().any(|room_id| room_id == this_room_id) {
                     entry.push(this_room_id.to_owned());
@@ -1937,9 +1960,7 @@ impl Room {
             content.retain(|_, list| !list.is_empty());
         }
 
-        let request = set_global_account_data::v3::Request::new(user_id.to_owned(), &content)?;
-
-        self.client.send(request).await?;
+        self.client.account().set_account_data(content).await?;
         Ok(())
     }
 

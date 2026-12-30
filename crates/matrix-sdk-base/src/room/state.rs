@@ -41,6 +41,13 @@ pub enum RoomState {
     Banned,
 }
 
+impl RoomState {
+    /// Whether we were in the room, or invited to it, and are not any more.
+    pub(crate) fn is_left_or_banned(&self) -> bool {
+        matches!(self, Self::Left | Self::Banned)
+    }
+}
+
 impl From<&MembershipState> for RoomState {
     fn from(membership_state: &MembershipState) -> Self {
         match membership_state {

@@ -608,6 +608,15 @@ async fn test_is_direct() {
         .mount()
         .await;
 
+    // The update starts from the content on the server, where it isn't set yet.
+    server
+        .mock_get_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
+        .respond_with_code_and_json(404, json!({ "errcode": "M_NOT_FOUND", "error": "Not found" }))
+        .mock_once()
+        .named("get_direct_not_found")
+        .mount()
+        .await;
+
     server
         .mock_set_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
         .expect_account_data(f.direct().add_user(User::Bob, TestRoom::Default).into_content())
@@ -635,6 +644,14 @@ async fn test_is_direct() {
     assert!(room.is_direct().await.unwrap());
 
     // Unset the room as direct.
+    server
+        .mock_get_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
+        .ok(f.direct().add_user(User::Bob, TestRoom::Default).into_content())
+        .mock_once()
+        .named("get_direct")
+        .mount()
+        .await;
+
     server
         .mock_set_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
         .expect_account_data(f.direct().into_content())

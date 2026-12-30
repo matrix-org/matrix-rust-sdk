@@ -20,6 +20,7 @@ mod display_name;
 mod encryption;
 mod knock;
 mod latest_event;
+mod leaves;
 mod members;
 mod room_info;
 mod state;
@@ -37,6 +38,8 @@ pub(crate) use display_name::{RoomSummary, UpdatedRoomDisplayName};
 pub use encryption::EncryptionState;
 use eyeball::{AsyncLock, SharedObservable};
 use futures_util::{Stream, StreamExt};
+pub use leaves::LeaveMarker;
+pub(crate) use leaves::LeaveTracker;
 pub use members::{RoomMember, RoomMembersUpdate, RoomMemberships};
 pub(crate) use room_info::SyncInfo;
 pub use room_info::{
@@ -91,6 +94,11 @@ pub struct Room {
 
     pub(super) info: SharedObservable<RoomInfo>,
 
+    /// A clone of the [`BaseStateStore::leave_tracker`].
+    ///
+    /// [`BaseStateStore::leave_tracker`]: crate::store::BaseStateStore::leave_tracker
+    pub(super) leave_tracker: LeaveTracker,
+
     /// A clone of the [`BaseStateStore::room_info_notable_update_sender`].
     ///
     /// [`BaseStateStore::room_info_notable_update_sender`]: crate::store::BaseStateStore::room_info_notable_update_sender
@@ -123,9 +131,10 @@ impl Room {
         room_id: &RoomId,
         room_state: RoomState,
         room_info_notable_update_sender: broadcast::Sender<RoomInfoNotableUpdate>,
+        leave_tracker: LeaveTracker,
     ) -> Self {
         let room_info = RoomInfo::new(room_id, room_state);
-        Self::restore(own_user_id, store, room_info, room_info_notable_update_sender)
+        Self::restore(own_user_id, store, room_info, room_info_notable_update_sender, leave_tracker)
     }
 
     pub(crate) fn restore(
@@ -133,6 +142,7 @@ impl Room {
         store: SaveLockedStateStore,
         room_info: RoomInfo,
         room_info_notable_update_sender: broadcast::Sender<RoomInfoNotableUpdate>,
+        leave_tracker: LeaveTracker,
     ) -> Self {
         let (room_member_updates_sender, _) = broadcast::channel(10);
         Self {
@@ -140,6 +150,7 @@ impl Room {
             room_id: room_info.room_id.clone(),
             store,
             info: SharedObservable::new(room_info),
+            leave_tracker,
             room_info_notable_update_sender,
             seen_knock_request_ids_map: SharedObservable::new_async(None),
             room_member_updates_sender,
@@ -173,6 +184,13 @@ impl Room {
     /// Get a copy of the room creators.
     pub fn creators(&self) -> Option<Vec<OwnedUserId>> {
         self.info.read().creators()
+    }
+
+    /// Record that we left this room, for [`LeaveTracker::has_left_since`].
+    ///
+    /// The lock of the state store must be held.
+    pub(crate) fn record_leave(&self) {
+        self.leave_tracker.record(&self.room_id);
     }
 
     /// Get our own user id.
