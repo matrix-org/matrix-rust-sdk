@@ -369,6 +369,27 @@ impl SyncTaskSupervisor {
                     // a fresh server snapshot.
                     room_list_service.expire_sync_session().await;
                     encryption_sync.expire_sync_session().await;
+
+                    // Stopping both child syncs above made them send their
+                    // termination reports to the channel. Drain those stale
+                    // reports, otherwise the next iteration would pick one up
+                    // and mistake it for a report of the freshly started syncs:
+                    // it would stop only one of them and then wait forever for
+                    // the other one. A `Supervisor` report comes from a
+                    // concurrent `SyncService::stop()`, so honor it after
+                    // draining instead of restarting.
+                    let mut stop_requested = false;
+                    while let Ok(stale_report) = receiver.try_recv() {
+                        if matches!(stale_report.origin, TerminationOrigin::Supervisor) {
+                            stop_requested = true;
+                        }
+                    }
+
+                    if stop_requested {
+                        state.set(State::Idle);
+                        break;
+                    }
+
                     state.set(State::Running);
                 } else if matches!(report.origin, TerminationOrigin::Supervisor) {
                     state.set(State::Idle);
