@@ -918,6 +918,96 @@ async fn test_pinned_events_listener_task_reloads_events_when_ids_change() {
 }
 
 #[async_test]
+async fn test_pinned_events_are_not_reloaded_when_one_pinned_event_cannot_be_loaded() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = owned_room_id!("!a_room:example.org");
+    let event_id1 = event_id!("$1");
+    let event_id2 = event_id!("$2");
+    // No mock is registered for this event, so loading it fails, like a 404.
+    let event_id3 = event_id!("$3");
+
+    let f = EventFactory::new().room(&room_id).sender(user_id!("@example:localhost"));
+    let joined_room_builder = JoinedRoomBuilder::new(&room_id).add_state_bulk(vec![
+        f.room_pinned_events(vec![
+            event_id1.to_owned(),
+            event_id2.to_owned(),
+            event_id3.to_owned(),
+        ])
+        .into(),
+    ]);
+
+    server.sync_room(&client, joined_room_builder).await;
+
+    let pinned_event_1 = f.text_msg("Event 1").event_id(event_id1).into_event();
+    let pinned_event_2 = f.text_msg("Event 2").event_id(event_id2).into_event();
+    server
+        .mock_room_event()
+        .match_event_id()
+        .ok(pinned_event_1)
+        .named("fetch pinned_event_1")
+        .expect(1)
+        .mount()
+        .await;
+
+    server
+        .mock_room_event()
+        .match_event_id()
+        .ok(pinned_event_2)
+        .named("fetch pinned_event_2")
+        .expect(1)
+        .mount()
+        .await;
+
+    server
+        .mock_room_relations()
+        .match_target_event(event_id1.to_owned())
+        .ok(RoomRelationsResponseTemplate::default())
+        .named("fetch the relations of pinned_event_1")
+        .expect(1)
+        .mount()
+        .await;
+
+    server
+        .mock_room_relations()
+        .match_target_event(event_id2.to_owned())
+        .ok(RoomRelationsResponseTemplate::default())
+        .named("fetch the relations of pinned_event_2")
+        .expect(1)
+        .mount()
+        .await;
+
+    let event_cache = client.event_cache().unwrap();
+
+    let (pinned_events_cache, _handle) =
+        event_cache.pinned_events(&room_id).await.expect("Got pinned events cache");
+
+    let (_items, mut receiver) =
+        pinned_events_cache.subscribe().await.expect("Subscribed to pinned events cache");
+
+    // The pinned events that can be loaded are shown.
+    let diffs = timeout(receiver.recv(), Duration::from_secs(3))
+        .await
+        .expect("Stream timed out")
+        .expect("Got stream diff");
+    assert!(!diffs.diffs.is_empty());
+
+    // Several room info updates, with the same pinned event list, must not
+    // reload the pinned events that could be loaded.
+    for _ in 0..3 {
+        let joined_room_builder =
+            JoinedRoomBuilder::new(&room_id).add_timeline_event(f.text_msg("Not pinned"));
+        server.sync_room(&client, joined_room_builder).await;
+
+        // Give the listener task some time to (not) reload the pinned events.
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    // The mocks check that the other pinned events and their relations were
+    // only fetched once, when the mock server is dropped.
+}
+
+#[async_test]
 async fn test_pinned_events_listener_task_does_not_reload_events_when_ids_are_unchanged() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
@@ -1078,6 +1168,192 @@ async fn test_pinned_events_listener_task_does_not_reload_events_after_a_redacti
 
     sleep(Duration::from_millis(200)).await;
     assert!(receiver.is_empty());
+}
+
+/// Loads the pinned events, clears the event cache, and checks that a room
+/// info update with the same pinned event list loads them again.
+///
+/// If `with_refused_event` is set, the pinned event list also contains an event
+/// that the server refuses to give (404).
+async fn check_pinned_events_are_reloaded_after_a_cache_clear(with_refused_event: bool) {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = owned_room_id!("!a_room:example.org");
+    let event_id1 = event_id!("$1");
+    let event_id2 = event_id!("$2");
+    // No mock is registered for this event, so loading it fails with a 404.
+    let event_id3 = event_id!("$3");
+
+    let mut pinned_event_ids = vec![event_id1.to_owned(), event_id2.to_owned()];
+    if with_refused_event {
+        pinned_event_ids.push(event_id3.to_owned());
+    }
+
+    let f = EventFactory::new().room(&room_id).sender(user_id!("@example:localhost"));
+    let joined_room_builder = JoinedRoomBuilder::new(&room_id)
+        .add_state_bulk(vec![f.room_pinned_events(pinned_event_ids).into()]);
+
+    server.sync_room(&client, joined_room_builder).await;
+
+    // The pinned events and their relations are fetched twice: for the initial
+    // load, and for the reload after the event cache was cleared.
+    for (event_id, text) in [(event_id1, "Event 1"), (event_id2, "Event 2")] {
+        server
+            .mock_room_event()
+            .match_event_id()
+            .ok(f.text_msg(text).event_id(event_id).into_event())
+            .named(format!("fetch {event_id}"))
+            .expect(2)
+            .mount()
+            .await;
+
+        server
+            .mock_room_relations()
+            .match_target_event(event_id.to_owned())
+            .ok(RoomRelationsResponseTemplate::default())
+            .named(format!("fetch the relations of {event_id}"))
+            .expect(2)
+            .mount()
+            .await;
+    }
+
+    let event_cache = client.event_cache().unwrap();
+
+    let (pinned_events_cache, _handle) =
+        event_cache.pinned_events(&room_id).await.expect("Got pinned events cache");
+
+    let (_items, mut receiver) =
+        pinned_events_cache.subscribe().await.expect("Subscribed to pinned events cache");
+
+    // The pinned events are loaded.
+    let diffs = timeout(receiver.recv(), Duration::from_secs(3))
+        .await
+        .expect("Stream timed out")
+        .expect("Got stream diff");
+    assert!(!diffs.diffs.is_empty());
+
+    let (items, _) =
+        pinned_events_cache.subscribe().await.expect("Subscribed to pinned events cache");
+    assert_eq!(items.len(), 2);
+
+    // Clearing the event cache also clears the pinned events.
+    event_cache.clear_all_rooms().await.expect("Could clear the event cache");
+    sleep(Duration::from_millis(200)).await;
+
+    let (items, _) =
+        pinned_events_cache.subscribe().await.expect("Subscribed to pinned events cache");
+    assert!(items.is_empty());
+
+    // A room info update, with the same pinned event list, reloads them.
+    let joined_room_builder =
+        JoinedRoomBuilder::new(&room_id).add_timeline_event(f.text_msg("Not pinned"));
+    server.sync_room(&client, joined_room_builder).await;
+
+    // Give the listener task some time to reload the pinned events.
+    sleep(Duration::from_millis(500)).await;
+
+    let (items, _) =
+        pinned_events_cache.subscribe().await.expect("Subscribed to pinned events cache");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].event_id(), Some(event_id1));
+    assert_eq!(items[1].event_id(), Some(event_id2));
+
+    // The mocks check that the pinned events and their relations were fetched
+    // twice, when the mock server is dropped.
+}
+
+#[async_test]
+async fn test_pinned_events_are_reloaded_after_the_event_cache_is_cleared() {
+    check_pinned_events_are_reloaded_after_a_cache_clear(false).await;
+}
+
+#[async_test]
+async fn test_pinned_events_are_reloaded_after_the_event_cache_is_cleared_with_a_refused_event() {
+    check_pinned_events_are_reloaded_after_a_cache_clear(true).await;
+}
+
+#[async_test]
+async fn test_pinned_events_are_reloaded_after_a_temporary_failure() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = owned_room_id!("!a_room:example.org");
+    let event_id1 = event_id!("$1");
+    let event_id2 = event_id!("$2");
+
+    let f = EventFactory::new().room(&room_id).sender(user_id!("@example:localhost"));
+    let joined_room_builder = JoinedRoomBuilder::new(&room_id).add_state_bulk(vec![
+        f.room_pinned_events(vec![event_id1.to_owned(), event_id2.to_owned()]).into(),
+    ]);
+
+    server.sync_room(&client, joined_room_builder).await;
+
+    // The server fails to give any of the pinned events. The SDK retries server
+    // errors, so each of the 2 pinned events is requested 3 times.
+    server.mock_room_event().error500().up_to_n_times(6).mount().await;
+
+    let event_cache = client.event_cache().unwrap();
+
+    let (pinned_events_cache, _handle) =
+        event_cache.pinned_events(&room_id).await.expect("Got pinned events cache");
+
+    // Wait for all the requests of the failed load.
+    timeout(
+        async {
+            loop {
+                let requests = server.server().received_requests().await.unwrap_or_default();
+                if requests.iter().filter(|r| r.url.path().contains("/event/")).count() >= 6 {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("The pinned events were not requested in time");
+
+    // Give the listener task some time to handle the failure.
+    sleep(Duration::from_millis(300)).await;
+
+    let (items, _) =
+        pinned_events_cache.subscribe().await.expect("Subscribed to pinned events cache");
+    assert!(items.is_empty());
+
+    // The server answers again, as the failing mock above is used up.
+
+    for (event_id, text) in [(event_id1, "Event 1"), (event_id2, "Event 2")] {
+        server
+            .mock_room_event()
+            .match_event_id()
+            .ok(f.text_msg(text).event_id(event_id).into_event())
+            .named(format!("fetch {event_id}"))
+            .expect(1)
+            .mount()
+            .await;
+
+        server
+            .mock_room_relations()
+            .match_target_event(event_id.to_owned())
+            .ok(RoomRelationsResponseTemplate::default())
+            .named(format!("fetch the relations of {event_id}"))
+            .expect(1)
+            .mount()
+            .await;
+    }
+
+    // A room info update, with the same pinned event list, loads them.
+    let joined_room_builder =
+        JoinedRoomBuilder::new(&room_id).add_timeline_event(f.text_msg("Not pinned"));
+    server.sync_room(&client, joined_room_builder).await;
+
+    // Give the listener task some time to reload the pinned events.
+    sleep(Duration::from_millis(500)).await;
+
+    let (items, _) =
+        pinned_events_cache.subscribe().await.expect("Subscribed to pinned events cache");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].event_id(), Some(event_id1));
+    assert_eq!(items[1].event_id(), Some(event_id2));
 }
 
 async fn mock_events_endpoint(

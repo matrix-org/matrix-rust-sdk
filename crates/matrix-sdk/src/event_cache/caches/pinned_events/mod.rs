@@ -613,13 +613,16 @@ impl PinnedEventsCache {
             .config()
             .max_pinned_events_to_load;
 
-        let reload_from_network = async |room: Room| {
-            let events = match Self::reload_pinned_events(room).await {
-                Ok(Some(events)) => events,
-                Ok(None) => Vec::new(),
+        // Reloads the pinned events from the network, and returns the IDs of
+        // the events that the server definitely refused to give us.
+        let reload_from_network = async |room: Room| -> BTreeSet<OwnedEventId> {
+            let (result, refused_ids) = Self::reload_pinned_events(room).await;
+
+            let events = match result {
+                Ok(events) => events,
                 Err(err) => {
                     warn!("error when loading pinned events: {err}");
-                    return;
+                    return refused_ids;
                 }
             };
 
@@ -636,7 +639,14 @@ impl PinnedEventsCache {
                     warn!("error when acquiring write lock to replace pinned events: {err}");
                 }
             }
+
+            refused_ids
         };
+
+        // The pinned events that the server definitely refused to give us
+        // (e.g. a 404). They never make it into the linked chunk, so they are
+        // left out when comparing the pinned list to the linked chunk.
+        let mut refused_ids: BTreeSet<OwnedEventId> = BTreeSet::new();
 
         // Reload the pinned events from the storage first.
         match inner.state.write().await {
@@ -656,7 +666,7 @@ impl PinnedEventsCache {
                 if !guard.state.has_exactly_pinned_events(&actual_pinned_events) {
                     // Reload the list of pinned events from network.
                     drop(guard);
-                    reload_from_network(room.clone()).await;
+                    refused_ids = reload_from_network(room.clone()).await;
                 }
             }
 
@@ -682,6 +692,17 @@ impl PinnedEventsCache {
 
             let new_list = pinned_event_ids_to_load(max_pinned_events_to_load, new_list);
 
+            // Forget the refused events that aren't pinned anymore.
+            refused_ids.retain(|event_id| new_list.contains(event_id));
+
+            // The refused events can't be in the linked chunk, so leave them
+            // out of the comparison.
+            let expected_list: Vec<OwnedEventId> = new_list
+                .iter()
+                .filter(|event_id| !refused_ids.contains(*event_id))
+                .cloned()
+                .collect();
+
             let guard = match inner.state.read().await {
                 Ok(guard) => guard,
                 Err(err) => {
@@ -691,7 +712,7 @@ impl PinnedEventsCache {
             };
 
             // Compare to the current linked chunk.
-            if guard.state.has_exactly_pinned_events(&new_list) {
+            if guard.state.has_exactly_pinned_events(&expected_list) {
                 // All the events in the pinned list are the same, don't reload.
                 continue;
             }
@@ -699,7 +720,7 @@ impl PinnedEventsCache {
             drop(guard);
 
             // Event IDs differ, so reload all the pinned events.
-            reload_from_network(room).await;
+            refused_ids = reload_from_network(room).await;
         }
 
         debug!("pinned events listener task ended");
@@ -710,10 +731,11 @@ impl PinnedEventsCache {
     /// method will perform as many concurrent requests for events as
     /// `max_concurrent_requests` allows, to avoid overwhelming the server.
     ///
-    /// Returns `None` if the list of pinned events hasn't changed since the
-    /// previous time we loaded them. May return an error if there was an issue
-    /// fetching the full events.
-    async fn reload_pinned_events(room: Room) -> Result<Option<Vec<Event>>> {
+    /// Returns the loaded events, or an error if none of the pinned events
+    /// could be loaded, along with the IDs of the pinned events that the
+    /// server definitely refused to give us (see [`is_definite_refusal`]). The
+    /// refused IDs are returned in both cases.
+    async fn reload_pinned_events(room: Room) -> (Result<Vec<Event>>, BTreeSet<OwnedEventId>) {
         let (max_concurrent_requests, max_pinned_events_to_load) = {
             let client = room.client();
             let config = client
@@ -730,43 +752,56 @@ impl PinnedEventsCache {
         );
 
         if pinned_event_ids.is_empty() {
-            return Ok(Some(Vec::new()));
+            return (Ok(Vec::new()), BTreeSet::new());
         }
 
-        let mut num_successful_loads = 0;
-
-        let mut loaded_events: Vec<Event> =
+        let results: Vec<(OwnedEventId, crate::Result<Vec<Event>>)> =
             stream::iter(pinned_event_ids.clone().into_iter().map(|event_id| {
                 let room = room.clone();
                 let filter = vec![RelationType::Annotation, RelationType::Replacement];
                 let request_config = RequestConfig::default().retry_limit(3);
 
                 async move {
-                    let (target, mut relations) = room
+                    let result = room
                         .load_or_fetch_event_with_relations(
                             &event_id,
                             Some(filter),
                             Some(request_config),
                         )
-                        .await?;
+                        .await
+                        .map(|(target, mut relations)| {
+                            relations.insert(0, target);
+                            relations
+                        });
 
-                    relations.insert(0, target);
-                    Ok::<_, crate::Error>(relations)
+                    (event_id, result)
                 }
             }))
             .buffer_unordered(max_concurrent_requests)
-            // Count successful queries.
-            .inspect(|result| {
-                if result.is_ok() {
-                    num_successful_loads += 1;
-                }
-            })
-            // Get rid of error results.
-            .flat_map(stream::iter)
-            // Flatten the list of `Vec<Event>` into a list of `Event`.
-            .flat_map(stream::iter)
             .collect()
             .await;
+
+        let mut num_successful_loads = 0;
+        let mut loaded_events: Vec<Event> = Vec::new();
+        let mut refused_ids = BTreeSet::new();
+
+        for (event_id, result) in results {
+            match result {
+                Ok(events) => {
+                    num_successful_loads += 1;
+                    loaded_events.extend(events);
+                }
+
+                Err(err) if is_definite_refusal(&err) => {
+                    debug!("the server refused to give pinned event {event_id}: {err}");
+                    refused_ids.insert(event_id);
+                }
+
+                Err(err) => {
+                    debug!("temporary failure when loading pinned event {event_id}: {err}");
+                }
+            }
+        }
 
         if num_successful_loads != pinned_event_ids.len() {
             warn!(
@@ -780,7 +815,7 @@ impl PinnedEventsCache {
             // If the list of loaded events is empty, we ran into an error to
             // load _all_ the pinned events, which needs to be reported to the
             // caller.
-            return Err(EventCacheError::UnableToLoadPinnedEvents);
+            return (Err(EventCacheError::UnableToLoadPinnedEvents), refused_ids);
         }
 
         // Since we have all the events and their related events, we can't
@@ -789,7 +824,7 @@ impl PinnedEventsCache {
         // ordering (oldest -> newest).
         loaded_events.sort_by(compare_pinned_items);
 
-        Ok(Some(loaded_events))
+        (Ok(loaded_events), refused_ids)
     }
 }
 
@@ -797,6 +832,19 @@ impl fmt::Debug for PinnedEventsCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinnedEventsCache").finish_non_exhaustive()
     }
+}
+
+/// Returns whether the given error is a definite refusal by the homeserver to
+/// give us an event: a client-error answer such as 404 (the event doesn't
+/// exist) or 403 (we may not see it).
+///
+/// Asking again won't help, unlike for temporary failures: no connection,
+/// timeout, 401, 408, 429 (rate limit) or 5xx (server error).
+fn is_definite_refusal(error: &crate::Error) -> bool {
+    error.as_client_api_error().is_some_and(|api_error| {
+        let status = api_error.status_code;
+        status.is_client_error() && !matches!(status.as_u16(), 401 | 408 | 429)
+    })
 }
 
 /// Returns the IDs of the pinned events that this cache loads
