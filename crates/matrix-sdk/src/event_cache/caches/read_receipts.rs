@@ -100,8 +100,8 @@
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
 
 use std::{
-    collections::{BTreeMap, HashSet},
-    ops::{ControlFlow, Deref, DerefMut, Not},
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::{ControlFlow, Deref, DerefMut},
 };
 
 use matrix_sdk_base::{
@@ -318,6 +318,13 @@ pub struct RoomReadReceiptEventFilter<'cache> {
     /// Whether thread support is enabled.
     with_threading_support: bool,
 
+    /// What is known about the events that are the target of an edit.
+    ///
+    /// An edit of an in-thread event carries no `m.thread` relation itself, so
+    /// it must be attributed to the thread by looking at the event it
+    /// replaces. See [`find_threaded_edit_targets`].
+    threaded_edit_targets: &'cache EditTargetCache,
+
     /// The state store to access stored receipt events.
     state_store: &'cache DynStateStore,
 }
@@ -327,10 +334,12 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
     pub fn new(
         room_event_cache_state: &'cache super::room::RoomEventCacheState,
         state_store: &'cache DynStateStore,
+        threaded_edit_targets: &'cache EditTargetCache,
     ) -> Self {
         Self {
             room_id: &room_event_cache_state.room_id,
             with_threading_support: room_event_cache_state.enabled_thread_support,
+            threaded_edit_targets,
             state_store,
         }
     }
@@ -345,7 +354,24 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         // This type is built from a `RoomEventCacheState`. The room event cache
         // contains all events, including in-thread events. We need to filter
         // them!
-        (self.with_threading_support && extract_thread_root(event.raw()).is_some()).not()
+        if !self.with_threading_support {
+            return true;
+        }
+
+        if extract_thread_root(event.raw()).is_some() {
+            return false;
+        }
+
+        // An edit of an in-thread event carries no `m.thread` relation itself,
+        // but it belongs to the thread of the event it replaces: it must not be
+        // counted in the main timeline either.
+        if let Some((RelationType::Replacement, edited_event_id)) = extract_relation(event.raw())
+            && self.threaded_edit_targets.get(&*edited_event_id) == Some(&true)
+        {
+            return false;
+        }
+
+        true
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -378,6 +404,89 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         }
 
         None
+    }
+}
+
+/// What is known about the events targeted by an edit: for each of them,
+/// whether it is an in-thread event.
+///
+/// It is filled by [`find_threaded_edit_targets`], and meant to be kept as
+/// long as the events of the room are, so that a target is never looked up
+/// twice. An empty cache doesn't allocate.
+pub(super) type EditTargetCache = HashMap<OwnedEventId, bool>;
+
+/// Tell whether an event loaded in the linked chunk is an in-thread event, or
+/// `None` if it isn't loaded.
+fn loaded_event_is_in_thread(linked_chunk: &EventLinkedChunk, event_id: &EventId) -> Option<bool> {
+    linked_chunk
+        .revents()
+        .find(|(_pos, event)| event.event_id() == Some(event_id))
+        .map(|(_pos, event)| extract_thread_root(event.raw()).is_some())
+}
+
+/// Find which of the events targeted by an edit are in-thread events, and
+/// record them in `cache`.
+///
+/// An edit of an in-thread event has no `m.thread` relation itself, so it
+/// can't be attributed to a thread on its own: its thread is the one of the
+/// event it replaces.
+///
+/// Only the edits that the unread count is going to look at are considered:
+/// the linked chunk is walked backwards from the latest event, like the count
+/// does, up to the latest active receipt (or all the way if there is none, or
+/// if it isn't loaded). The work is thus proportional to the events that are
+/// visited, not to the size of the linked chunk, and a room without any edit
+/// among them does no lookup and allocates nothing.
+///
+/// A target that is already in `cache` isn't looked up again. Otherwise, it is
+/// searched in the linked chunk first, then with `find_event`, which looks it
+/// up elsewhere, e.g. in the event cache store (it may be older than the
+/// loaded events). Both outcomes, in-thread or not, are remembered. A target
+/// that can't be found at all (e.g. the edit was received before the edited
+/// event) is *not* remembered, since the edited event may arrive later: it is
+/// looked up again next time, and until then the edit is considered to be a
+/// main-timeline event.
+pub(super) async fn find_threaded_edit_targets<F, Fut>(
+    linked_chunk: &EventLinkedChunk,
+    latest_active_receipt: Option<&EventId>,
+    cache: &mut EditTargetCache,
+    find_event: F,
+) where
+    F: Fn(OwnedEventId) -> Fut,
+    Fut: Future<Output = Option<TimelineEvent>>,
+{
+    // The targets that aren't loaded. The linked chunk can't be held across
+    // an `await`, so they are only looked up once the walk is over.
+    let mut to_look_up: Vec<OwnedEventId> = Vec::new();
+
+    for (_pos, event) in linked_chunk.revents() {
+        if let Some((RelationType::Replacement, target)) = extract_relation(event.raw())
+            && !cache.contains_key(&*target)
+        {
+            match loaded_event_is_in_thread(linked_chunk, &target) {
+                Some(in_thread) => {
+                    cache.insert(target, in_thread);
+                }
+                None => {
+                    if !to_look_up.contains(&target) {
+                        to_look_up.push(target);
+                    }
+                }
+            }
+        }
+
+        // The count doesn't go past the latest active receipt.
+        if let Some(receipt) = latest_active_receipt
+            && event.event_id() == Some(receipt)
+        {
+            break;
+        }
+    }
+
+    for target in to_look_up {
+        if let Some(event) = find_event(target.clone()).await {
+            cache.insert(target, extract_thread_root(event.raw()).is_some());
+        }
     }
 }
 
@@ -806,11 +915,11 @@ impl<'a> Extend<ReadReceiptTuple<'a>> for MaybeReceiptEventContent {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, ops::Not as _};
+    use std::{cell::Cell, collections::HashMap, num::NonZeroUsize, ops::Not as _};
 
     use matrix_sdk_base::{read_receipts::ReadReceipts, store::MemoryStore};
     use matrix_sdk_common::{deserialized_responses::TimelineEvent, ring_buffer::RingBuffer};
-    use matrix_sdk_test::{TestRoom, User, event_factory::EventFactory};
+    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
     use ruma::{
         EventId, MilliSecondsSinceUnixEpoch, event_id,
         events::{
@@ -822,12 +931,27 @@ mod tests {
     };
 
     use super::{
-        EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, RoomReadReceiptEventFilter,
-        marks_as_unread, select_best_receipt, stop_on_event_ids,
+        EditTargetCache, EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _,
+        RoomReadReceiptEventFilter, ThreadReadReceiptEventFilter, compute_unread_counts,
+        find_threaded_edit_targets, marks_as_unread, select_best_receipt, stop_on_event_ids,
     };
     use crate::event_cache::caches::{
         event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
     };
+
+    /// A filter for the main timeline of the default test room, with threading
+    /// support.
+    fn room_filter<'a>(
+        state_store: &'a MemoryStore,
+        threaded_edit_targets: &'a EditTargetCache,
+    ) -> RoomReadReceiptEventFilter<'a> {
+        RoomReadReceiptEventFilter {
+            room_id: TestRoom::Default.into(),
+            with_threading_support: true,
+            threaded_edit_targets,
+            state_store,
+        }
+    }
 
     /// `stop_on_event_ids` breaks as soon as one of its target ids is loaded;
     /// with no targets it never breaks (falls back to the batch cap).
@@ -1195,6 +1319,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: true,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 
@@ -1234,6 +1359,498 @@ mod tests {
         assert_eq!(receipts.num_notifications, 0);
     }
 
+    #[async_test]
+    async fn test_edit_of_in_thread_event_does_not_count_in_main_timeline() {
+        let room_id = TestRoom::Default;
+        let own_alice = User::Alice;
+        let bob = User::Bob;
+
+        let f = EventFactory::new().room(room_id).sender(bob);
+
+        let mention_actions =
+            vec![Action::Notify, Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes))];
+
+        // A thread root M1, an in-thread reply T1, and an edit of T1 that
+        // mentions the user.
+        let m1_id = event_id!("$m1");
+        let t1_id = event_id!("$t1");
+        let m1 = f.text_msg("M1").event_id(m1_id).into_event();
+        let t1 = f.text_msg("T1").event_id(t1_id).in_thread(m1_id, m1_id).into_event();
+        let mut t1_edit = f
+            .text_msg("* T1, hi alice")
+            .edit(t1_id, MessageType::text_plain("T1, hi alice").into())
+            .event_id(event_id!("$t1_edit"))
+            .into_event();
+        t1_edit.set_push_actions(mention_actions.clone());
+
+        // A main-timeline message M2, and an edit of M2 that mentions the user.
+        let m2_id = event_id!("$m2");
+        let m2 = f.text_msg("M2").event_id(m2_id).into_event();
+        let mut m2_edit = f
+            .text_msg("* M2, hi alice")
+            .edit(m2_id, MessageType::text_plain("M2, hi alice").into())
+            .event_id(event_id!("$m2_edit"))
+            .into_event();
+        m2_edit.set_push_actions(mention_actions);
+
+        let mut linked_chunk = EventLinkedChunk::new();
+        linked_chunk.push_live_events(
+            None,
+            &[m1.clone(), t1.clone(), t1_edit.clone(), m2.clone(), m2_edit.clone()],
+        );
+
+        let mut targets = EditTargetCache::new();
+        find_threaded_edit_targets(&linked_chunk, None, &mut targets, |_| async { None }).await;
+
+        let state_store = MemoryStore::new();
+        let event_filter = RoomReadReceiptEventFilter {
+            room_id: room_id.into(),
+            with_threading_support: true,
+            threaded_edit_targets: &targets,
+            state_store: &state_store,
+        };
+
+        // The in-thread event and its edit belong to the thread, not to the
+        // main timeline.
+        assert!(event_filter.filter(&t1).not());
+        assert!(event_filter.filter(&t1_edit).not());
+
+        // Main-timeline events and their edits are unaffected.
+        assert!(event_filter.filter(&m1));
+        assert!(event_filter.filter(&m2));
+        assert!(event_filter.filter(&m2_edit));
+
+        // Only the main-timeline events are counted for the room: the mention
+        // in the edit of T1 isn't, but the one in the edit of M2 is.
+        let mut receipts = ReadReceipts::default();
+        for (_, event) in linked_chunk.events() {
+            if event_filter.filter(event) {
+                receipts.process_event(event, own_alice.into());
+            }
+        }
+
+        assert_eq!(receipts.num_unread, 2);
+        assert_eq!(receipts.num_notifications, 1);
+        assert_eq!(receipts.num_mentions, 1);
+    }
+
+    /// Follows the steps of the bug report: a thread root M1 and a reply T1
+    /// are read by the user, then T1 is edited to mention the user, and the
+    /// user reads the room and the thread again. All the counts must go back
+    /// to zero.
+    #[async_test]
+    async fn test_threaded_edit_mentioning_user_is_cleared_by_room_and_thread_receipts() {
+        let room_id = TestRoom::Default;
+        let own_alice = User::Alice;
+        let f = EventFactory::new().room(room_id).sender(User::Bob);
+
+        let m1_id = event_id!("$m1");
+        let t1_id = event_id!("$t1");
+        let t1_edit_id = event_id!("$t1_edit");
+
+        let m1 = f.text_msg("M1").event_id(m1_id).into_event();
+        let t1 = f.text_msg("T1").event_id(t1_id).in_thread(m1_id, m1_id).into_event();
+        let mut t1_edit = f
+            .text_msg("* T1, hi alice")
+            .edit(t1_id, MessageType::text_plain("T1, hi alice").into())
+            .event_id(t1_edit_id)
+            .into_event();
+        t1_edit.set_push_actions(vec![
+            Action::Notify,
+            Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)),
+        ]);
+
+        let room_receipt = f
+            .read_receipts()
+            .add(m1_id, own_alice, ReceiptType::Read, ReceiptThread::Unthreaded)
+            .into_content();
+        let thread_receipt_on_t1 = f
+            .read_receipts()
+            .add(t1_id, own_alice, ReceiptType::Read, ReceiptThread::Thread(m1_id.to_owned()))
+            .into_content();
+        let thread_receipt_on_edit = f
+            .read_receipts()
+            .add(t1_edit_id, own_alice, ReceiptType::Read, ReceiptThread::Thread(m1_id.to_owned()))
+            .into_content();
+
+        let counts = |receipts: &ReadReceipts| {
+            [receipts.num_unread, receipts.num_notifications, receipts.num_mentions]
+        };
+
+        let state_store = MemoryStore::new();
+        let thread_filter = ThreadReadReceiptEventFilter {
+            room_id: room_id.into(),
+            thread_id: m1_id,
+            state_store: &state_store,
+        };
+
+        // The room contains all the events; the thread only the in-thread ones.
+        let mut room_chunk = EventLinkedChunk::new();
+        room_chunk.push_live_events(None, &[m1.clone(), t1.clone()]);
+        let mut thread_chunk = EventLinkedChunk::new();
+        thread_chunk.push_live_events(None, std::slice::from_ref(&t1));
+
+        let mut room_receipts = ReadReceipts::default();
+        let mut thread_receipts = ReadReceipts::default();
+
+        // The user reads the room and the thread: nothing is unread.
+        let mut targets = EditTargetCache::new();
+        find_threaded_edit_targets(&room_chunk, None, &mut targets, |_| async { None }).await;
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&room_receipt),
+            &room_chunk,
+            &room_filter(&state_store, &targets),
+            &mut room_receipts,
+            None,
+        )
+        .await;
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&thread_receipt_on_t1),
+            &thread_chunk,
+            &thread_filter,
+            &mut thread_receipts,
+            None,
+        )
+        .await;
+        assert_eq!(counts(&room_receipts), [0, 0, 0]);
+        assert_eq!(counts(&thread_receipts), [0, 0, 0]);
+
+        // The sender edits T1 to mention the user. The edit is received in the
+        // room and in the thread.
+        room_chunk.push_live_events(None, &[t1_edit.clone()]);
+        thread_chunk.push_live_events(None, &[t1_edit.clone()]);
+
+        // Without attributing the edit to the thread (the behaviour before the
+        // fix), the edit is counted in the main timeline, where it can never be
+        // read.
+        let mut unfixed_room_receipts = room_receipts.clone();
+        compute_unread_counts(
+            own_alice.into(),
+            None,
+            &room_chunk,
+            &room_filter(&state_store, &EditTargetCache::new()),
+            &mut unfixed_room_receipts,
+            None,
+        )
+        .await;
+        assert_eq!(counts(&unfixed_room_receipts), [0, 1, 1]);
+
+        // With the fix, the edit belongs to the thread only.
+        find_threaded_edit_targets(&room_chunk, None, &mut targets, |_| async { None }).await;
+        assert_eq!(targets.get(t1_id), Some(&true));
+        compute_unread_counts(
+            own_alice.into(),
+            None,
+            &room_chunk,
+            &room_filter(&state_store, &targets),
+            &mut room_receipts,
+            None,
+        )
+        .await;
+        compute_unread_counts(
+            own_alice.into(),
+            None,
+            &thread_chunk,
+            &thread_filter,
+            &mut thread_receipts,
+            None,
+        )
+        .await;
+        assert_eq!(counts(&room_receipts), [0, 0, 0]);
+        assert_eq!(counts(&thread_receipts), [0, 1, 1]);
+
+        // The user opens the room and the thread: everything is read.
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&room_receipt),
+            &room_chunk,
+            &room_filter(&state_store, &targets),
+            &mut room_receipts,
+            None,
+        )
+        .await;
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&thread_receipt_on_edit),
+            &thread_chunk,
+            &thread_filter,
+            &mut thread_receipts,
+            None,
+        )
+        .await;
+        assert_eq!(counts(&room_receipts), [0, 0, 0]);
+        assert_eq!(counts(&thread_receipts), [0, 0, 0]);
+    }
+
+    /// Pins how an edit of an in-thread event counts in its own thread: it is
+    /// not a new unread message, but its notification and its mention are
+    /// counted for the thread, until the thread is read up to the edit.
+    #[async_test]
+    async fn test_threaded_edit_is_counted_in_its_thread_until_it_is_read() {
+        let room_id = TestRoom::Default;
+        let own_alice = User::Alice;
+        let f = EventFactory::new().room(room_id).sender(User::Bob);
+
+        let m1_id = event_id!("$m1");
+        let t1_id = event_id!("$t1");
+        let t1_edit_id = event_id!("$t1_edit");
+
+        let m1 = f.text_msg("M1").event_id(m1_id).into_event();
+        let t1 = f.text_msg("T1").event_id(t1_id).in_thread(m1_id, m1_id).into_event();
+        let mut t1_edit = f
+            .text_msg("* T1, hi alice")
+            .edit(t1_id, MessageType::text_plain("T1, hi alice").into())
+            .event_id(t1_edit_id)
+            .into_event();
+        t1_edit.set_push_actions(vec![
+            Action::Notify,
+            Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)),
+        ]);
+
+        let room_receipt = f
+            .read_receipts()
+            .add(m1_id, own_alice, ReceiptType::Read, ReceiptThread::Unthreaded)
+            .into_content();
+        let thread_receipt_on_t1 = f
+            .read_receipts()
+            .add(t1_id, own_alice, ReceiptType::Read, ReceiptThread::Thread(m1_id.to_owned()))
+            .into_content();
+        let thread_receipt_on_edit = f
+            .read_receipts()
+            .add(t1_edit_id, own_alice, ReceiptType::Read, ReceiptThread::Thread(m1_id.to_owned()))
+            .into_content();
+
+        let counts = |receipts: &ReadReceipts| {
+            [receipts.num_unread, receipts.num_notifications, receipts.num_mentions]
+        };
+
+        let state_store = MemoryStore::new();
+        let thread_filter = ThreadReadReceiptEventFilter {
+            room_id: room_id.into(),
+            thread_id: m1_id,
+            state_store: &state_store,
+        };
+
+        // The room contains all the events; the thread only the in-thread ones.
+        let mut room_chunk = EventLinkedChunk::new();
+        room_chunk.push_live_events(None, &[m1.clone(), t1.clone(), t1_edit.clone()]);
+        let mut thread_chunk = EventLinkedChunk::new();
+        thread_chunk.push_live_events(None, &[t1.clone(), t1_edit.clone()]);
+
+        let mut targets = EditTargetCache::new();
+        find_threaded_edit_targets(&room_chunk, None, &mut targets, |_| async { None }).await;
+        assert_eq!(targets.get(t1_id), Some(&true));
+
+        // The edit isn't counted in the main timeline.
+        let mut room_receipts = ReadReceipts::default();
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&room_receipt),
+            &room_chunk,
+            &room_filter(&state_store, &targets),
+            &mut room_receipts,
+            None,
+        )
+        .await;
+        assert_eq!(counts(&room_receipts), [0, 0, 0]);
+
+        // It is counted in its thread, as a notification and a mention but
+        // not as an unread message, while the thread is only read up to T1.
+        let mut thread_receipts = ReadReceipts::default();
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&thread_receipt_on_t1),
+            &thread_chunk,
+            &thread_filter,
+            &mut thread_receipts,
+            None,
+        )
+        .await;
+        assert_eq!(counts(&thread_receipts), [0, 1, 1]);
+
+        // Reading the thread up to the edit clears it.
+        let mut thread_receipts = ReadReceipts::default();
+        compute_unread_counts(
+            own_alice.into(),
+            Some(&thread_receipt_on_edit),
+            &thread_chunk,
+            &thread_filter,
+            &mut thread_receipts,
+            None,
+        )
+        .await;
+        assert_eq!(counts(&thread_receipts), [0, 0, 0]);
+    }
+
+    /// An edit must be attributed to a thread even if the edited event isn't
+    /// loaded in the room linked chunk, as long as it can be found elsewhere
+    /// (e.g. in the event cache store).
+    #[async_test]
+    async fn test_edit_of_unloaded_in_thread_event_is_resolved_with_lookup() {
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().room(room_id).sender(User::Bob);
+
+        let m1_id = event_id!("$m1");
+        let t1_id = event_id!("$t1");
+        let m2_id = event_id!("$m2");
+
+        // An in-thread event, and a main-timeline event, with an edit each.
+        let t1 = f.text_msg("T1").event_id(t1_id).in_thread(m1_id, m1_id).into_event();
+        let t1_edit = f
+            .text_msg("* T1, edited")
+            .edit(t1_id, MessageType::text_plain("T1, edited").into())
+            .event_id(event_id!("$t1_edit"))
+            .into_event();
+        let m2 = f.text_msg("M2").event_id(m2_id).into_event();
+        let m2_edit = f
+            .text_msg("* M2, edited")
+            .edit(m2_id, MessageType::text_plain("M2, edited").into())
+            .event_id(event_id!("$m2_edit"))
+            .into_event();
+
+        // Only the edits are loaded in the room linked chunk.
+        let mut room_chunk = EventLinkedChunk::new();
+        room_chunk.push_live_events(None, &[t1_edit.clone(), m2_edit.clone()]);
+
+        let state_store = MemoryStore::new();
+
+        // If the edited events can't be found anywhere, nothing is known about
+        // the edits, and nothing is remembered.
+        let mut targets = EditTargetCache::new();
+        find_threaded_edit_targets(&room_chunk, None, &mut targets, |_| async { None }).await;
+        assert!(targets.is_empty());
+        assert!(room_filter(&state_store, &targets).filter(&t1_edit));
+
+        // Both edited events are in the store.
+        let mut store = HashMap::new();
+        store.insert(t1_id.to_owned(), t1.clone());
+        store.insert(m2_id.to_owned(), m2.clone());
+
+        find_threaded_edit_targets(&room_chunk, None, &mut targets, |id| {
+            let found = store.get(&id).cloned();
+            async move { found }
+        })
+        .await;
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.get(t1_id), Some(&true));
+        assert_eq!(targets.get(m2_id), Some(&false));
+
+        // The edit of the in-thread event is attributed to its thread, the edit
+        // of the main-timeline event isn't.
+        let filter = room_filter(&state_store, &targets);
+        assert!(filter.filter(&t1_edit).not());
+        assert!(filter.filter(&m2_edit));
+    }
+
+    /// A room without any edit among the events the count looks at triggers no
+    /// lookup, and nothing is allocated to remember targets.
+    #[async_test]
+    async fn test_no_lookup_without_edits_among_visited_events() {
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().room(room_id).sender(User::Bob);
+
+        let m1_id = event_id!("$m1");
+        let m1 = f.text_msg("M1").event_id(m1_id).into_event();
+        let m2 = f.text_msg("M2").event_id(event_id!("$m2")).into_event();
+
+        // An edit of an event that isn't loaded.
+        let old_edit = f
+            .text_msg("* T0, edited")
+            .edit(event_id!("$t0"), MessageType::text_plain("T0, edited").into())
+            .event_id(event_id!("$old_edit"))
+            .into_event();
+
+        let lookups = Cell::new(0);
+        let mut targets = EditTargetCache::new();
+
+        // There is no edit at all.
+        let mut room_chunk = EventLinkedChunk::new();
+        room_chunk.push_live_events(None, &[m1.clone(), m2.clone()]);
+
+        find_threaded_edit_targets(&room_chunk, None, &mut targets, |_| {
+            lookups.set(lookups.get() + 1);
+            async { None }
+        })
+        .await;
+        assert_eq!(lookups.get(), 0);
+        assert_eq!(targets.capacity(), 0);
+
+        // The only edit is older than the latest active receipt, on M1: the
+        // count never looks at it.
+        let mut room_chunk = EventLinkedChunk::new();
+        room_chunk.push_live_events(None, &[old_edit, m1, m2]);
+
+        find_threaded_edit_targets(&room_chunk, Some(m1_id), &mut targets, |_| {
+            lookups.set(lookups.get() + 1);
+            async { None }
+        })
+        .await;
+        assert_eq!(lookups.get(), 0);
+        assert_eq!(targets.capacity(), 0);
+    }
+
+    /// A target that was looked up once isn't looked up again by the next
+    /// computations, unless it couldn't be found.
+    #[async_test]
+    async fn test_target_looked_up_once_is_not_looked_up_again() {
+        let room_id = TestRoom::Default;
+        let f = EventFactory::new().room(room_id).sender(User::Bob);
+
+        let m1_id = event_id!("$m1");
+        let t1_id = event_id!("$t1");
+        let t1 = f.text_msg("T1").event_id(t1_id).in_thread(m1_id, m1_id).into_event();
+        let t1_edit = f
+            .text_msg("* T1, edited")
+            .edit(t1_id, MessageType::text_plain("T1, edited").into())
+            .event_id(event_id!("$t1_edit"))
+            .into_event();
+        let lost_edit = f
+            .text_msg("* L1, edited")
+            .edit(event_id!("$l1"), MessageType::text_plain("L1, edited").into())
+            .event_id(event_id!("$lost_edit"))
+            .into_event();
+
+        // Only T1 can be found in the store.
+        let mut store = HashMap::new();
+        store.insert(t1_id.to_owned(), t1);
+
+        let lookups = Cell::new(0);
+        let mut targets = EditTargetCache::new();
+
+        // Only the edit of T1 is loaded, and T1 itself isn't.
+        let mut room_chunk = EventLinkedChunk::new();
+        room_chunk.push_live_events(None, &[t1_edit]);
+
+        for _ in 0..2 {
+            find_threaded_edit_targets(&room_chunk, None, &mut targets, |id| {
+                lookups.set(lookups.get() + 1);
+                let found = store.get(&id).cloned();
+                async move { found }
+            })
+            .await;
+        }
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(targets.get(t1_id), Some(&true));
+
+        // The target of the other edit can't be found: it isn't remembered,
+        // since the edited event may arrive later, so it is looked up again.
+        // T1 isn't.
+        room_chunk.push_live_events(None, &[lost_edit]);
+
+        for _ in 0..2 {
+            find_threaded_edit_targets(&room_chunk, None, &mut targets, |id| {
+                lookups.set(lookups.get() + 1);
+                let found = store.get(&id).cloned();
+                async move { found }
+            })
+            .await;
+        }
+        assert_eq!(lookups.get(), 3);
+        assert_eq!(targets.len(), 1);
+    }
+
     #[test]
     fn test_select_best_receipt_noop() {
         let room_id = TestRoom::Default;
@@ -1254,6 +1871,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 
@@ -1304,6 +1922,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 
@@ -1348,6 +1967,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 
@@ -1397,6 +2017,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 
@@ -1447,6 +2068,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 
@@ -1495,6 +2117,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 
@@ -1550,6 +2173,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            threaded_edit_targets: &HashMap::new(),
             state_store: &state_store,
         };
 

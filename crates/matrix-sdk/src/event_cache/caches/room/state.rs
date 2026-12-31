@@ -35,7 +35,7 @@ use ruma::{
     },
     room_version_rules::RoomVersionRules,
 };
-use tracing::{debug, error, instrument, trace};
+use tracing::{debug, error, instrument, trace, warn};
 
 #[cfg(feature = "e2e-encryption")]
 use super::super::super::redecryptor::MaybeResolvedEvent;
@@ -55,7 +55,8 @@ use super::{
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
         read_receipts::{
-            MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts,
+            EditTargetCache, MaybeReceiptEventContent, RoomReadReceiptEventFilter,
+            compute_unread_counts, find_threaded_edit_targets,
         },
         subscriber::SubscribersHandle,
     },
@@ -112,6 +113,12 @@ pub struct RoomEventCacheState {
 
     /// A handle to the shared back-pagination queue.
     back_pagination_queue: Option<BackPaginationQueue>,
+
+    /// What is known about the events targeted by an edit seen while
+    /// computing the unread counts, so that none of them is looked up twice.
+    ///
+    /// It is emptied whenever the room's events are forgotten.
+    threaded_edit_targets: EditTargetCache,
 }
 
 impl RoomEventCacheState {
@@ -204,6 +211,7 @@ impl RoomEventCacheState {
             send_queue_events_missed_by_sync: Vec::new(),
             subscribers_handle: Default::default(),
             back_pagination_queue,
+            threaded_edit_targets: Default::default(),
         })
     }
 
@@ -366,6 +374,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 // Clear the `LinkedChunk` and broadcast the updates to the
                 // store.
                 self.room_linked_chunk_mut().reset();
+                self.state.threaded_edit_targets = Default::default();
                 self.propagate_changes().await?;
 
                 // Reset the pagination state too: pretend we never waited for
@@ -453,6 +462,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             error!("error when replacing the linked chunk: {err}");
 
             self.state.room_linked_chunk.reset();
+            self.state.threaded_edit_targets = Default::default();
             self.propagate_changes().await?;
 
             // Reset the pagination state too: pretend we never waited for the
@@ -882,7 +892,42 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut read_receipts = prev_read_receipts.clone();
 
         let client = room.client();
-        let event_filter = RoomReadReceiptEventFilter::new(&self.state, client.state_store());
+
+        // Edits of in-thread events must be attributed to their thread. The
+        // edited event may not be loaded in the linked chunk, so look it up in
+        // the store too. Only the edits the count is going to look at are
+        // considered, and what is found is kept in the state for the next
+        // computations.
+        if self.state.enabled_thread_support {
+            // Take the cache out of the state, so that `self` can be borrowed
+            // by the lookup.
+            let mut targets = mem::take(&mut self.state.threaded_edit_targets);
+            let this = &*self;
+
+            find_threaded_edit_targets(
+                &this.state.room_linked_chunk,
+                read_receipts.latest_active.as_ref().map(|latest| latest.event_id.as_ref()),
+                &mut targets,
+                |event_id| async move {
+                    match this.find_event(&event_id).await {
+                        Ok(found) => found.map(|(_location, event)| event),
+                        Err(error) => {
+                            warn!(%event_id, ?error, "failed to look up an edited event");
+                            None
+                        }
+                    }
+                },
+            )
+            .await;
+
+            self.state.threaded_edit_targets = targets;
+        }
+
+        let event_filter = RoomReadReceiptEventFilter::new(
+            &self.state,
+            client.state_store(),
+            &self.state.threaded_edit_targets,
+        );
 
         compute_unread_counts(
             &self.state.own_user_id,
